@@ -137,3 +137,20 @@ static void dx_assert(const char* callexpr, HRESULT result, const std::source_lo
 #define NO_COPY_MOVE_ASSIGNOP(cls) \
     cls& operator=(const cls&) = delete; \
     cls& operator=(cls&&) = delete;
+
+template<size_t N>
+    struct FixedString {
+    char value[N] {};
+
+    constexpr FixedString(const char (&str)[N]) {
+        std::copy_n(str, N, value);
+    }
+
+    constexpr const char* c_str() const {
+        return value;
+    }
+
+    constexpr std::string_view view() const {
+        return { value, N > 0 ? N - 1 : 0 };
+    }
+};

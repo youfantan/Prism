@@ -1,8 +1,15 @@
-//
-// Created by sophy on 2026/12/5.
-//
+#pragma once
 
-#ifndef PRISM_CONTEXT_H
-#define PRISM_CONTEXT_H
+#include "../base.h"
 
-#endif //PRISM_CONTEXT_H
+namespace Prism
+{
+    class RenderContext {
+        uint64_t buffer_index_;
+
+    public:
+        uint64_t GetBufferIndex() const {
+            return buffer_index_;
+        }
+    };
+}
