@@ -205,4 +205,16 @@ namespace Prism
             GPUSync(fence_, fv).CPUWait();
         }
     };
+
+    struct RenderPassRecorder {
+        void BindCBV() {
+
+        }
+
+        void BindSRV() {
+
+        }
+
+        void Bind
+    };
 }

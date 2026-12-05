@@ -1,5 +1,12 @@
 #include <iostream>
+
+#include "../include/graph/render_graph.h"
+
+using namespace Prism;
+
 int main() {
-    std::cout << "Hello, World!" << std::endl;
-    return 0;
+    RenderGraph graph;
+    graph.Build([&](RenderGraphContext& ctx) {
+        ctx.DeclarePersistResource()
+    });
 }

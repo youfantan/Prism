@@ -114,20 +114,6 @@ namespace Prism
         }
     };
 
-    struct EngineContext {
-        DXDevice& GetDevice() {
-            return device;
-        }
-
-        const EngineConfig& GetConfig() const {
-            return config;
-        }
-    private:
-        EngineConfig config;
-        DXDevice device;
-
-    };
-
     template<typename Context>
     class Engine {
         Context context_;

@@ -13,18 +13,9 @@ namespace Prism
     template<typename Context>
     struct Worker {
         template<typename ... Args>
-        Worker(std::mutex& mtx,
-               std::condition_variable& cv_task,
-               std::condition_variable& cv_done,
-               bool& stop_flag,
-               size_t& inflight_tasks,
-               Args&&... args)
-            : mtx_(mtx)
-            , cv_task_(cv_task)
-            , cv_done_(cv_done)
-            , stop_flag_(stop_flag)
-            , inflight_tasks_(inflight_tasks)
-            , ctx_(std::forward<Args>(args)...) {}
+        Worker(std::mutex& mtx, std::condition_variable& cv_task, std::condition_variable& cv_done, bool& stop_flag, size_t& inflight_tasks, Args&&... args)
+        : mtx_(mtx), cv_task_(cv_task), cv_done_(cv_done), stop_flag_(stop_flag), inflight_tasks_(inflight_tasks),
+        ctx_(std::forward<Args>(args)...) {}
         NO_COPY_MOVE(Worker);
 
         Context& GetContext() {
@@ -134,7 +125,7 @@ namespace Prism
 
         void StopAll() {
             {
-                std::lock_guard<std::mutex> lock(mtx_);
+                std::lock_guard lock(mtx_);
                 stop_flag_ = true;
             }
             cv_task_.notify_all();

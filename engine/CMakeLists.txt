@@ -16,7 +16,9 @@ add_executable(engine-demo demo/engine_demo.cpp
         src/render/framework.cpp
         include/microtrace.h
         include/render/sync.h
-        include/parallel/threads.h)
+        include/parallel/threads.h
+        include/graph/render_graph.h
+        include/render/graphics_pipeline.h)
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_include_directories(engine-demo PRIVATE Freetype::Freetype)
 target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxcompiler dxguid bcrypt libjpeg-turbo::turbojpeg)
