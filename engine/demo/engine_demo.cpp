@@ -6,26 +6,41 @@
 using namespace Prism;
 
 int main() {
-    GraphicsPipelineManager mgr;
+    DXDevice device;
+    GraphicsPipelineManager mgr(device);
+    ResourceAllocator alloc;
+    RenderContext ctx;
+    RenderGraph graph(ctx, alloc, mgr);
+    DescriptorsHeap heap(device, ctx, 64);
     using ResourceDependencies = GraphicsPipelineResourceDependencies<
-        CBVBinding<0, 0>,
-        SRVBinding<0, 0>,
-        TextureHeapBinding<D3D12_SHADER_VISIBILITY_ALL, 64, 1, 0>
+        CBVBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>,
+        SRVBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>
    >;
     using IADependencies = GraphicsPipelineIADependencies<
-        PerVertexSlot<0,
-            IAElement<"Mat", DXGI_FORMAT_R8G8B8A8_UNORM, 0>,
-            IAElement<"Mat", DXGI_FORMAT_R8G8B8A8_UNORM, 1>,
-            IAElement<"Mat", DXGI_FORMAT_R8G8B8A8_UNORM, 2>,
-            IAElement<"Mat", DXGI_FORMAT_R8G8B8A8_UNORM, 3>
+        PerVertexSlotBinding<0,
+            IAElement<"Position", DXGI_FORMAT_R8G8B8A8_UNORM, 0>,
+            IAElement<"UV", DXGI_FORMAT_R8G8B8A8_UNORM, 1>
         >,
         IndexBufferBinding<>
     >;
     using StaticSamplerDependencies = GraphicsPipelineStaticSamplerDependencies<
         LinearClampSampler<0>
     >;
-    using PipelineLayout = GraphicsPipelineLayout<IADependencies, ResourceDependencies, StaticSamplerDependencies>;
-    mgr.CreatePipeline<PipelineLayout>("demo", [&](auto& desc) {
+    using PipelineBinding = GraphicsPipelineBindings<IADependencies, ResourceDependencies, StaticSamplerDependencies>;
+    GraphicsPipelineHandle color_pso = mgr.CreatePipeline<PipelineBinding>("ColorPSO", [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
 
     });
+    D3D12_RESOURCE_DESC sample_desc {};
+    auto cbv = graph.AllocatePersistResource("cbv", sample_desc, ResourceMemoryType::RAM, 1);
+    auto srv = graph.AllocatePersistResource("srv", sample_desc, ResourceMemoryType::GRAM, 1);
+    auto vertices = graph.AllocatePersistResource("vertices", sample_desc, ResourceMemoryType::GRAM, 1);
+    auto indices = graph.AllocatePersistResource("indices", sample_desc, ResourceMemoryType::GRAM, 1);
+    ResourceDependencies bound_resources(cbv, srv);
+    IADependencies bound_ias(vertices, indices);
+    PipelineBinding bound(bound_ias, bound_resources);
+    graph.BeginPass("ColorPass")
+        .AddGraphicsPipeline(color_pso, bound, [](RenderContext& ctx, ID3D12GraphicsCommandList* cmd) {
+
+        })
+        .Compile();
 }

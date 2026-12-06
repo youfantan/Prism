@@ -8,6 +8,10 @@ namespace Prism
         uint64_t buffer_index_;
 
     public:
+        RenderContext() {
+
+        }
+
         uint64_t GetBufferIndex() const {
             return buffer_index_;
         }

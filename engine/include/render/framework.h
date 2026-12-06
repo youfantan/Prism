@@ -99,6 +99,7 @@ namespace Prism
         ComPtr<ID3D12Device> device_;
 
     public:
+        DXDevice() {}
         DXDevice(ComPtr<ID3D12Device>&& dev) : device_(std::move(dev)) {}
         DXDevice(const DXDevice&) = delete;
         DXDevice(DXDevice&& other) noexcept : device_(std::move(other.device_)) {}
