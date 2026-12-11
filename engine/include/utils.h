@@ -154,3 +154,17 @@ template<size_t N>
         return { value, N > 0 ? N - 1 : 0 };
     }
 };
+
+template<typename Container>
+struct stl_container_apply {
+    explicit stl_container_apply(Container& container)
+        : container_ref(container), it(container_ref.begin()) {}
+    NO_COPY_MOVE(stl_container_apply)
+
+    decltype(auto) operator()() {
+        return *(it++);
+    }
+private:
+    Container& container_ref;
+    decltype(container_ref.begin()) it;
+};

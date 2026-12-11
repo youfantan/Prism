@@ -7,12 +7,12 @@
 namespace Prism
 {
     class Fence {
-        EngineContext& ctx_;
+        DXDevice& device_;
         ComPtr<ID3D12Fence> fence_;
         uint64_t alloc_fence_value_;
     public:
-        explicit Fence(EngineContext& ctx) : ctx_(ctx), alloc_fence_value_(0) {
-            DXASSERT(ctx.GetDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)));
+        explicit Fence(DXDevice& device) : device_(device), alloc_fence_value_(0) {
+            DXASSERT(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)));
         }
 
         uint64_t AssignAndIncrease() {
@@ -23,6 +23,10 @@ namespace Prism
             return alloc_fence_value_;
         }
 
+        bool IsCompleted(uint64_t value) const {
+            return fence_->GetCompletedValue() >= value;
+        }
+
         ID3D12Fence* operator->() const {
             return fence_.Get();
         }
@@ -30,6 +34,29 @@ namespace Prism
         operator ID3D12Fence*() const {
             return fence_.Get();
         }
+    };
+
+    struct FenceSet {
+        FenceSet(DXDevice& device) : device_(device), render_fence_(device), copy_fence_(device), compute_fence_(device) {
+
+        }
+
+        Fence& GetRenderFence() {
+            return render_fence_;
+        }
+
+        Fence& GetCopyFence() {
+            return copy_fence_;
+        }
+
+        Fence& GetComputeFence() {
+            return compute_fence_;
+        }
+    private:
+        DXDevice& device_;
+        Fence render_fence_;
+        Fence copy_fence_;
+        Fence compute_fence_;
     };
 
     class CPUSync {
@@ -62,6 +89,10 @@ namespace Prism
 
         GPUSync(GPUSync&& other) noexcept : fence_(other.fence_), value_(other.value_) {
             other.value_ = 0;
+        }
+
+        uint64_t GetValue() const {
+            return value_;
         }
 
         void CPUWait() const {

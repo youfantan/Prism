@@ -13,3 +13,5 @@
 
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
+
+constexpr D3D12_RESOURCE_STATES D3D12_RESOURCE_STATE_INVALID = static_cast<D3D12_RESOURCE_STATES>(0xFFFFFFFFul);

@@ -15,7 +15,7 @@
 
 namespace Prism
 {
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
     struct CBVBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
@@ -46,15 +46,23 @@ namespace Prism
         }
 
         static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const CBVBinding& real) {
-            usages.push_back({
-                .state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                .handle = real.binding.res_handle,
-                .access = ResourceAccess::READ
-            });
+            if constexpr (sizeof...(RequiredStates) == 0) {
+                usages.push_back({
+                    .state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                    .handle = real.binding.res_handle,
+                    .access = ResourceAccess::READ
+                });
+            } else {
+                usages.push_back({
+                    .state = (RequiredStates | ...),
+                    .handle = real.binding.res_handle,
+                    .access = ResourceAccess::READ
+                });
+            }
         }
     };
 
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
     struct SRVBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
@@ -85,21 +93,29 @@ namespace Prism
         }
 
         static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const SRVBinding& real) {
-            if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
-                usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    .handle = real.binding.res_handle,
-                    .access = ResourceAccess::READ
-                });
-            } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
-                usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-                    .handle = real.binding.res_handle,
-                    .access = ResourceAccess::READ
-                });
+            if constexpr (sizeof...(RequiredStates) == 0) {
+                if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
+                    usages.push_back({
+                        .state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        .handle = real.binding.res_handle,
+                        .access = ResourceAccess::READ
+                    });
+                } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
+                    usages.push_back({
+                        .state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                        .handle = real.binding.res_handle,
+                        .access = ResourceAccess::READ
+                    });
+                } else {
+                    usages.push_back({
+                        .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        .handle = real.binding.res_handle,
+                        .access = ResourceAccess::READ
+                    });
+                }
             } else {
                 usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    .state = (RequiredStates | ...),
                     .handle = real.binding.res_handle,
                     .access = ResourceAccess::READ
                 });
@@ -107,7 +123,7 @@ namespace Prism
         }
     };
 
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, ResourceAccess ResAccess, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, ResourceAccess ResAccess, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
     struct UAVBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
@@ -139,11 +155,20 @@ namespace Prism
         }
 
         static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, UAVBinding& real) {
-            usages.push_back({
-                .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                .handle = real.binding.res_handle,
-                .access = Access
-            });
+            if constexpr (sizeof...(RequiredStates) == 0) {
+                usages.push_back({
+                    .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    .handle = real.binding.res_handle,
+                    .access = Access
+                });
+            } else {
+                usages.push_back({
+                    .state = (RequiredStates | ...),
+                    .handle = real.binding.res_handle,
+                    .access = Access
+                });
+            }
+
         }
     };
 
@@ -315,7 +340,6 @@ namespace Prism
             D3D12_VERTEX_BUFFER_VIEW view;
         } binding;
 
-        template<typename... Args>
         VertexSlotBinding(VirtualResourceHandle handle) : binding{ handle } {
             auto desc = handle->real_handle->GetDesc();
             uint32_t stride {};
@@ -364,7 +388,6 @@ namespace Prism
             D3D12_INDEX_BUFFER_VIEW view;
         } binding;
 
-        template<typename... Args>
         IndexBufferBinding(VirtualResourceHandle handle) : binding{ handle } {
             auto desc = handle->real_handle->GetDesc();
             uint32_t stride {};
@@ -395,7 +418,6 @@ namespace Prism
             });
         }
     };
-
 
     template<typename... IABindings>
     struct GraphicsPipelineIADependencies {
@@ -430,12 +452,21 @@ namespace Prism
         }
     };
 
-    template<DXGI_FORMAT... RTFormats>
-    requires (sizeof...(RTFormats) <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+    struct RenderTargetElement {
+        DXGI_FORMAT Format;
+        D3D12_RESOURCE_STATES RequiredStates;
+
+        constexpr RenderTargetElement(DXGI_FORMAT Format, D3D12_RESOURCE_STATES RequiredStates = D3D12_RESOURCE_STATE_RENDER_TARGET) : Format(Format), RequiredStates(RequiredStates) {
+
+        }
+    };
+
+    template<RenderTargetElement... RTElements>
+    requires (sizeof...(RTElements) <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
     struct RenderTargetBinding {
         struct RuntimeBinding {
             RTVHeap* heap;
-            std::array<RTVHeap::Handle, sizeof...(RTFormats)> ref_handles;
+            std::array<RTVHeap::Handle, sizeof...(RTElements)> ref_handles;
         } binding;
 
         template<typename... Args>
@@ -443,12 +474,12 @@ namespace Prism
 
         }
 
-        static constexpr std::array<DXGI_FORMAT, sizeof...(RTFormats)> CollectRTFormats() {
-            return { RTFormats... };
+        static constexpr std::array<DXGI_FORMAT, sizeof...(RTElements)> CollectRTFormats() {
+            return { RTElements.Format... };
         }
 
-        static std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTFormats)> CollectRuntimeHandles(RenderTargetBinding& real) {
-            std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTFormats)> cpu_handles {};
+        static std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTElements)> CollectRuntimeHandles(RenderTargetBinding& real) {
+            std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTElements)> cpu_handles {};
             auto* rtv_heap = real.binding.heap;
             auto& ref_handles = real.binding.ref_handles;
             for (size_t i = 0; i < ref_handles.size(); ++i) {
@@ -458,17 +489,15 @@ namespace Prism
         }
 
         static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const RenderTargetBinding& real) {
-            for (auto h : real.binding.ref_handles) {
-                usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    .handle = real.binding.heap->GetResourceHandle(h),
+            (usages.push_back({
+                    .state = RTElements.RequiredStates,
+                    .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handles),
                     .access = ResourceAccess::WRITE
-                });
-            }
+            }), ...);
         }
     };
 
-    template<DXGI_FORMAT DSFormat>
+    template<DXGI_FORMAT DSFormat, D3D12_RESOURCE_STATES... RequiredStates>
     struct DepthStencilBinding {
         struct RuntimeBinding {
             DSVHeap* heap;
@@ -491,11 +520,17 @@ namespace Prism
         }
 
         static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const DepthStencilBinding& real) {
-            if constexpr (DSFormat != DXGI_FORMAT_UNKNOWN) {
+            if constexpr (sizeof...(RequiredStates) == 0) {
                 usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                    .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handle),
-                    .access = ResourceAccess::WRITE
+                        .state = D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handle),
+                        .access = ResourceAccess::WRITE
+                });
+            } else {
+                usages.push_back({
+                        .state = (RequiredStates | ...),
+                        .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handle),
+                        .access = ResourceAccess::WRITE
                 });
             }
         }
@@ -514,6 +549,10 @@ namespace Prism
     > {
         DepthStencilBinding<DSFormat> ds_binding;
         RenderTargetBinding<RTFormats...> rt_binding;
+
+        GraphicsPipelineTargetDependencies(DepthStencilBinding<DSFormat>&& ds_binding, RenderTargetBinding<RTFormats...>&& rt_binding) : rt_binding(std::move(rt_binding)), ds_binding(std::move(ds_binding)) {
+
+        }
 
         static constexpr std::array<DXGI_FORMAT, sizeof...(RTFormats)> CollectRTFormats() {
             return RenderTargetBinding<RTFormats...>::CollectRTFormats();
@@ -720,15 +759,10 @@ namespace Prism
 
     };
 
-    struct GraphicsPipelineHandleStorage {
-        std::string pso_name;
-        ComPtr<ID3D12PipelineState> pso;
-        ComPtr<ID3D12RootSignature> signature;
-        std::type_index layout_type = typeid(void);
-    };
+    template<typename Bindings>
+    struct GraphicsPipeline {
+        using PipelineBindings = Bindings;
 
-    template<typename Binding>
-    struct GraphicsPipelineHandle : GraphicsPipelineHandleStorage {
         const std::string& GetPSOName() {
             return pso_name;
         }
@@ -741,7 +775,7 @@ namespace Prism
             return pso.Get();
         }
 
-        void PrefillCommands(ID3D12GraphicsCommandList* list, Binding& bound) const {
+        void PrefillCommands(ID3D12GraphicsCommandList* list, Bindings& bound) const {
             list->SetPipelineState(pso.Get());
             list->SetGraphicsRootSignature(signature.Get());
             bound.PrefillGraphicsTargetBindingCommands(list);
@@ -749,20 +783,16 @@ namespace Prism
             bound.PrefillGraphicsResourceBindingCommands(list);
         }
 
-        explicit GraphicsPipelineHandle(const GraphicsPipelineHandleStorage& storage)
-            : GraphicsPipelineHandleStorage(storage) {
-            if (layout_type != std::type_index(typeid(Binding))) {
-                LFATAL("GraphicsPipelineHandle layout type mismatch, stored '{}', requested '{}'",
-                    layout_type.name(), typeid(Binding).name());
-            }
+        std::vector<ResourceUsage> CollectResourcesUsages(Bindings& bound) const {
+            return bound.CollectResourcesUsages();
         }
 
-        GraphicsPipelineHandle(DXDevice& device, const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
+        GraphicsPipeline(DXDevice& device, const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
             pso_name = name;
-            layout_type = std::type_index(typeid(Binding));
-            std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements = Binding::BindInputElements();
-            std::vector<D3D12_ROOT_PARAMETER> root_params = Binding::BindRootParams();
-            std::vector<D3D12_STATIC_SAMPLER_DESC> static_samplers = Binding::BindStaticSamplers();
+            bindings_type = std::type_index(typeid(Bindings));
+            std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements = Bindings::BindInputElements();
+            std::vector<D3D12_ROOT_PARAMETER> root_params = Bindings::BindRootParams();
+            std::vector<D3D12_STATIC_SAMPLER_DESC> static_samplers = Bindings::BindStaticSamplers();
             D3D12_ROOT_SIGNATURE_DESC rs_desc {
                 .NumParameters = static_cast<uint32_t>(root_params.size()),
                 .pParameters = root_params.empty() ? nullptr : root_params.data(),
@@ -781,12 +811,12 @@ namespace Prism
 
             D3D12_GRAPHICS_PIPELINE_STATE_DESC desc {};
             desc_mod_fn(desc);
-            auto rtv_formats = Binding::CollectRTFormats();
+            auto rtv_formats = Bindings::CollectRTFormats();
             desc.NumRenderTargets = static_cast<UINT>(rtv_formats.size());
             for (size_t i = 0; i < rtv_formats.size(); ++i) {
                 desc.RTVFormats[i] = rtv_formats[i];
             }
-            desc.DSVFormat = Binding::CollectDSFormat();
+            desc.DSVFormat = Bindings::CollectDSFormat();
             desc.pRootSignature = signature.Get();
             desc.InputLayout = {
                 .pInputElementDescs = input_elements.empty() ? nullptr : input_elements.data(),
@@ -794,28 +824,50 @@ namespace Prism
             };
             DXASSERT(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
         }
+    private:
+        std::string pso_name;
+        ComPtr<ID3D12PipelineState> pso;
+        ComPtr<ID3D12RootSignature> signature;
+        std::type_index bindings_type = typeid(void);
     };
+
+    template<typename Bindings>
+    using GraphicsPipelineHandle = GraphicsPipeline<Bindings>*;
+
+    template<typename Pipeline>
+    struct GraphicsDrawcall {
+        using PipelineBindings = Pipeline::PipelineBindings;
+
+        Pipeline pipeline;
+        std::function<void(RenderContext&, ID3D12GraphicsCommandList*)> exec;
+    };
+
+
 
     class GraphicsPipelineManager {
         DXDevice& device_;
-        std::map<std::string, GraphicsPipelineHandleStorage> pipeline_handles_;
+        std::map<std::string, void*> pipeline_handles_;
     public:
         GraphicsPipelineManager(DXDevice& device) : device_(device) {}
 
-        template<typename Layout>
-        GraphicsPipelineHandle<Layout> CreatePipeline(const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
-            GraphicsPipelineHandle<Layout> handle(device_, name, desc_mod_fn);
-            pipeline_handles_.insert_or_assign(name, static_cast<const GraphicsPipelineHandleStorage&>(handle));
-            return handle;
+        template<typename Bindings>
+        GraphicsPipelineHandle<Bindings> CreatePipeline(const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
+            auto h = new GraphicsPipeline<Bindings>(device_, name, desc_mod_fn);
+            pipeline_handles_.insert_or_assign(name, h);
+            return h;
         }
 
-        template<typename Layout>
-        GraphicsPipelineHandle<Layout> GetPipeline(const std::string& name) const {
+        template<typename Bindings>
+        GraphicsPipelineHandle<Bindings> GetPipeline(const std::string& name) const {
             auto it = pipeline_handles_.find(name);
             if (it == pipeline_handles_.end()) {
                 LFATAL("cannot find graphics pipeline '{}'", name);
             }
-            return GraphicsPipelineHandle<Layout>(it->second);
+            GraphicsPipelineHandle<Bindings> h = *it;
+            if (h->layout_type != typeid(Bindings)) {
+                LFATAL("bindings type of graphics pipeline '{}' not satisfied", name);
+            }
+            return h;
         }
     };
 }

@@ -4,6 +4,7 @@
 
 #include "../base.h"
 #include "../microtrace.h"
+#include "../utils.h"
 
 namespace Prism
 {
@@ -96,10 +97,30 @@ namespace Prism
     };
 
     class DXDevice {
+        ComPtr<IDXGIFactory7> factory_;
+        ComPtr<IDXGIAdapter> adapter_;
         ComPtr<ID3D12Device> device_;
 
     public:
-        DXDevice() {}
+        DXDevice() {
+            DXASSERT(CreateDXGIFactory1(IID_PPV_ARGS(&factory_)));
+            DXASSERT(factory_->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter_)));
+            DXGI_ADAPTER_DESC desc;
+            DXASSERT(adapter_->GetDesc(&desc));
+#ifndef NDEBUG
+            ComPtr<ID3D12Debug> debug_controller;
+            DXASSERT(D3D12GetDebugInterface(IID_PPV_ARGS(&debug_controller)));
+            debug_controller->EnableDebugLayer();
+#endif
+            D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_));
+#ifndef NDEBUG
+            ComPtr<ID3D12InfoQueue> info_queue;
+            DXASSERT(device_->QueryInterface(IID_PPV_ARGS(&info_queue)));
+            info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, true);
+            info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, true);
+            info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, true);
+#endif
+        }
         DXDevice(ComPtr<ID3D12Device>&& dev) : device_(std::move(dev)) {}
         DXDevice(const DXDevice&) = delete;
         DXDevice(DXDevice&& other) noexcept : device_(std::move(other.device_)) {}
