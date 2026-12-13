@@ -25,8 +25,11 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/render/types.h
         src/unicmd/graphics_cmd_list.cpp
         include/io/buffer.h
-        include/unicmd/transpiler.h
+        include/unicmd/graphics_cmd_transpiler_d3d12.h
         include/unicmd/graphics_cmd_list.h
+        include/unicmd/copy_cmd_list.h
+        include/unicmd/copy_cmd_transpiler_d3d12.h
+        src/unicmd/copy_cmd_list.cpp
 )
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_include_directories(engine-demo PRIVATE Freetype::Freetype)

@@ -8,10 +8,9 @@
 #include "alloc.h"
 
 namespace Prism {
-    template<typename UpperAlloc = HeapAllocator>
     class ByteBuffer {
     public:
-        using Allocator = TLSFAllocator<UpperAlloc>;
+        using Allocator = TLSFAllocator<HeapAllocator>;
         constexpr static uint64_t SingleExpandSize = 1024;
         constexpr static bool Expandable = true;
 

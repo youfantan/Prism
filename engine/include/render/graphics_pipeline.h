@@ -32,9 +32,12 @@ namespace Prism
             UniResourceStates required_states;
         } binding;
 
-        ConstantBufferBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding{ handle, required_states } {
-
+        ConstantBufferBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding{ handle, required_states } {}
+        ConstantBufferBinding(const ConstantBufferBinding&) = delete;
+        ConstantBufferBinding(ConstantBufferBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.res_handle = nullptr;
         }
+        NO_COPY_MOVE_ASSIGNOP(ConstantBufferBinding);
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -73,6 +76,11 @@ namespace Prism
         } binding;
 
         ReadOnlySSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
+        ReadOnlySSBOBinding(const ReadOnlySSBOBinding&) = delete;
+        ReadOnlySSBOBinding(ReadOnlySSBOBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.res_handle = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(ReadOnlySSBOBinding);
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -105,6 +113,11 @@ namespace Prism
         } binding;
 
         ReadWriteSSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
+        ReadWriteSSBOBinding(const ReadWriteSSBOBinding&) = delete;
+        ReadWriteSSBOBinding(ReadWriteSSBOBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.res_handle = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(ReadWriteSSBOBinding);
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -152,7 +165,13 @@ namespace Prism
         } binding;
 
         template<typename... Args>
+        requires (!(sizeof...(Args) == 1 && (std::is_same_v<std::remove_cvref_t<Args>, TextureHeapBinding> || ...)))
         TextureHeapBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
+        TextureHeapBinding(const TextureHeapBinding&) = delete;
+        TextureHeapBinding(TextureHeapBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.heap = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(TextureHeapBinding);
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -215,9 +234,10 @@ namespace Prism
     struct GraphicsPipelineResourceDependencies {
         std::tuple<ResourceBindings...> storage;
 
-        GraphicsPipelineResourceDependencies(const ResourceBindings&... bindings) : storage { bindings... } {
-
-        }
+        GraphicsPipelineResourceDependencies(ResourceBindings&&... bindings) : storage { std::move(bindings)... } {}
+        GraphicsPipelineResourceDependencies(const GraphicsPipelineResourceDependencies&) = delete;
+        GraphicsPipelineResourceDependencies(GraphicsPipelineResourceDependencies&& other) noexcept : storage(std::move(other.storage)) {}
+        NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineResourceDependencies);
 
         static std::vector<D3D12_ROOT_PARAMETER> BindRootParams() {
             std::vector<D3D12_ROOT_PARAMETER> result;
@@ -237,9 +257,9 @@ namespace Prism
         }
     };
 
-    template<FixedString Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset>
+    template<fixed_string_view Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset>
     struct IAElement {
-        constexpr static FixedString Name = Semantic;
+        constexpr static fixed_string_view Name = Semantic;
         constexpr static DXGI_FORMAT ElementFormat = Format;
         constexpr static uint32_t Index = SemanticIndex;
         constexpr static uint32_t ByteOffset = Offset;
@@ -280,6 +300,11 @@ namespace Prism
                 .stride = stride,
                 .states = required_states
             } } {}
+        VertexSlotBinding(const VertexSlotBinding&) = delete;
+        VertexSlotBinding(VertexSlotBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.vb.handle = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(VertexSlotBinding);
 
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const VertexSlotBinding& real) {
             cmdlist.BindVertexBuffers(Slot, { real.binding.vb });
@@ -301,6 +326,11 @@ namespace Prism
 
         IndexBufferBinding(VirtualResourceHandle handle, uint64_t offset = 0, uint32_t size = 0, UniResourceStates required_states = UniResourceStates::INDEX_BUFFER)
             : binding { handle, offset, size, required_states } {}
+        IndexBufferBinding(const IndexBufferBinding&) = delete;
+        IndexBufferBinding(IndexBufferBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.res_handle = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(IndexBufferBinding);
 
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const IndexBufferBinding& real) {
             constexpr auto fmt = (Format == DXGI_FORMAT_R16_UINT) ? UniIndexFormat::UINT16 : UniIndexFormat::UINT32;
@@ -312,9 +342,10 @@ namespace Prism
     struct GraphicsPipelineIADependencies {
         std::tuple<IABindings...> storage;
 
-        GraphicsPipelineIADependencies(const IABindings&... bindings) : storage { bindings... } {
-
-        }
+        GraphicsPipelineIADependencies(IABindings&&... bindings) : storage { std::move(bindings)... } {}
+        GraphicsPipelineIADependencies(const GraphicsPipelineIADependencies&) = delete;
+        GraphicsPipelineIADependencies(GraphicsPipelineIADependencies&& other) noexcept : storage(std::move(other.storage)) {}
+        NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineIADependencies);
 
         static std::vector<D3D12_INPUT_ELEMENT_DESC> BindInputElements() {
             std::vector<D3D12_INPUT_ELEMENT_DESC> result;
@@ -344,7 +375,13 @@ namespace Prism
         } binding;
 
         template<typename... Args>
+        requires (!(sizeof...(Args) == 1 && (std::is_same_v<std::remove_cvref_t<Args>, RenderTargetBinding> || ...)))
         RenderTargetBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
+        RenderTargetBinding(const RenderTargetBinding&) = delete;
+        RenderTargetBinding(RenderTargetBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.heap = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(RenderTargetBinding);
 
         static constexpr std::array<DXGI_FORMAT, sizeof...(RTElements)> CollectRTFormats() {
             return { RTElements.Format... };
@@ -381,7 +418,13 @@ namespace Prism
         } binding;
 
         template<typename... Args>
+        requires (!(sizeof...(Args) == 1 && (std::is_same_v<std::remove_cvref_t<Args>, DepthStencilBinding> || ...)))
         DepthStencilBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
+        DepthStencilBinding(const DepthStencilBinding&) = delete;
+        DepthStencilBinding(DepthStencilBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.heap = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(DepthStencilBinding);
 
         static constexpr DXGI_FORMAT CollectDSVFormat() {
             return DSFormat;
@@ -417,6 +460,9 @@ namespace Prism
         RenderTargetBinding<RTElements...> rt_binding;
 
         GraphicsPipelineTargetDependencies(DepthStencilBinding<DSFormat>&& ds_binding, RenderTargetBinding<RTElements...>&& rt_binding) : ds_binding(std::move(ds_binding)), rt_binding(std::move(rt_binding)) {}
+        GraphicsPipelineTargetDependencies(const GraphicsPipelineTargetDependencies&) = delete;
+        GraphicsPipelineTargetDependencies(GraphicsPipelineTargetDependencies&& other) noexcept : ds_binding(std::move(other.ds_binding)), rt_binding(std::move(other.rt_binding)) {}
+        NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineTargetDependencies);
 
         static constexpr std::array<DXGI_FORMAT, sizeof...(RTElements)> CollectRTFormats() {
             return RenderTargetBinding<RTElements...>::CollectRTFormats();
@@ -437,7 +483,7 @@ namespace Prism
         }
     };
 
-    template<size_t ShaderReg, size_t ShaderRegSpace, StaticSamplerDesc Config = {}, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
+    template<size_t ShaderReg, size_t ShaderRegSpace, StaticSamplerDesc Config, D3D12_SHADER_VISIBILITY ShaderVisibility>
     struct StaticSamplerBinding {
         constexpr static size_t Reg = ShaderReg;
         constexpr static size_t RegSpace = ShaderRegSpace;
@@ -576,6 +622,15 @@ namespace Prism
         GraphicsPipelineIADependencies<IABindings...> ia_dependencies;
         GraphicsPipelineResourceDependencies<ResourceBindings...> resource_dependencies;
 
+        GraphicsPipelineBindings(
+            GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>&& target_dependencies,
+            GraphicsPipelineIADependencies<IABindings...>&& ia_dependencies,
+            GraphicsPipelineResourceDependencies<ResourceBindings...>&& resource_dependencies
+        ) : target_dependencies(std::move(target_dependencies)), ia_dependencies(std::move(ia_dependencies)), resource_dependencies(std::move(resource_dependencies)) {}
+        GraphicsPipelineBindings(const GraphicsPipelineBindings&) = delete;
+        GraphicsPipelineBindings(GraphicsPipelineBindings&& other) noexcept : target_dependencies(std::move(other.target_dependencies)), ia_dependencies(std::move(other.ia_dependencies)), resource_dependencies(std::move(other.resource_dependencies)) {}
+        NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineBindings);
+
         void PrefillGraphicsTargetBindingCommands(UniGraphicsCommandList& cmdlist) const {
             GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>::BindGraphicsCommands(cmdlist, target_dependencies);
         }
@@ -647,9 +702,9 @@ namespace Prism
         }
 
         template<typename Bindings>
-        void FillCommands(UniGraphicsCommandList& cmdlist, const Bindings& bindings) const {
+        void PrefillCommands(UniGraphicsCommandList& cmdlist, const Bindings& bindings) const {
             if (bindings_type != typeid(std::remove_cv_t<std::decay_t<Bindings>>)) {
-                LFATAL("Cannot execute GraphicsProgram::FillCommands because Binding type not matched");
+                LFATAL("Cannot execute GraphicsProgram::PrefillCommands because Binding type not matched");
             }
             prefill(cmdlist, static_cast<const void*>(&bindings));
         }
@@ -674,8 +729,13 @@ namespace Prism
         GraphicsProgramHandle program;
         std::function<void(UniGraphicsCommandList&)> exec;
 
+        GraphicsDrawcall(const GraphicsDrawcall&) = delete;
+        GraphicsDrawcall(GraphicsDrawcall&& other) noexcept : program(other.program), exec(std::move(other.exec)) {
+            other.program = nullptr;
+        }
+
         void Record(UniGraphicsCommandList& cmdlist, const Bindings& bindings) const {
-            program->FillCommands(cmdlist, bindings);
+            program->PrefillCommands(cmdlist, bindings);
             exec(cmdlist);
             cmdlist.EndRenderPass();
         }

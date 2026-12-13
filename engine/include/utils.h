@@ -139,10 +139,10 @@ static void dx_assert(const char* callexpr, HRESULT result, const std::source_lo
     cls& operator=(cls&&) = delete;
 
 template<size_t N>
-    struct FixedString {
+    struct fixed_string_view {
     char value[N] {};
 
-    constexpr FixedString(const char (&str)[N]) {
+    constexpr fixed_string_view(const char (&str)[N]) {
         std::copy_n(str, N, value);
     }
 

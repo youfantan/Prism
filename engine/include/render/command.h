@@ -235,6 +235,10 @@ namespace Prism
             }
         }
 
+        void Wait(Fence& fence, uint64_t value) {
+            DXASSERT(queue_->Wait(fence, value));
+        }
+
         GPUSync BatchedCommit(const std::vector<std::function<void(uint64_t, ID3D12GraphicsCommandList*)>>& rps) {
             uint64_t fv = fence_.AssignAndIncrease();
             Recorder* select {};

@@ -47,7 +47,6 @@ namespace Prism {
         READBACK
     };
 
-    template<typename RAMAlloc, typename ResAlloc>
     class ResourceManager;
 
     template<D3D12_DESCRIPTOR_HEAP_TYPE Type>
@@ -70,7 +69,7 @@ namespace Prism {
     template<uint64_t BaseShaderReg, uint64_t ShaderRegSpace, uint64_t HeapSize, D3D12_SHADER_VISIBILITY ShaderVisibility>
     struct TextureHeapBinding;
 
-    template<FixedString Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset = D3D12_APPEND_ALIGNED_ELEMENT>
+    template<fixed_string_view Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset = D3D12_APPEND_ALIGNED_ELEMENT>
     struct IAElement;
 
     template<uint32_t Slot, D3D12_INPUT_CLASSIFICATION SlotClass, uint32_t StepRate, typename... Elements>
@@ -134,6 +133,4 @@ namespace Prism {
 
     struct UniCommandList;
     struct UniGraphicsCommandList;
-
-    class UniGraphicsCommandTranspilerD3D12;
 }

@@ -5,13 +5,8 @@
 #include "../render/types.h"
 
 namespace Prism {
-    struct UniGraphicsCommandList {
-        using ByteBuffer = ByteBuffer<HeapAllocator>;
-        using ByteBufferStream = ByteBufferStreamView<ByteBuffer>;
-
-        UniGraphicsCommandList(ByteBuffer::Allocator& allocator) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()) {
-
-        }
+    struct UniGraphicsCommandList : UniCommandList {
+        UniGraphicsCommandList(ByteBuffer::Allocator& allocator) : UniCommandList(allocator) {}
 
         void BeginRenderPass(const std::vector<UniColorAttachment>& color_attachments, const UniDepthStencilAttachment* depth_stencil = nullptr);
         void EndRenderPass();
@@ -31,10 +26,6 @@ namespace Prism {
         void ResourceBarrier(const std::vector<UniResourceBarrier>& barriers);
         void Close();
     private:
-        ByteBuffer buffer_;
-        ByteBufferStream stream_ { buffer_ };
-        std::set<VirtualResourceHandle> ref_handles_;
-        uint64_t cmd_idx_ {};
         bool in_render_pass_ { false };
 
         struct SynchronizeScope {
@@ -52,19 +43,8 @@ namespace Prism {
         std::deque<InsertBarrier> merged_auto_insert_barriers_;
         std::map<VirtualResourceHandle, UniResourceStates> exit_states_;
 
-        template<typename Cmd>
-        void AppendCommand(const Cmd& cmd) {
-            ++cmd_idx_;
-            stream_.Append(cmd);
-        }
-
-        template<typename Cmd, typename Elem>
-        void AppendCommandWithArray(const Cmd& cmd, const Elem* data, uint64_t count) {
-            ++cmd_idx_;
-            stream_.Append(cmd);
-            if (count > 0) stream_.Append(data, count * sizeof(Elem));
-        }
-
+        template<typename, fixed_string_view> friend class UniCommandTranspiler;
         friend UniGraphicsCommandTranspilerD3D12;
+        friend class RenderGraph;
     };
 }

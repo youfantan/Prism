@@ -6,9 +6,12 @@
 #include <vector>
 
 #include "../base.h"
+#include "../utils.h"
 #include "../io/alloc.h"
 #include "../io/buffer.h"
 #include "../render/types.h"
+#include "../render/context.h"
+#include "../render/resource.h"
 
 namespace Prism {
     template<uint16_t Prefix>
@@ -46,8 +49,12 @@ namespace Prism {
 
     DECL_UNIGRAPCMD_PREFIX(ResourceBarrier, 0x400);
 
+
+
     DECL_UNICOPYCMD_PREFIX(CopyBuffer, 0x000);
     DECL_UNICOPYCMD_PREFIX(CopyTexture, 0x001);
+
+    DECL_UNICOPYCMD_PREFIX(ResourceBarrier, 0x100);
 
     enum class UniResourceStates : uint32_t {
         UNDEFINED = 0,
@@ -181,10 +188,10 @@ namespace Prism {
         uint32_t src_x {}, src_y {}, src_z {};
         uint32_t dst_x {}, dst_y {}, dst_z {};
         uint32_t width {}, height {}, depth {};
+        uint64_t buffer_offset {};
     };
 
 #define DECL_UNIGRAPCMD(cmd) struct UniGraphicsCommand##cmd : UniCommandBase<UniGraphicsCommandPrefix_##cmd>
-#define DECL_UNICOPYCMD(cmd) struct UniCopyCommand##cmd : UniCommandBase<UniCopyCommandPrefix_##cmd>
 
     DECL_UNIGRAPCMD(BeginRenderPass) {
         uint32_t color_attachment_count {};
@@ -266,6 +273,8 @@ namespace Prism {
         uint64_t barriers_count {};
     };
 
+#define DECL_UNICOPYCMD(cmd) struct UniCopyCommand##cmd : UniCommandBase<UniCopyCommandPrefix_##cmd>
+
     DECL_UNICOPYCMD(CopyBuffer) {
         UniBufferCopyRegion region;
     };
@@ -274,5 +283,133 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
+    struct UniCommandList {
+        using ByteBuffer = ByteBuffer;
+        using ByteBufferStream = ByteBufferStreamView<ByteBuffer>;
+    protected:
+        ByteBuffer buffer_;
+        ByteBufferStream stream_ { buffer_ };
+        std::set<VirtualResourceHandle> ref_handles_;
+        uint64_t cmd_idx_ {};
+
+        UniCommandList(ByteBuffer::Allocator& allocator) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()) {
+
+        }
+
+        template<typename Cmd>
+        void AppendCommand(const Cmd& cmd) {
+            ++cmd_idx_;
+            stream_.Append(cmd);
+        }
+
+        template<typename Cmd, typename Elem>
+        void AppendCommandWithArray(const Cmd& cmd, const Elem* data, uint64_t count) {
+            ++cmd_idx_;
+            stream_.Append(cmd);
+            if (count > 0) stream_.Append(data, count * sizeof(Elem));
+        }
+    };
+
+    struct UniGraphicsCommandList;
+    struct UniCopyCommandList;
+    struct UniComputeCommandList;
+
+    template<typename CommandListType, fixed_string_view TranspilerName>
+    class UniCommandTranspiler {
+    protected:
+        CommandListType& list_;
+        CommandListType::ByteBuffer& buffer_ { list_.buffer_ };
+        CommandListType::ByteBufferStream& stream_ { list_.stream_ };
+        RenderContext& ctx_;
+
+        UniCommandTranspiler(CommandListType& list, RenderContext& ctx) : list_(list), ctx_(ctx) {
+
+        }
+
+        template<typename... Args>
+        void Throw(const std::source_location& loc, const std::string& fmt, Args&&... args) const {
+            microtrace::basic_logger::output<microtrace::log_level::FATAL>(loc, fmt, TranspilerName.view(), stream_.ReadPosition(), std::forward<Args>(args)...);
+        }
+
+#define UNI_TRANSPILER_THROW(fmt, ...) Throw(std::source_location::current(), "Error occurred in {} | CommandBuffer[{}] | " fmt __VA_OPT__(,) __VA_ARGS__)
+
+        template<typename T>
+        T TryFetchCmd(uint16_t prefix) {
+            stream_.ReadPosition() -= sizeof(uint16_t);
+            T t;
+            if (!stream_.Fetch(t)) {
+                UNI_TRANSPILER_THROW("cannot fetch command: command buffer is illegal(EOF)");
+            }
+            return t;
+        }
+
+        template<typename T>
+        void TryFetchArray(T* dst, uint64_t count, uint16_t prefix) {
+            for (uint64_t i = 0; i < count; ++i) {
+                if (!stream_.Fetch(dst[i])) {
+                    UNI_TRANSPILER_THROW("cannot fetch command array: command buffer is illegal(EOF)");
+                }
+            }
+        }
+
+        ID3D12Resource* ResolveResource(VirtualResourceHandle handle, const char* cmd_name) const {
+            if (handle == nullptr || handle->real_handle == nullptr) {
+                UNI_TRANSPILER_THROW("Cannot translate '{}': resource or real handle is nullptr", cmd_name);
+            }
+            auto* r = handle->real_handle;
+            return r->GetLayers() == 1 ? (*r)[0] : (*r)[ctx_.GetBufferIndex()];
+        }
+
+        static D3D12_RESOURCE_STATES TranslateState(UniResourceStates s) {
+            if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return D3D12_RESOURCE_STATE_COMMON;
+            uint32_t out = 0;
+            if (HasAnyState(s, UniResourceStates::VERTEX_BUFFER | UniResourceStates::CONSTANT_BUFFER)) out |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+            if (HasAnyState(s, UniResourceStates::INDEX_BUFFER)) out |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
+            if (HasAnyState(s, UniResourceStates::INDIRECT_DRAW)) out |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            if (HasAnyState(s, UniResourceStates::PIXEL_SHADER_RESOURCES)) out |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (HasAnyState(s, UniResourceStates::NON_PIXEL_SHADER_RESOURCES | UniResourceStates::COMPUTE_SHADER_RESOURCE)) out |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (HasAnyState(s, UniResourceStates::DEPTH_READ)) out |= D3D12_RESOURCE_STATE_DEPTH_READ;
+            if (HasAnyState(s, UniResourceStates::COPY_SOURCE)) out |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+            if (HasAnyState(s, UniResourceStates::RESOLVE_SOURCE)) out |= D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+            if (HasAnyState(s, UniResourceStates::RENDER_TARGET)) out |= D3D12_RESOURCE_STATE_RENDER_TARGET;
+            if (HasAnyState(s, UniResourceStates::DEPTH_WRITE)) out |= D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            if (HasAnyState(s, UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV)) out |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (HasAnyState(s, UniResourceStates::COPY_DESTINATION)) out |= D3D12_RESOURCE_STATE_COPY_DEST;
+            if (HasAnyState(s, UniResourceStates::RESOLVE_DESTINATION)) out |= D3D12_RESOURCE_STATE_RESOLVE_DEST;
+            if (HasAnyState(s, UniResourceStates::PRESENT)) out |= D3D12_RESOURCE_STATE_PRESENT;
+            return static_cast<D3D12_RESOURCE_STATES>(out);
+        }
+
+        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(UniResourceBarrier barrier) const {
+            auto* res = ResolveResource(barrier.ref_resource, "ResourceBarrier");
+            const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
+            const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
+            if (before_uav && after_uav) {
+                return D3D12_RESOURCE_BARRIER {
+                    .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    .UAV = {
+                        .pResource = res
+                    }
+                };
+            }
+            const auto d3d_before = TranslateState(barrier.before);
+            const auto d3d_after = TranslateState(barrier.after);
+            if (d3d_before == d3d_after) return std::nullopt;
+            return D3D12_RESOURCE_BARRIER {
+                .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                .Transition = {
+                    .pResource = res,
+                    .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    .StateBefore = d3d_before,
+                    .StateAfter = d3d_after
+                }
+            };
+        }
+    };
+
+    class UniGraphicsCommandTranspilerD3D12;
+    class UniCopyCommandTranspilerD3D12;
 
 }

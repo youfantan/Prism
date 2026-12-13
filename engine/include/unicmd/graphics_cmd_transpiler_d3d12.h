@@ -2,47 +2,12 @@
 
 #include <optional>
 
-#include "unicmds.h"
-#include "../render/context.h"
-#include "../render/resource.h"
+#include "graphics_cmd_list.h"
 
 namespace Prism {
-    class UniGraphicsCommandTranspilerD3D12 {
-        UniGraphicsCommandList& list_;
-        UniGraphicsCommandList::ByteBuffer& buffer_ { list_.buffer_ };
-        UniGraphicsCommandList::ByteBufferStream& stream_ { list_.stream_ };
-        RenderContext& ctx_;
+    class UniGraphicsCommandTranspilerD3D12 : UniCommandTranspiler<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
         uint64_t cmd_idx_ {};
         ID3D12DescriptorHeap* bound_srv_heap_ {};
-
-#define UGCT_THROW(fmt, ...) LFATAL("Error occurred in UniGraphicsCommandTranspilerD3D12 | CommandBuffer[{}] | " fmt, stream_.ReadPosition() __VA_OPT__(,) __VA_ARGS__)
-
-        template<typename T>
-        T TryFetchCmd(uint16_t prefix) {
-            stream_.ReadPosition() -= sizeof(uint16_t);
-            T t;
-            if (!stream_.Fetch(t)) {
-                LFATAL("cannot fetch UniGraphicsCommand: command buffer is illegal(EOF). At bytes [{}], prefix {}", stream_.ReadPosition(), prefix);
-            }
-            return t;
-        }
-
-        template<typename T>
-        void TryFetchArray(T* dst, uint64_t count, uint16_t prefix) {
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!stream_.Fetch(dst[i])) {
-                    LFATAL("cannot fetch UniGraphicsCommand array: command buffer is illegal(EOF). At bytes [{}], prefix {}", stream_.ReadPosition(), prefix);
-                }
-            }
-        }
-
-        ID3D12Resource* ResolveResource(VirtualResourceHandle handle, const char* cmd_name) const {
-            if (handle == nullptr || handle->real_handle == nullptr) {
-                UGCT_THROW("Cannot translate '{}': resource or real handle is nullptr", cmd_name);
-            }
-            auto* r = handle->real_handle;
-            return r->GetLayers() == 1 ? (*r)[0] : (*r)[ctx_.GetBufferIndex()];
-        }
 
         static D3D_PRIMITIVE_TOPOLOGY TranslateTopology(UniPrimitiveTopology topology) {
             switch (topology) {
@@ -55,72 +20,28 @@ namespace Prism {
             }
         }
 
-        static D3D12_RESOURCE_STATES TranslateState(UniResourceStates s) {
-            if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return D3D12_RESOURCE_STATE_COMMON;
-            uint32_t out = 0;
-            if (HasAnyState(s, UniResourceStates::VERTEX_BUFFER | UniResourceStates::CONSTANT_BUFFER)) out |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-            if (HasAnyState(s, UniResourceStates::INDEX_BUFFER)) out |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
-            if (HasAnyState(s, UniResourceStates::INDIRECT_DRAW)) out |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-            if (HasAnyState(s, UniResourceStates::PIXEL_SHADER_RESOURCES)) out |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            if (HasAnyState(s, UniResourceStates::NON_PIXEL_SHADER_RESOURCES | UniResourceStates::COMPUTE_SHADER_RESOURCE)) out |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            if (HasAnyState(s, UniResourceStates::DEPTH_READ)) out |= D3D12_RESOURCE_STATE_DEPTH_READ;
-            if (HasAnyState(s, UniResourceStates::COPY_SOURCE)) out |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-            if (HasAnyState(s, UniResourceStates::RESOLVE_SOURCE)) out |= D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-            if (HasAnyState(s, UniResourceStates::RENDER_TARGET)) out |= D3D12_RESOURCE_STATE_RENDER_TARGET;
-            if (HasAnyState(s, UniResourceStates::DEPTH_WRITE)) out |= D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            if (HasAnyState(s, UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV)) out |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (HasAnyState(s, UniResourceStates::COPY_DESTINATION)) out |= D3D12_RESOURCE_STATE_COPY_DEST;
-            if (HasAnyState(s, UniResourceStates::RESOLVE_DESTINATION)) out |= D3D12_RESOURCE_STATE_RESOLVE_DEST;
-            if (HasAnyState(s, UniResourceStates::PRESENT)) out |= D3D12_RESOURCE_STATE_PRESENT;
-            return static_cast<D3D12_RESOURCE_STATES>(out);
-        }
-
-        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(UniResourceBarrier barrier) const {
-            auto* res = ResolveResource(barrier.ref_resource, "ResourceBarrier");
-            const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
-            const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
-            if (before_uav && after_uav) {
-                return D3D12_RESOURCE_BARRIER {
-                    .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    .UAV = {
-                        .pResource = res
-                    }
-                };
-            }
-            const auto d3d_before = TranslateState(barrier.before);
-            const auto d3d_after = TranslateState(barrier.after);
-            if (d3d_before == d3d_after) return std::nullopt;
-            return D3D12_RESOURCE_BARRIER {
-                .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                .Transition = {
-                    .pResource = res,
-                    .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    .StateBefore = d3d_before,
-                    .StateAfter = d3d_after
-                }
-            };
-        }
-
     public:
-        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : list_(list), ctx_(ctx) {}
+        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspiler(list, ctx) {}
 
         void Translate(ID3D12GraphicsCommandList* list) {
+            stream_.ReadPosition() = 0;
+            cmd_idx_ = 0;
+            bound_srv_heap_ = nullptr;
             uint16_t prefix;
-            auto& insert_barriers = list_.merged_auto_insert_barriers_;
+            const auto& insert_barriers = list_.merged_auto_insert_barriers_;
+            size_t barrier_idx = 0;
             while (stream_.Fetch(prefix)) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
-                while (!insert_barriers.empty() && insert_barriers.front().cmd_idx == cmd_idx_) {
-                    if (auto b = TranslateBarrier(insert_barriers.front().barrier)) barriers.push_back(*b);
-                    insert_barriers.pop_front();
+                while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
+                    if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
+                    ++barrier_idx;
                 }
                 if (!barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(barriers.size()), barriers.data());
                 switch (prefix) {
                     case UniGraphicsCommandPrefix_BeginRenderPass: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandBeginRenderPass>(prefix);
                         if (cmd.color_attachment_count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
-                            UGCT_THROW("Cannot translate 'BeginRenderPass': color attachment count {} exceeds limit {}", cmd.color_attachment_count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+                            UNI_TRANSPILER_THROW("Cannot translate 'BeginRenderPass': color attachment count {} exceeds limit {}", cmd.color_attachment_count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
                         }
                         UniColorAttachment colors[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
                         TryFetchArray(colors, cmd.color_attachment_count, prefix);
@@ -154,7 +75,7 @@ namespace Prism {
                     case UniGraphicsCommandPrefix_SetViewPorts: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandSetViewPorts>(prefix);
                         if (cmd.count > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) {
-                            UGCT_THROW("Cannot translate 'SetViewPorts': count {} exceeds limit {}", cmd.count, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+                            UNI_TRANSPILER_THROW("Cannot translate 'SetViewPorts': count {} exceeds limit {}", cmd.count, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
                         }
                         UniViewport uni_vps[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
                         D3D12_VIEWPORT vps[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
@@ -175,7 +96,7 @@ namespace Prism {
                     case UniGraphicsCommandPrefix_SetScissorRects: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandSetScissorRects>(prefix);
                         if (cmd.count > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) {
-                            UGCT_THROW("Cannot translate 'SetScissorRects': count {} exceeds limit {}", cmd.count, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+                            UNI_TRANSPILER_THROW("Cannot translate 'SetScissorRects': count {} exceeds limit {}", cmd.count, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
                         }
                         UniRect uni_rects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
                         D3D12_RECT rects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
@@ -207,7 +128,7 @@ namespace Prism {
                     case UniGraphicsCommandPrefix_BindVertexBuffers: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandBindVertexBuffers>(prefix);
                         if (cmd.count > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
-                            UGCT_THROW("Cannot translate 'BindVertexBuffers': count {} exceeds limit {}", cmd.count, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+                            UNI_TRANSPILER_THROW("Cannot translate 'BindVertexBuffers': count {} exceeds limit {}", cmd.count, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
                         }
                         UniVertexBufferBinding bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
                         D3D12_VERTEX_BUFFER_VIEW views[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
@@ -240,7 +161,7 @@ namespace Prism {
                     }
                     case UniGraphicsCommandPrefix_BindDescriptorSet: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandBindDescriptorSet>(prefix);
-                        if (cmd.heap == nullptr) UGCT_THROW("Cannot translate 'BindDescriptorSet': TextureHeap is nullptr");
+                        if (cmd.heap == nullptr) UNI_TRANSPILER_THROW("Cannot translate 'BindDescriptorSet': TextureHeap is nullptr");
                         if (ID3D12DescriptorHeap* raw_heap = *cmd.heap; raw_heap != bound_srv_heap_) {
                             list->SetDescriptorHeaps(1, &raw_heap);
                             bound_srv_heap_ = raw_heap;
@@ -323,12 +244,17 @@ namespace Prism {
                         break;
                     }
                     default: {
-                        UGCT_THROW("Unknown UniGraphicsCommand prefix '0x{:04X}'", prefix);
+                        UNI_TRANSPILER_THROW("Unknown UniGraphicsCommand prefix '0x{:04X}'", prefix);
                     }
                 }
                 ++cmd_idx_;
             }
-
+            std::vector<D3D12_RESOURCE_BARRIER> trailing_barriers;
+            while (barrier_idx < insert_barriers.size()) {
+                if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) trailing_barriers.push_back(*b);
+                ++barrier_idx;
+            }
+            if (!trailing_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(trailing_barriers.size()), trailing_barriers.data());
         }
 
         std::tuple<uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
