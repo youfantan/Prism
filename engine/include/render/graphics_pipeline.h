@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -12,21 +13,26 @@
 
 #include "resource.h"
 #include "../base.h"
+#include "types.h"
+#include "../unicmd/graphics_cmd_list.h"
 
 namespace Prism
 {
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
-    struct CBVBinding {
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    struct ConstantBufferBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
+        constexpr static UniResourceStates DefaultStates() {
+            return UniResourceStates::CONSTANT_BUFFER;
+        }
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
+            UniResourceStates required_states;
         } binding;
 
-        template<typename... Args>
-        CBVBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
+        ConstantBufferBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding{ handle, required_states } {
 
         }
 
@@ -41,41 +47,32 @@ namespace Prism
             });
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, uint32_t rpi, CBVBinding& real) {
-            cmd->SetGraphicsRootConstantBufferView(rpi, (*real.binding.res_handle->real_handle)[0]->GetGPUVirtualAddress());
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const CBVBinding& real) {
-            if constexpr (sizeof...(RequiredStates) == 0) {
-                usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                    .handle = real.binding.res_handle,
-                    .access = ResourceAccess::READ
-                });
-            } else {
-                usages.push_back({
-                    .state = (RequiredStates | ...),
-                    .handle = real.binding.res_handle,
-                    .access = ResourceAccess::READ
-                });
-            }
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ConstantBufferBinding& real) {
+            cmdlist.BindConstantBuffer(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
         }
     };
 
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
-    struct SRVBinding {
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    struct ReadOnlySSBOBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
+        constexpr static UniResourceStates DefaultStates() {
+            if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
+                return UniResourceStates::PIXEL_SHADER_RESOURCES;
+            } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
+                return UniResourceStates::PIXEL_SHADER_RESOURCES | UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
+            } else {
+                return UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
+            }
+        }
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
+            UniResourceStates required_states;
         } binding;
 
-        template<typename... Args>
-        SRVBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        ReadOnlySSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -88,56 +85,26 @@ namespace Prism
             });
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, uint32_t rpi, SRVBinding& real) {
-            cmd->SetGraphicsRootShaderResourceView(rpi, (*real.binding.res_handle->real_handle)[0]->GetGPUVirtualAddress());
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const SRVBinding& real) {
-            if constexpr (sizeof...(RequiredStates) == 0) {
-                if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
-                    usages.push_back({
-                        .state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        .handle = real.binding.res_handle,
-                        .access = ResourceAccess::READ
-                    });
-                } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
-                    usages.push_back({
-                        .state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-                        .handle = real.binding.res_handle,
-                        .access = ResourceAccess::READ
-                    });
-                } else {
-                    usages.push_back({
-                        .state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        .handle = real.binding.res_handle,
-                        .access = ResourceAccess::READ
-                    });
-                }
-            } else {
-                usages.push_back({
-                    .state = (RequiredStates | ...),
-                    .handle = real.binding.res_handle,
-                    .access = ResourceAccess::READ
-                });
-            }
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ReadOnlySSBOBinding& real) {
+            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
         }
     };
 
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, ResourceAccess ResAccess, D3D12_SHADER_VISIBILITY ShaderVisibility, D3D12_RESOURCE_STATES... RequiredStates>
-    struct UAVBinding {
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    struct ReadWriteSSBOBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static ResourceAccess Access = ResAccess;
+        constexpr static UniResourceStates DefaultStates() {
+            return UniResourceStates::GRAPHICS_UAV;
+        }
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
+            UniResourceStates required_states;
         } binding;
 
-        template<typename... Args>
-        UAVBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        ReadWriteSSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -150,25 +117,8 @@ namespace Prism
             });
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, uint32_t rpi, UAVBinding& real) {
-            cmd->SetGraphicsRootUnorderedAccessView(rpi, (*real.binding.res_handle->real_handle)[0]->GetGPUVirtualAddress());
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, UAVBinding& real) {
-            if constexpr (sizeof...(RequiredStates) == 0) {
-                usages.push_back({
-                    .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    .handle = real.binding.res_handle,
-                    .access = Access
-                });
-            } else {
-                usages.push_back({
-                    .state = (RequiredStates | ...),
-                    .handle = real.binding.res_handle,
-                    .access = Access
-                });
-            }
-
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ReadWriteSSBOBinding& real) {
+            cmdlist.BindReadWriteSSBO(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
         }
     };
 
@@ -177,7 +127,15 @@ namespace Prism
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static ResourceAccess Access = ResourceAccess::READ;
+        constexpr static UniResourceStates DefaultStates() {
+            if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
+                return UniResourceStates::PIXEL_SHADER_RESOURCES;
+            } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
+                return UniResourceStates::PIXEL_SHADER_RESOURCES | UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
+            } else {
+                return UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
+            }
+        }
 
         constexpr static D3D12_DESCRIPTOR_RANGE Range {
             .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -190,12 +148,11 @@ namespace Prism
         struct RuntimeBinding {
             TextureHeap* heap;
             std::vector<TextureHeap::Handle> ref_handles;
+            UniResourceStates required_states { UniResourceStates::UNDEFINED };
         } binding;
 
         template<typename... Args>
-        TextureHeapBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        TextureHeapBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
@@ -208,29 +165,13 @@ namespace Prism
             });
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, uint32_t rpi, TextureHeapBinding& real) {
-            cmd->SetGraphicsRootDescriptorTable(rpi, (*real.binding.heap)->GetGPUDescriptorHandleForHeapStart());
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const TextureHeapBinding& real) {
-            for (auto h : real.binding.ref_handles) {
-                D3D12_RESOURCE_STATES state;
-                if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
-                    state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
-                    state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-                } else {
-                    state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                }
-                usages.push_back({
-                    .state = state,
-                    .handle = real.binding.heap->GetResourceHandle(h),
-                    .access = Access
-                });
-            }
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const TextureHeapBinding& real) {
+            cmdlist.BindDescriptorSet(rpi, real.binding.heap, 0, true, real.binding.ref_handles,
+                real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
         }
     };
 
+/*
     template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
     requires (sizeof(T) % 4 == 0)
     struct Const32BitsBinding {
@@ -268,6 +209,7 @@ namespace Prism
 
         }
     };
+*/
 
     template<typename... ResourceBindings>
     struct GraphicsPipelineResourceDependencies {
@@ -283,28 +225,19 @@ namespace Prism
             return result;
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, GraphicsPipelineResourceDependencies& real) {
-            uint64_t rpi {};
-            auto bind = [cmd, &rpi]<typename Binding>(Binding& binding) {
-                Binding::BindGraphicsCommands(cmd, rpi, binding);
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
+            uint32_t rpi {};
+            auto bind = [&cmdlist, &rpi]<typename Binding>(const Binding& binding) {
+                Binding::BindGraphicsCommands(cmdlist, rpi, binding);
                 ++rpi;
             };
-            std::apply([&](auto&... values) {
-                (bind(values), ...);
-            }, real.storage);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, GraphicsPipelineResourceDependencies& real) {
-            auto collect = [&]<typename Binding>(Binding& binding) {
-                Binding::CollectResourcesUsages(usages, binding);
-            };
             std::apply([&](const auto&... values) {
-                (collect(values), ...);
+                (bind(values), ...);
             }, real.storage);
         }
     };
 
-    template<FixedString Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset = D3D12_APPEND_ALIGNED_ELEMENT>
+    template<FixedString Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset>
     struct IAElement {
         constexpr static FixedString Name = Semantic;
         constexpr static DXGI_FORMAT ElementFormat = Format;
@@ -336,48 +269,24 @@ namespace Prism
         }
 
         struct RuntimeBinding {
-            VirtualResourceHandle res_handle;
-            D3D12_VERTEX_BUFFER_VIEW view;
+            UniVertexBufferBinding vb;
         } binding;
 
-        VertexSlotBinding(VirtualResourceHandle handle) : binding{ handle } {
-            auto desc = handle->real_handle->GetDesc();
-            uint32_t stride {};
-            if (desc.Format == DXGI_FORMAT_R32_FLOAT) {
-                stride = 4;
-            } else if (desc.Format == DXGI_FORMAT_R16_FLOAT) {
-                stride = 2;
-            } else {
-                LFATAL("unrecognized vertex buffer format: {}, expect fp16 or fp32", static_cast<uint32_t>(desc.Format));
-            }
-            binding.view = {
-                .BufferLocation = {},
-                .SizeInBytes = static_cast<uint32_t>(desc.Width * stride),
-                .StrideInBytes = stride
-            };
-        }
+        VertexSlotBinding(VirtualResourceHandle handle, uint32_t stride, uint64_t offset = 0, uint32_t size = 0, UniResourceStates required_states = UniResourceStates::VERTEX_BUFFER)
+            : binding { UniVertexBufferBinding {
+                .handle = handle,
+                .offset = offset,
+                .size = size,
+                .stride = stride,
+                .states = required_states
+            } } {}
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, VertexSlotBinding& real) {
-            real.binding.view.BufferLocation = (*real.binding.res_handle->real_handle)[0]->GetGPUVirtualAddress();
-            cmd->IASetVertexBuffers(Slot, 1, &real.binding.view);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const VertexSlotBinding& real) {
-            usages.push_back({
-                .state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                .handle = real.binding.res_handle,
-                .access = ResourceAccess::READ
-            });
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const VertexSlotBinding& real) {
+            cmdlist.BindVertexBuffers(Slot, { real.binding.vb });
         }
     };
 
-    template<UINT Slot, typename... Elements>
-    using PerVertexSlotBinding = VertexSlotBinding<Slot, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0, Elements...>;
-
-    template<UINT Slot, UINT StepRate, typename... Elements>
-    using PerInstanceSlotBinding = VertexSlotBinding<Slot, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, StepRate, Elements...>;
-
-    template<DXGI_FORMAT Format = DXGI_FORMAT_R32_UINT>
+    template<DXGI_FORMAT Format>
     struct IndexBufferBinding {
         constexpr static DXGI_FORMAT IndexFormat = Format;
 
@@ -385,37 +294,17 @@ namespace Prism
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
-            D3D12_INDEX_BUFFER_VIEW view;
+            uint64_t offset;
+            uint32_t size;
+            UniResourceStates required_states;
         } binding;
 
-        IndexBufferBinding(VirtualResourceHandle handle) : binding{ handle } {
-            auto desc = handle->real_handle->GetDesc();
-            uint32_t stride {};
-            if (desc.Format == DXGI_FORMAT_R32_UINT) {
-                stride = 4;
-            } else if (desc.Format == DXGI_FORMAT_R16_UINT) {
-                stride = 2;
-            } else {
-                LFATAL("unrecognized vertex buffer format: {}, expect uint16 or uint32", static_cast<uint32_t>(desc.Format));
-            }
-            binding.view = D3D12_INDEX_BUFFER_VIEW {
-                .BufferLocation = {},
-                .SizeInBytes = static_cast<uint32_t>(desc.Width * stride),
-                .Format = desc.Format
-            };
-        }
+        IndexBufferBinding(VirtualResourceHandle handle, uint64_t offset = 0, uint32_t size = 0, UniResourceStates required_states = UniResourceStates::INDEX_BUFFER)
+            : binding { handle, offset, size, required_states } {}
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, IndexBufferBinding& real) {
-            real.binding.view.BufferLocation = (*real.binding.res_handle->real_handle)[0]->GetGPUVirtualAddress();
-            cmd->IASetIndexBuffer(&real.binding.view);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const IndexBufferBinding& real) {
-            usages.push_back({
-                .state = D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                .handle = real.binding.res_handle,
-                .access = ResourceAccess::READ
-            });
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const IndexBufferBinding& real) {
+            constexpr auto fmt = (Format == DXGI_FORMAT_R16_UINT) ? UniIndexFormat::UINT16 : UniIndexFormat::UINT32;
+            cmdlist.BindIndexBuffer(real.binding.res_handle, fmt, real.binding.offset, real.binding.size, real.binding.required_states);
         }
     };
 
@@ -433,31 +322,13 @@ namespace Prism
             return result;
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, GraphicsPipelineIADependencies& real) {
-            auto bind = [cmd]<typename Binding>(Binding& binding) {
-                Binding::BindGraphicsCommands(cmd, binding);
-            };
-            std::apply([&](auto&... values) {
-                (bind(values), ...);
-            }, real.storage);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const GraphicsPipelineIADependencies& real) {
-            auto collect = [&]<typename Binding>(const Binding& binding) {
-                Binding::CollectResourcesUsages(usages, binding);
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineIADependencies& real) {
+            auto bind = [&cmdlist]<typename Binding>(const Binding& binding) {
+                Binding::BindGraphicsCommands(cmdlist, binding);
             };
             std::apply([&](const auto&... values) {
-                (collect(values), ...);
+                (bind(values), ...);
             }, real.storage);
-        }
-    };
-
-    struct RenderTargetElement {
-        DXGI_FORMAT Format;
-        D3D12_RESOURCE_STATES RequiredStates;
-
-        constexpr RenderTargetElement(DXGI_FORMAT Format, D3D12_RESOURCE_STATES RequiredStates = D3D12_RESOURCE_STATE_RENDER_TARGET) : Format(Format), RequiredStates(RequiredStates) {
-
         }
     };
 
@@ -467,72 +338,67 @@ namespace Prism
         struct RuntimeBinding {
             RTVHeap* heap;
             std::array<RTVHeap::Handle, sizeof...(RTElements)> ref_handles;
+            UniLoadOp load_op { UniLoadOp::LOAD };
+            UniStoreOp store_op { UniStoreOp::STORE };
+            std::array<float, 4> clear_color { 0.0f, 0.0f, 0.0f, 1.0f };
         } binding;
 
         template<typename... Args>
-        RenderTargetBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        RenderTargetBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
 
         static constexpr std::array<DXGI_FORMAT, sizeof...(RTElements)> CollectRTFormats() {
             return { RTElements.Format... };
         }
 
-        static std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTElements)> CollectRuntimeHandles(RenderTargetBinding& real) {
-            std::array<D3D12_CPU_DESCRIPTOR_HANDLE, sizeof...(RTElements)> cpu_handles {};
-            auto* rtv_heap = real.binding.heap;
-            auto& ref_handles = real.binding.ref_handles;
-            for (size_t i = 0; i < ref_handles.size(); ++i) {
-                cpu_handles[i] = rtv_heap->GetCPUHandle(ref_handles[i]);
+        static std::vector<UniColorAttachment> CollectColorAttachments(const RenderTargetBinding& real) {
+            std::vector<UniColorAttachment> attachments;
+            attachments.reserve(sizeof...(RTElements));
+            for (auto h : real.binding.ref_handles) {
+                attachments.push_back({
+                    .heap = real.binding.heap,
+                    .handle = h,
+                    .load_op = real.binding.load_op,
+                    .store_op = real.binding.store_op,
+                    .clear_color = { real.binding.clear_color[0], real.binding.clear_color[1], real.binding.clear_color[2], real.binding.clear_color[3] }
+                });
             }
-            return cpu_handles;
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const RenderTargetBinding& real) {
-            (usages.push_back({
-                    .state = RTElements.RequiredStates,
-                    .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handles),
-                    .access = ResourceAccess::WRITE
-            }), ...);
+            return attachments;
         }
     };
 
-    template<DXGI_FORMAT DSFormat, D3D12_RESOURCE_STATES... RequiredStates>
+    template<DXGI_FORMAT DSFormat>
     struct DepthStencilBinding {
         struct RuntimeBinding {
             DSVHeap* heap;
             DSVHeap::Handle ref_handle;
+            UniLoadOp depth_load_op { UniLoadOp::LOAD };
+            UniStoreOp depth_store_op { UniStoreOp::STORE };
+            UniLoadOp stencil_load_op { UniLoadOp::DONT_CARE };
+            UniStoreOp stencil_store_op { UniStoreOp::DONT_CARE };
+            float clear_depth { 1.0f };
+            uint8_t clear_stencil { 0 };
+            UniResourceStates required_states { UniResourceStates::DEPTH_WRITE };
         } binding;
 
         template<typename... Args>
-        DepthStencilBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        DepthStencilBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
 
         static constexpr DXGI_FORMAT CollectDSVFormat() {
             return DSFormat;
         }
 
-        static D3D12_CPU_DESCRIPTOR_HANDLE CollectRuntimeHandles(DepthStencilBinding& real) {
-            auto* dsv_heap = real.binding.heap;
-            auto dsv_handle = real.binding.ref_handle;
-            return dsv_heap->GetCPUHandle(dsv_handle);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const DepthStencilBinding& real) {
-            if constexpr (sizeof...(RequiredStates) == 0) {
-                usages.push_back({
-                        .state = D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                        .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handle),
-                        .access = ResourceAccess::WRITE
-                });
-            } else {
-                usages.push_back({
-                        .state = (RequiredStates | ...),
-                        .handle = real.binding.heap->GetResourceHandle(real.binding.ref_handle),
-                        .access = ResourceAccess::WRITE
-                });
-            }
+        static UniDepthStencilAttachment MakeDepthAttachment(const DepthStencilBinding& real) {
+            return {
+                .heap = real.binding.heap,
+                .handle = real.binding.ref_handle,
+                .depth_load_op = real.binding.depth_load_op,
+                .depth_store_op = real.binding.depth_store_op,
+                .stencil_load_op = real.binding.stencil_load_op,
+                .stencil_store_op = real.binding.stencil_store_op,
+                .clear_depth = real.binding.clear_depth,
+                .clear_stencil = real.binding.clear_stencil,
+                .states = real.binding.required_states
+            };
         }
     };
 
@@ -541,56 +407,34 @@ namespace Prism
 
     };
 
-    template<DXGI_FORMAT DSFormat, DXGI_FORMAT... RTFormats>
+    template<DXGI_FORMAT DSFormat, RenderTargetElement... RTElements>
     struct GraphicsPipelineTargetDependencies
     <
         DepthStencilBinding<DSFormat>,
-        RenderTargetBinding<RTFormats...>
+        RenderTargetBinding<RTElements...>
     > {
         DepthStencilBinding<DSFormat> ds_binding;
-        RenderTargetBinding<RTFormats...> rt_binding;
+        RenderTargetBinding<RTElements...> rt_binding;
 
-        GraphicsPipelineTargetDependencies(DepthStencilBinding<DSFormat>&& ds_binding, RenderTargetBinding<RTFormats...>&& rt_binding) : rt_binding(std::move(rt_binding)), ds_binding(std::move(ds_binding)) {
+        GraphicsPipelineTargetDependencies(DepthStencilBinding<DSFormat>&& ds_binding, RenderTargetBinding<RTElements...>&& rt_binding) : ds_binding(std::move(ds_binding)), rt_binding(std::move(rt_binding)) {}
 
-        }
-
-        static constexpr std::array<DXGI_FORMAT, sizeof...(RTFormats)> CollectRTFormats() {
-            return RenderTargetBinding<RTFormats...>::CollectRTFormats();
+        static constexpr std::array<DXGI_FORMAT, sizeof...(RTElements)> CollectRTFormats() {
+            return RenderTargetBinding<RTElements...>::CollectRTFormats();
         }
 
         static constexpr DXGI_FORMAT CollectDSFormat() {
             return DepthStencilBinding<DSFormat>::CollectDSVFormat();
         }
 
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const GraphicsPipelineTargetDependencies& real) {
-            DepthStencilBinding<DSFormat>::CollectResourcesUsages(usages, real.ds_binding);
-            RenderTargetBinding<RTFormats...>::CollectResourcesUsages(usages, real.rt_binding);
-        }
-
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, GraphicsPipelineTargetDependencies& real) {
-            auto rtv_handles = RenderTargetBinding<RTFormats...>::CollectRuntimeHandles(real.rt_binding);
-            const D3D12_CPU_DESCRIPTOR_HANDLE* rtv_ptr = rtv_handles.empty() ? nullptr : rtv_handles.data();
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineTargetDependencies& real) {
+            auto colors = RenderTargetBinding<RTElements...>::CollectColorAttachments(real.rt_binding);
             if constexpr (DSFormat != DXGI_FORMAT_UNKNOWN) {
-                auto dsv_handle = DepthStencilBinding<DSFormat>::CollectRuntimeHandles(real.ds_binding);
-                cmd->OMSetRenderTargets(static_cast<UINT>(rtv_handles.size()), rtv_ptr, FALSE, &dsv_handle);
+                auto ds = DepthStencilBinding<DSFormat>::MakeDepthAttachment(real.ds_binding);
+                cmdlist.BeginRenderPass(colors, &ds);
             } else {
-                cmd->OMSetRenderTargets(static_cast<UINT>(rtv_handles.size()), rtv_ptr, FALSE, nullptr);
+                cmdlist.BeginRenderPass(colors, nullptr);
             }
         }
-    };
-
-
-    struct StaticSamplerDesc {
-        D3D12_FILTER Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        D3D12_TEXTURE_ADDRESS_MODE AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        D3D12_TEXTURE_ADDRESS_MODE AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        D3D12_TEXTURE_ADDRESS_MODE AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        FLOAT MipLODBias = 0.0f;
-        UINT MaxAnisotropy = 16;
-        D3D12_COMPARISON_FUNC ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-        D3D12_STATIC_BORDER_COLOR BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
-        FLOAT MinLOD = 0.0f;
-        FLOAT MaxLOD = D3D12_FLOAT32_MAX;
     };
 
     template<size_t ShaderReg, size_t ShaderRegSpace, StaticSamplerDesc Config = {}, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
@@ -701,11 +545,6 @@ namespace Prism
         }
     };
 
-    template<typename TargetDependencies, typename IADependencies, typename ResourceDependencies, typename StaticSamplerDependencies>
-    struct GraphicsPipelineBindings {
-
-    };
-
     template<typename DepthStencilBinding, typename RenderTargetBinding, typename... IABindings, typename... ResourceBindings, typename... StaticSamplerBindings>
     struct GraphicsPipelineBindings<
         GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>,
@@ -737,59 +576,26 @@ namespace Prism
         GraphicsPipelineIADependencies<IABindings...> ia_dependencies;
         GraphicsPipelineResourceDependencies<ResourceBindings...> resource_dependencies;
 
-        std::vector<ResourceUsage> CollectResourcesUsages() {
-            std::vector<ResourceUsage> usages;
-            GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>::CollectResourcesUsages(usages, target_dependencies);
-            GraphicsPipelineIADependencies<IABindings...>::CollectResourcesUsages(usages, ia_dependencies);
-            GraphicsPipelineResourceDependencies<ResourceBindings...>::CollectResourcesUsages(usages, resource_dependencies);
-            return usages;
+        void PrefillGraphicsTargetBindingCommands(UniGraphicsCommandList& cmdlist) const {
+            GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>::BindGraphicsCommands(cmdlist, target_dependencies);
         }
 
-        void PrefillGraphicsTargetBindingCommands(ID3D12GraphicsCommandList* cmd) {
-            GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>::BindGraphicsCommands(cmd, target_dependencies);
+        void PrefillGraphicsResourceBindingCommands(UniGraphicsCommandList& cmdlist) const {
+            GraphicsPipelineResourceDependencies<ResourceBindings...>::BindGraphicsCommands(cmdlist, resource_dependencies);
         }
 
-        void PrefillGraphicsResourceBindingCommands(ID3D12GraphicsCommandList* cmd) {
-            GraphicsPipelineResourceDependencies<ResourceBindings...>::BindGraphicsCommands(cmd, resource_dependencies);
-        }
-
-        void PrefillGraphicsIABindingCommands(ID3D12GraphicsCommandList* cmd) {
-            GraphicsPipelineIADependencies<IABindings...>::BindGraphicsCommands(cmd, ia_dependencies);
+        void PrefillGraphicsIABindingCommands(UniGraphicsCommandList& cmdlist) const {
+            GraphicsPipelineIADependencies<IABindings...>::BindGraphicsCommands(cmdlist, ia_dependencies);
         }
 
     };
 
-    template<typename Bindings>
-    struct GraphicsPipeline {
-        using PipelineBindings = Bindings;
+    struct GraphicsProgram : GraphicsPipelineStorage {
+        friend GraphicsPipelineManager;
 
-        const std::string& GetPSOName() {
-            return pso_name;
-        }
-
-        ID3D12PipelineState* operator->() const {
-            return pso.Get();
-        }
-
-        operator ID3D12PipelineState*() const {
-            return pso.Get();
-        }
-
-        void PrefillCommands(ID3D12GraphicsCommandList* list, Bindings& bound) const {
-            list->SetPipelineState(pso.Get());
-            list->SetGraphicsRootSignature(signature.Get());
-            bound.PrefillGraphicsTargetBindingCommands(list);
-            bound.PrefillGraphicsIABindingCommands(list);
-            bound.PrefillGraphicsResourceBindingCommands(list);
-        }
-
-        std::vector<ResourceUsage> CollectResourcesUsages(Bindings& bound) const {
-            return bound.CollectResourcesUsages();
-        }
-
-        GraphicsPipeline(DXDevice& device, const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
-            pso_name = name;
-            bindings_type = std::type_index(typeid(Bindings));
+        template<typename Bindings>
+        void Build(DXDevice& device, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
+            bindings_type = typeid(Bindings);
             std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements = Bindings::BindInputElements();
             std::vector<D3D12_ROOT_PARAMETER> root_params = Bindings::BindRootParams();
             std::vector<D3D12_STATIC_SAMPLER_DESC> static_samplers = Bindings::BindStaticSamplers();
@@ -817,57 +623,85 @@ namespace Prism
                 desc.RTVFormats[i] = rtv_formats[i];
             }
             desc.DSVFormat = Bindings::CollectDSFormat();
-            desc.pRootSignature = signature.Get();
+            desc.pRootSignature = signature;
             desc.InputLayout = {
                 .pInputElementDescs = input_elements.empty() ? nullptr : input_elements.data(),
                 .NumElements = static_cast<uint32_t>(input_elements.size())
             };
             DXASSERT(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
+            prefill = [this](UniGraphicsCommandList& cmdlist, const void* pbound) {
+                const Bindings& bound = *static_cast<const Bindings*>(pbound);
+                bound.PrefillGraphicsTargetBindingCommands(cmdlist);
+                cmdlist.SetPipelineState({ .pso = pso, .signature = signature });
+                bound.PrefillGraphicsIABindingCommands(cmdlist);
+                bound.PrefillGraphicsResourceBindingCommands(cmdlist);
+            };
+        }
+
+        ID3D12PipelineState* operator->() const {
+            return pso;
+        }
+
+        operator ID3D12PipelineState*() const {
+            return pso;
+        }
+
+        template<typename Bindings>
+        void FillCommands(UniGraphicsCommandList& cmdlist, const Bindings& bindings) const {
+            if (bindings_type != typeid(std::remove_cv_t<std::decay_t<Bindings>>)) {
+                LFATAL("Cannot execute GraphicsProgram::FillCommands because Binding type not matched");
+            }
+            prefill(cmdlist, static_cast<const void*>(&bindings));
+        }
+
+        NO_COPY_MOVE(GraphicsProgram);
+
+        ~GraphicsProgram() {
+            if (pso) pso->Release();
+            if (signature) signature->Release();
         }
     private:
-        std::string pso_name;
-        ComPtr<ID3D12PipelineState> pso;
-        ComPtr<ID3D12RootSignature> signature;
+        std::function<void(UniGraphicsCommandList&, const void*)> prefill;
         std::type_index bindings_type = typeid(void);
+
+        GraphicsProgram() : GraphicsPipelineStorage {} {}
     };
 
     template<typename Bindings>
-    using GraphicsPipelineHandle = GraphicsPipeline<Bindings>*;
-
-    template<typename Pipeline>
     struct GraphicsDrawcall {
-        using PipelineBindings = Pipeline::PipelineBindings;
+        using PipelineBindings = Bindings;
 
-        Pipeline pipeline;
-        std::function<void(RenderContext&, ID3D12GraphicsCommandList*)> exec;
+        GraphicsProgramHandle program;
+        std::function<void(UniGraphicsCommandList&)> exec;
+
+        void Record(UniGraphicsCommandList& cmdlist, const Bindings& bindings) const {
+            program->FillCommands(cmdlist, bindings);
+            exec(cmdlist);
+            cmdlist.EndRenderPass();
+        }
     };
-
-
 
     class GraphicsPipelineManager {
         DXDevice& device_;
-        std::map<std::string, void*> pipeline_handles_;
+        std::map<std::string, std::unique_ptr<GraphicsProgram>> pipeline_handles_;
     public:
         GraphicsPipelineManager(DXDevice& device) : device_(device) {}
 
         template<typename Bindings>
-        GraphicsPipelineHandle<Bindings> CreatePipeline(const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
-            auto h = new GraphicsPipeline<Bindings>(device_, name, desc_mod_fn);
-            pipeline_handles_.insert_or_assign(name, h);
-            return h;
+        GraphicsProgramHandle CreatePipeline(const std::string& name, const std::function<void(D3D12_GRAPHICS_PIPELINE_STATE_DESC&)>& desc_mod_fn) {
+            std::unique_ptr<GraphicsProgram> h(new GraphicsProgram());
+            h->Build<Bindings>(device_, desc_mod_fn);
+            auto* raw = h.get();
+            pipeline_handles_.insert_or_assign(name, std::move(h));
+            return raw;
         }
 
-        template<typename Bindings>
-        GraphicsPipelineHandle<Bindings> GetPipeline(const std::string& name) const {
+        GraphicsProgramHandle GetPipeline(const std::string& name) const {
             auto it = pipeline_handles_.find(name);
             if (it == pipeline_handles_.end()) {
                 LFATAL("cannot find graphics pipeline '{}'", name);
             }
-            GraphicsPipelineHandle<Bindings> h = *it;
-            if (h->layout_type != typeid(Bindings)) {
-                LFATAL("bindings type of graphics pipeline '{}' not satisfied", name);
-            }
-            return h;
+            return it->second.get();
         }
     };
 }

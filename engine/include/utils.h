@@ -168,3 +168,12 @@ private:
     Container& container_ref;
     decltype(container_ref.begin()) it;
 };
+
+template <typename T, template <typename...> class Compare>
+struct is_specialization_of : std::false_type {};
+
+template <template <typename...> class Compare, typename... Args>
+struct is_specialization_of<Compare<Args...>, Compare> : std::true_type {};
+
+template <typename T, template <typename...> class Compare>
+inline constexpr bool is_specialization_of_v = is_specialization_of<std::remove_cv_t<std::remove_reference_t<T>>, Compare>::value;

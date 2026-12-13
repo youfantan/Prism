@@ -235,7 +235,8 @@ namespace Prism
             }
         }
 
-        GPUSync BatchedCommit(const std::vector<std::function<void(ID3D12GraphicsCommandList*)>>& rps) {
+        GPUSync BatchedCommit(const std::vector<std::function<void(uint64_t, ID3D12GraphicsCommandList*)>>& rps) {
+            uint64_t fv = fence_.AssignAndIncrease();
             Recorder* select {};
             for (auto& recoder : recorders_) {
                 if (fence_.CurrentValue() >= recoder.fence_value) {
@@ -245,11 +246,11 @@ namespace Prism
             select->alloc->Reset();
             select->list->Reset(select->alloc.Get(), nullptr);
             for (auto& rp : rps) {
-                rp(select->list);
+                rp(fv, select->list.Get());
             }
+            DXASSERT(select->list->Close());
             ID3D12CommandList* lists[1] = { select->list.Get() };
             queue_->ExecuteCommandLists(1, lists);
-            uint64_t fv = fence_.AssignAndIncrease();
             select->fence_value = fv;
             queue_->Signal(fence_, fv);
             return { fence_, fv };

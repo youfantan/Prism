@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "../render/graphics_pipeline.h"
@@ -10,9 +11,7 @@
 
 namespace Prism
 {
-    template<typename... Pipelines>
-    struct RenderPass {
-        struct VirtualBarrier {
+    struct VirtualBarrier {
             VirtualResourceHandle resource;
             D3D12_RESOURCE_STATES before;
             D3D12_RESOURCE_STATES after;
@@ -63,20 +62,34 @@ namespace Prism
             }
         };
 
-        struct Executable {
-            std::vector<std::vector<VirtualBarrier>> barriers;
-            std::function<void(const std::vector<std::vector<VirtualBarrier>>&, RenderContext&, ID3D12GraphicsCommandList*)> drawcall;
-        };
+    struct RenderPassInstance {
+        std::vector<std::vector<VirtualBarrier>> barriers;
+        std::function<void(const std::vector<std::vector<VirtualBarrier>>&, RenderContext&, ID3D12GraphicsCommandList*)> exec;
+    };
 
+    struct CopyPassInstance {
+        std::vector<VirtualBarrier> barriers;
+        std::function<void(ResourceAllocator&)> exec;
+    };
+
+    using PassInstance = std::variant<RenderPassInstance, CopyPassInstance>;
+
+    template<typename... Pipelines>
+    struct RenderPass {
         std::tuple<GraphicsDrawcall<Pipelines>...> drawcalls;
 
         template<typename... Drawcalls>
-        requires (std::is_same_v<typename Pipelines::PipelineBindings, typename Drawcalls::PipelineBindings> && ...)
-        RenderPass(std::decay_t<Drawcalls>&&... drawcalls) : drawcalls { std::move(drawcalls)... } {
+        RenderPass(std::vector<PassInstance>& closures, std::decay_t<Drawcalls>&&... drawcalls) : instances_(closures), drawcalls { std::move(drawcalls)... } {
 
         }
 
-        Executable operator()(typename Pipelines::PipelineBindings... drawcall_bindings) {
+        RenderPass(const RenderPass&) = delete;
+        RenderPass(RenderPass&& other) noexcept : instances_(other.instances_), drawcalls(std::move(other.drawcalls)) {
+
+        }
+        NO_COPY_MOVE_ASSIGNOP(RenderPass);
+
+        void operator()(typename Pipelines::PipelineBindings... drawcall_bindings) {
             std::vector<std::vector<ResourceUsage>> per_pso_usages;
             per_pso_usages.reserve(sizeof...(Pipelines));
             auto collect_usages = [&]<typename Drawcall>(Drawcall& drawcall, typename Drawcall::PipelineBindings& bindings) {
@@ -86,9 +99,9 @@ namespace Prism
                 (collect_usages(drawcall, drawcall_bindings), ...);
             }, drawcalls);
 
-            return {
+            instances_.emplace_back(RenderPass {
                 Compile(per_pso_usages),
-                [this, ...drawcall_bindings = std::move(drawcall_bindings)](const std::vector<std::vector<VirtualBarrier>>& vbarriers, RenderContext& rc, ID3D12GraphicsCommandList* cmd) mutable {
+                [this, ...drawcall_bindings = std::move(drawcall_bindings)](const std::vector<std::vector<VirtualBarrier>>& vbarriers, uint64_t fence_value, RenderContext& rc, ID3D12GraphicsCommandList* cmd) mutable {
                     if (vbarriers.size() != sizeof...(Pipelines)) {
                         LFATAL("Virtual barrier count ({}) does not match PSO count ({}) in RenderPass", vbarriers.size(), sizeof...(Pipelines));
                     }
@@ -109,9 +122,10 @@ namespace Prism
                         (run(vbarriers_apply(), drawcall, drawcall_bindings), ...);
                     }, drawcalls);
                 }
-            };
+            });
         }
     private:
+        std::vector<PassInstance>& instances_;
         struct ResourceStateRecord {
             D3D12_RESOURCE_STATES state;
             uint64_t pso_id;
@@ -314,17 +328,55 @@ namespace Prism
         }
     };
 
+    template<typename ResMgr>
+    struct CopyPass {
+        uint64_t CopyMaskAll(VirtualResourceHandle r) const {
+            return r->real_handle->GetLayers() == 1 ? 1 : (1 << (rctx_.GetBufferCount() + 1)) - 1;
+        }
+
+        template<uint64_t X>
+        uint64_t CopyMaskX() const {
+            return 1 << X;
+        }
+
+        uint64_t CopyMaskCurrent(VirtualResourceHandle r) const {
+            return r->real_handle->GetLayers() == 1 ? 1 : 1 << rctx_.GetBufferIndex();
+        }
+
+        template<CopyType Type>
+        void operator()(VirtualResourceHandle src, VirtualResourceHandle dst, bool copy_all) {
+            if constexpr (Type == CopyType::UPLOAD) {
+                if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    mgr_.CopyBuffer(src->real_handle, dst->real_handle, copy_all ? CopyMaskAll(dst) : CopyMaskCurrent(dst));
+                } else if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                    mgr_.CopyTexture(src->real_handle, dst->real_handle, copy_all ? CopyMaskAll(dst) : CopyMaskCurrent(dst));
+                }
+            }
+        }
+    private:
+        ResMgr& mgr_;
+        RenderContext& rctx_;
+        std::vector<PassInstance>& instances_;
+    };
+
+    template<ResourceManager ResMgr>
     class RenderGraph {
         RenderContext& render_ctx_;
         GraphicsPipelineManager& graphics_pipeline_mgr_;
 
         std::deque<VirtualResource> persist_resources_map_;
         std::deque<VirtualResource> transient_resources_map_;
-
+        std::vector<PassInstance> pass_instances_;
     public:
         RenderGraph(RenderContext& rc, GraphicsPipelineManager& gpm)
         : render_ctx_(rc), graphics_pipeline_mgr_(gpm) {
 
+        }
+
+        template<typename... Drawcalls>
+        requires (is_specialization_of_v<Drawcalls, GraphicsPipeline> && ...)
+        RenderPass<typename Drawcalls::PipelineType...> BeginPass(const std::decay_t<Drawcalls>&... drawcalls) const {
+            return { render_pass_closures_, drawcalls... };
         }
 
         VirtualResourceHandle AllocatePersistResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceMemoryType mem_type, uint64_t layers) {
@@ -342,6 +394,8 @@ namespace Prism
             return &transient_resources_map_.back();
         }
 
+        void Build() {
 
+        }
     };
 }

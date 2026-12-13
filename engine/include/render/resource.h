@@ -12,6 +12,7 @@
 #include "context.h"
 #include "framework.h"
 #include "sync.h"
+#include "types.h"
 #include "../base.h"
 #include "../microtrace.h"
 #include "../utils.h"
@@ -19,21 +20,7 @@
 
 namespace Prism
 {
-    class ResourceAllocator;
-
-    enum class ResourceMemoryType {
-        UPLOAD,
-        REMOTE,
-        READBACK,
-    };
-
-    enum class ResourceLifetimeType {
-        PERSIST,
-        TRANSIENT,
-    };
-
     class Resource {
-        friend ResourceAllocator;
         D3D12_RESOURCE_DESC create_desc;
         ResourceMemoryType memtype;
         std::vector<ID3D12Resource*> resource_handles;
@@ -172,52 +159,19 @@ namespace Prism
         ~Resource() = default;
     };
 
-    using ResourceHandle = Resource*;
-
-    struct VirtualResource {
-        std::string alias;
-        D3D12_RESOURCE_DESC desc;
-        ResourceLifetimeType lifetime_type;
-        ResourceMemoryType mem_type;
-        uint64_t layers;
-        ResourceHandle real_handle;
-
-        bool operator==(const VirtualResource& other) const {
-            return alias == other.alias;
-        }
-    };
-
-    using VirtualResourceHandle = VirtualResource*;
-
-    enum class ResourceAccess : uint8_t {
-        READ,
-        WRITE,
-        READWRITE
-    };
-
-    struct ResourceUsage {
-        D3D12_RESOURCE_STATES state;
-        VirtualResourceHandle handle;
-        ResourceAccess access = ResourceAccess::READ;
-    };
-
     constexpr static uint64_t ResourcesCountHint = 128;
 
     template<typename RAMAlloc, typename ResAlloc>
     class ResourceManager {
-        // using RAMAllocator = RAMAlloc;
-        // using ResAllocator = ResAlloc;
-        using RAMAllocator = FixedPoolAllocator<HeapAllocator, Resource, ResourcesCountHint>;
-        using ResAllocator = CommonDXAllocator;
+        using RAMAllocator = RAMAlloc;
+        using ResAllocator = ResAlloc;
 
-        DXDevice& device_;
-        FenceSet& fences_;
-        RenderContext& rctx_;
-        ComPtr<ID3D12CommandQueue> copy_queue_;
         struct CopyTask {
             ResourceHandle src;
             ResourceHandle dest;
             uint64_t copy_layers_mask;
+            CopyType type;
+            bool is_texture;
             union {
                 struct {
                     uint64_t src_off;
@@ -231,6 +185,11 @@ namespace Prism
                 } TextureCopy;
             } copy_info;
         };
+
+        DXDevice& device_;
+        FenceSet& fences_;
+        RenderContext& rctx_;
+        ComPtr<ID3D12CommandQueue> copy_queue_;
         RAMAllocator ram_allocator_;
         ResAllocator res_allocator_;
         std::deque<ResourceHandle> resource_handles_;
@@ -281,196 +240,69 @@ namespace Prism
             }
 
             void CopyResources() {
-                std::vector<std::function<void(ID3D12GraphicsCommandList* cmd)>> preds;
+                if (copy_tasks.empty()) return;
+                std::vector<std::function<void(uint64_t, ID3D12GraphicsCommandList*)>> preds;
+                preds.reserve(copy_tasks.size());
                 for (uint64_t i = 0; i < copy_tasks.size(); ++i) {
-                    preds.emplace_back([&, task = copy_tasks[i]](ID3D12GraphicsCommandList* cmd) {
-                        if (task.src == nullptr || task.dest == nullptr) {
-                            LFATAL("cannot copy resource, src or dest handle is null");
+                    preds.emplace_back([&, task = copy_tasks[i]](uint64_t fv, ID3D12GraphicsCommandList* cmd) {
+                        for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
+                            if (task.copy_layers_mask & (1ull << layer)) {
+                                task.src->SetCopyFenceValue(fv, layer);
+                                task.dest->SetCopyFenceValue(fv, layer);
+                            }
                         }
-                        if (task.src->GetLayers() != task.dest->GetLayers()) {
-                            LFATAL("cannot copy resource, source layers not equals to destination, src {} / dest {}",
-                                task.src->GetLayers(), task.dest->GetLayers());
+                        if (!task.is_texture) {
+                            const auto& buf = task.copy_info.BufferCopy;
+                            for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
+                                if (task.copy_layers_mask & (1ull << layer)) {
+                                    cmd->CopyBufferRegion((*task.dest)[layer], buf.dest_off, (*task.src)[layer], buf.src_off, buf.length);
+                                }
+                            }
+                            return;
                         }
-
-                        const auto src_desc = task.src->GetDesc();
-                        const auto dest_desc = task.dest->GetDesc();
-                        const auto src_mem = task.src->GetMemoryType();
-                        const auto dest_mem = task.dest->GetMemoryType();
-
-                        if (src_mem == ResourceMemoryType::UPLOAD && dest_mem == ResourceMemoryType::REMOTE) { // Upload Task
-                            if (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                                LFATAL("cannot upload resource from UPLOAD heap, source must be a BUFFER, got {}",
-                                    static_cast<uint32_t>(src_desc.Dimension));
-                            }
-                            if (dest_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) { // Buffer Copy
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        cmd->CopyBufferRegion(
-                                            (*task.dest)[layer], task.copy_info.BufferCopy.dest_off,
-                                            (*task.src)[layer], task.copy_info.BufferCopy.src_off,
-                                            task.copy_info.BufferCopy.length
-                                        );
-                                    }
+                        const auto& tex = task.copy_info.TextureCopy;
+                        if (task.type == CopyType::UPLOAD || task.type == CopyType::READBACK) {
+                            const bool is_upload = task.type == CopyType::UPLOAD;
+                            const auto tex_desc = is_upload ? task.dest->GetDesc() : task.src->GetDesc();
+                            std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(tex.num_subresources);
+                            device->GetCopyableFootprints(&tex_desc, tex.first_subresource, tex.num_subresources, tex.buffer_off, footprints.data(), nullptr, nullptr, nullptr);
+                            for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
+                                if (!(task.copy_layers_mask & (1ull << layer))) continue;
+                                for (uint32_t sub = 0; sub < tex.num_subresources; ++sub) {
+                                    D3D12_TEXTURE_COPY_LOCATION tex_loc {
+                                        .pResource = is_upload ? (*task.dest)[layer] : (*task.src)[layer],
+                                        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        .SubresourceIndex = tex.first_subresource + sub
+                                    };
+                                    D3D12_TEXTURE_COPY_LOCATION buf_loc {
+                                        .pResource = is_upload ? (*task.src)[layer] : (*task.dest)[layer],
+                                        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        .PlacedFootprint = footprints[sub]
+                                    };
+                                    cmd->CopyTextureRegion(is_upload ? &tex_loc : &buf_loc, 0, 0, 0, is_upload ? &buf_loc : &tex_loc, nullptr);
                                 }
-                            } else if (dest_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) { // 2D Texture Upload
-                                const auto& tex_info = task.copy_info.TextureCopy;
-                                const uint32_t total_subresources =
-                                    static_cast<uint32_t>(dest_desc.MipLevels) * static_cast<uint32_t>(dest_desc.DepthOrArraySize);
-                                const uint32_t first_sub = tex_info.first_subresource;
-                                const uint32_t num_subs = tex_info.num_subresources == 0
-                                    ? (total_subresources - first_sub)
-                                    : tex_info.num_subresources;
-                                if (first_sub >= total_subresources || num_subs == 0 || first_sub + num_subs > total_subresources) {
-                                    LFATAL("cannot upload 2D texture, invalid subresource range [{}, {}) for total {}",
-                                        first_sub, first_sub + num_subs, total_subresources);
-                                }
-
-                                std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(num_subs);
-                                device->GetCopyableFootprints(
-                                    &dest_desc, first_sub, num_subs, tex_info.buffer_off,
-                                    footprints.data(), nullptr, nullptr, nullptr
-                                );
-
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        for (uint32_t sub = 0; sub < num_subs; ++sub) {
-                                            D3D12_TEXTURE_COPY_LOCATION dst_loc {
-                                                .pResource = (*task.dest)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                                .SubresourceIndex = first_sub + sub
-                                            };
-                                            D3D12_TEXTURE_COPY_LOCATION src_loc {
-                                                .pResource = (*task.src)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                                .PlacedFootprint = footprints[sub]
-                                            };
-                                            cmd->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
-                                        }
-                                    }
-                                }
-                            } else {
-                                LFATAL("unsupported upload destination resource dimension {}",
-                                    static_cast<uint32_t>(dest_desc.Dimension));
-                            }
-                        } else if (src_mem == ResourceMemoryType::REMOTE && dest_mem == ResourceMemoryType::READBACK) { // Download / Readback Task
-                            if (dest_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                                LFATAL("cannot download resource to READBACK heap, destination must be a BUFFER, got {}",
-                                    static_cast<uint32_t>(dest_desc.Dimension));
-                            }
-                            if (src_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) { // Buffer Readback
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        cmd->CopyBufferRegion(
-                                            (*task.dest)[layer], task.copy_info.BufferCopy.dest_off,
-                                            (*task.src)[layer], task.copy_info.BufferCopy.src_off,
-                                            task.copy_info.BufferCopy.length
-                                        );
-                                    }
-                                }
-                            } else if (src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) { // 2D Texture Readback
-                                const auto& tex_info = task.copy_info.TextureCopy;
-                                const uint32_t total_subresources =
-                                    static_cast<uint32_t>(src_desc.MipLevels) * static_cast<uint32_t>(src_desc.DepthOrArraySize);
-                                const uint32_t first_sub = tex_info.first_subresource;
-                                const uint32_t num_subs = tex_info.num_subresources == 0
-                                    ? (total_subresources - first_sub)
-                                    : tex_info.num_subresources;
-                                if (first_sub >= total_subresources || num_subs == 0 || first_sub + num_subs > total_subresources) {
-                                    LFATAL("cannot download 2D texture, invalid subresource range [{}, {}) for total {}",
-                                        first_sub, first_sub + num_subs, total_subresources);
-                                }
-
-                                std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(num_subs);
-                                device->GetCopyableFootprints(
-                                    &src_desc, first_sub, num_subs, tex_info.buffer_off,
-                                    footprints.data(), nullptr, nullptr, nullptr
-                                );
-
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        for (uint32_t sub = 0; sub < num_subs; ++sub) {
-                                            D3D12_TEXTURE_COPY_LOCATION dst_loc {
-                                                .pResource = (*task.dest)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                                .PlacedFootprint = footprints[sub]
-                                            };
-                                            D3D12_TEXTURE_COPY_LOCATION src_loc {
-                                                .pResource = (*task.src)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                                .SubresourceIndex = first_sub + sub
-                                            };
-                                            cmd->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
-                                        }
-                                    }
-                                }
-                            } else {
-                                LFATAL("unsupported download source resource dimension {}",
-                                    static_cast<uint32_t>(src_desc.Dimension));
-                            }
-                        } else if (src_mem == ResourceMemoryType::REMOTE && dest_mem == ResourceMemoryType::REMOTE) { // Device-to-Device Copy
-                            if (src_desc.Dimension != dest_desc.Dimension) {
-                                LFATAL("cannot copy REMOTE resource, source dimension not equals to destination, src {} / dest {}",
-                                    static_cast<uint32_t>(src_desc.Dimension), static_cast<uint32_t>(dest_desc.Dimension));
-                            }
-                            if (dest_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        cmd->CopyBufferRegion(
-                                            (*task.dest)[layer], task.copy_info.BufferCopy.dest_off,
-                                            (*task.src)[layer], task.copy_info.BufferCopy.src_off,
-                                            task.copy_info.BufferCopy.length
-                                        );
-                                    }
-                                }
-                            } else if (dest_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-                                const auto& tex_info = task.copy_info.TextureCopy;
-                                const uint32_t total_subresources =
-                                    static_cast<uint32_t>(dest_desc.MipLevels) * static_cast<uint32_t>(dest_desc.DepthOrArraySize);
-                                const uint32_t first_sub = tex_info.first_subresource;
-                                const uint32_t num_subs = tex_info.num_subresources == 0
-                                    ? (total_subresources - first_sub)
-                                    : tex_info.num_subresources;
-                                if (first_sub >= total_subresources || num_subs == 0 || first_sub + num_subs > total_subresources) {
-                                    LFATAL("cannot copy 2D texture, invalid subresource range [{}, {}) for total {}",
-                                        first_sub, first_sub + num_subs, total_subresources);
-                                }
-
-                                for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                                    if (task.copy_layers_mask & (1ull << layer)) {
-                                        for (uint32_t sub = 0; sub < num_subs; ++sub) {
-                                            D3D12_TEXTURE_COPY_LOCATION dst_loc {
-                                                .pResource = (*task.dest)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                                .SubresourceIndex = first_sub + sub
-                                            };
-                                            D3D12_TEXTURE_COPY_LOCATION src_loc {
-                                                .pResource = (*task.src)[layer],
-                                                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                                .SubresourceIndex = first_sub + sub
-                                            };
-                                            cmd->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
-                                        }
-                                    }
-                                }
-                            } else {
-                                LFATAL("unsupported REMOTE copy resource dimension {}",
-                                    static_cast<uint32_t>(dest_desc.Dimension));
                             }
                         } else {
-                            LFATAL("unsupported copy memory types, src {} -> dest {}",
-                                static_cast<uint32_t>(src_mem), static_cast<uint32_t>(dest_mem));
+                            for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
+                                if (!(task.copy_layers_mask & (1ull << layer))) continue;
+                                for (uint32_t sub = 0; sub < tex.num_subresources; ++sub) {
+                                    D3D12_TEXTURE_COPY_LOCATION dst_loc {
+                                        .pResource = (*task.dest)[layer],
+                                        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        .SubresourceIndex = tex.first_subresource + sub
+                                    };
+                                    D3D12_TEXTURE_COPY_LOCATION src_loc {
+                                        .pResource = (*task.src)[layer],
+                                        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        .SubresourceIndex = tex.first_subresource + sub
+                                    };
+                                    cmd->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+                                }
+                            }
                         }
                     });
                 }
-                auto sync = copy_queue.BatchedCommit(preds);
-                for (auto& task : copy_tasks) {
-                    for (uint64_t layer = 0; layer < task.src->GetLayers(); ++layer) {
-                        if (task.copy_layers_mask & (1ull << layer)) {
-                            task.src->SetCopyFenceValue(sync.GetValue(), layer);
-                            task.dest->SetCopyFenceValue(sync.GetValue(), layer);
-                        }
-                    }
-                }
+                copy_queue.BatchedCommit(preds);
                 copy_tasks.clear();
             }
 
@@ -478,6 +310,23 @@ namespace Prism
                 return dying_resources.empty();
             }
         };
+
+        void ValidateCopy(ResourceHandle src, ResourceHandle dst, CopyType type) const {
+            if (src == nullptr || dst == nullptr || src->Invalid() || dst->Invalid()) {
+                LFATAL("cannot copy resource, src or dest handle is null or invalid");
+            }
+            if (src->GetLayers() != dst->GetLayers()) {
+                LFATAL("cannot copy resource, source layers {} != dest layers {}", src->GetLayers(), dst->GetLayers());
+            }
+            const auto src_mem = src->GetMemoryType(), dst_mem = dst->GetMemoryType();
+            const bool valid = (type == CopyType::UPLOAD && src_mem == ResourceMemoryType::UPLOAD && dst_mem == ResourceMemoryType::REMOTE)
+                || (type == CopyType::READBACK && src_mem == ResourceMemoryType::REMOTE && dst_mem == ResourceMemoryType::READBACK)
+                || (type == CopyType::COPY && src_mem == ResourceMemoryType::REMOTE && dst_mem == ResourceMemoryType::REMOTE);
+            if (!valid) {
+                LFATAL("invalid copy type {} for memory types src {} -> dest {}", static_cast<uint32_t>(type), static_cast<uint32_t>(src_mem), static_cast<uint32_t>(dst_mem));
+            }
+        }
+
         ParallelExecutor::Executor<Executable> executor_;
 
     public:
@@ -509,19 +358,110 @@ namespace Prism
             return t;
         }
 
-        void DestroyResource(VirtualResourceHandle res) {
-            if (res->real_handle == nullptr) {
-                LFATAL("cannot destroy a invalid resource(alias '{}')", res->alias);
-            }
-            auto n = std::erase_if(resource_handles_, [handle = res->real_handle](const auto h) {
+        void DestroyResource(ResourceHandle res) {
+            auto n = std::erase_if(resource_handles_, [handle = res](const auto h) {
                 return h == handle;
             });
             if (n != 1) {
                 LFATAL("invalid erase count {} while destroy resource", n);
             }
-            executor_.Access([handle = res->real_handle](Executable& e) {
+            executor_.Access([handle = res](Executable& e) {
                 e.dying_resources.push_back(handle);
             });
+        }
+
+        void CopyBuffer(ResourceHandle src, ResourceHandle dst, CopyType type, uint64_t copy_mask, uint64_t src_off = 0, uint64_t dst_off = 0, uint64_t length = std::numeric_limits<uint64_t>::max()) {
+            ValidateCopy(src, dst, type);
+            const auto src_desc = src->GetDesc(), dst_desc = dst->GetDesc();
+            if (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                LFATAL("cannot copy buffer, src ({}) and dest ({}) must both be BUFFER", static_cast<uint32_t>(src_desc.Dimension), static_cast<uint32_t>(dst_desc.Dimension));
+            }
+            if (src_off > src_desc.Width) {
+                LFATAL("cannot copy buffer, src offset {} exceeds src size {}", src_off, src_desc.Width);
+            }
+            const uint64_t copy_length = length == std::numeric_limits<uint64_t>::max() ? (src_desc.Width - src_off) : length;
+            if (copy_length == 0) return;
+            if (copy_length > src_desc.Width - src_off || dst_off > dst_desc.Width || copy_length > dst_desc.Width - dst_off) {
+                LFATAL("cannot copy buffer, copy range out of bounds (src_off {}, dst_off {}, len {}, src_size {}, dst_size {})", src_off, dst_off, copy_length, src_desc.Width, dst_desc.Width);
+            }
+            CopyTask task {
+                .src = src,
+                .dest = dst,
+                .copy_layers_mask = copy_mask,
+                .type = type,
+                .is_texture = false,
+                .copy_info = {
+                    .BufferCopy = {
+                        .src_off = src_off,
+                        .dest_off = dst_off,
+                        .length = copy_length
+                    }
+                }
+            };
+            executor_.Access([&](Executable& e) { e.copy_tasks.push_back(task); });
+        }
+
+        void CopyTexture(ResourceHandle src, ResourceHandle dst, CopyType type, uint64_t copy_mask, uint64_t buffer_off = 0, uint32_t first_subresource = 0, uint32_t num_subresources = 0) {
+            ValidateCopy(src, dst, type);
+            const auto src_desc = src->GetDesc(), dst_desc = dst->GetDesc();
+            const bool uses_buffer = type != CopyType::COPY;
+            const auto& tex_desc = type == CopyType::READBACK ? src_desc : dst_desc;
+            const auto& buf_desc = type == CopyType::READBACK ? dst_desc : src_desc;
+
+            if (type == CopyType::UPLOAD && (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
+                LFATAL("cannot upload texture, expected BUFFER -> TEXTURE2D, got {} -> {}", static_cast<uint32_t>(src_desc.Dimension), static_cast<uint32_t>(dst_desc.Dimension));
+            } else if (type == CopyType::READBACK && (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                LFATAL("cannot readback texture, expected TEXTURE2D -> BUFFER, got {} -> {}", static_cast<uint32_t>(src_desc.Dimension), static_cast<uint32_t>(dst_desc.Dimension));
+            } else if (type == CopyType::COPY) {
+                if (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                    LFATAL("cannot copy texture, expected TEXTURE2D -> TEXTURE2D, got {} -> {}", static_cast<uint32_t>(src_desc.Dimension), static_cast<uint32_t>(dst_desc.Dimension));
+                }
+                if (src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height) {
+                    LFATAL("cannot copy texture, src size ({}x{}) != dest size ({}x{})", src_desc.Width, src_desc.Height, dst_desc.Width, dst_desc.Height);
+                }
+            }
+
+            const uint32_t total_subs = static_cast<uint32_t>(tex_desc.MipLevels) * static_cast<uint32_t>(tex_desc.DepthOrArraySize);
+            if (first_subresource >= total_subs) {
+                LFATAL("cannot copy 2D texture, first subresource {} out of range for total {}", first_subresource, total_subs);
+            }
+            const uint32_t resolved_subs = num_subresources == 0 ? (total_subs - first_subresource) : num_subresources;
+            if (resolved_subs == 0 || resolved_subs > total_subs - first_subresource) {
+                LFATAL("cannot copy 2D texture, invalid subresource range [{}, {}) for total {}", first_subresource, static_cast<uint64_t>(first_subresource) + resolved_subs, total_subs);
+            }
+
+            if (type == CopyType::COPY) {
+                const uint32_t src_total_subs = static_cast<uint32_t>(src_desc.MipLevels) * static_cast<uint32_t>(src_desc.DepthOrArraySize);
+                if (first_subresource >= src_total_subs || resolved_subs > src_total_subs - first_subresource) {
+                    LFATAL("cannot copy 2D texture, subresource range [{}, {}) exceeds src total {}", first_subresource, static_cast<uint64_t>(first_subresource) + resolved_subs, src_total_subs);
+                }
+            }
+
+            if (uses_buffer) {
+                if (buffer_off % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0) {
+                    LFATAL("cannot copy 2D texture, buffer offset {} not aligned to {}", buffer_off, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                }
+                uint64_t required_bytes = 0;
+                device_->GetCopyableFootprints(&tex_desc, first_subresource, resolved_subs, buffer_off, nullptr, nullptr, nullptr, &required_bytes);
+                if (buffer_off > buf_desc.Width || required_bytes > buf_desc.Width - buffer_off) {
+                    LFATAL("cannot copy 2D texture, buffer size {} too small for offset {} + required {}", buf_desc.Width, buffer_off, required_bytes);
+                }
+            }
+            CopyTask task {
+                .src = src,
+                .dest = dst,
+                .copy_layers_mask = copy_mask,
+                .type = type,
+                .is_texture = true,
+                .copy_info = {
+                    .TextureCopy = {
+                        .buffer_off = buffer_off,
+                        .first_subresource = first_subresource,
+                        .num_subresources = resolved_subs
+                    }
+                }
+            };
+            executor_.Access([&](Executable& e) { e.copy_tasks.push_back(task); });
         }
 
         ~ResourceManager() {
@@ -646,8 +586,4 @@ namespace Prism
             return heap_.Get();
         }
     };
-
-    using TextureHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV>;
-    using RTVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_RTV>;
-    using DSVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_DSV>;
 }

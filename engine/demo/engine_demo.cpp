@@ -15,7 +15,7 @@ int main() {
         RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>
     >;
     using ResourceDependencies = GraphicsPipelineResourceDependencies<
-        CBVBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>,
+        ConstantBufferBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>,
         SRVBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>
    >;
     using IADependencies = GraphicsPipelineIADependencies<

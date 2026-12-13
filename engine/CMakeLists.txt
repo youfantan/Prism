@@ -21,6 +21,12 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/render/graphics_pipeline.h
         include/render/context.h
         include/io/alloc.h
+        include/unicmd/unicmds.h
+        include/render/types.h
+        src/unicmd/graphics_cmd_list.cpp
+        include/io/buffer.h
+        include/unicmd/transpiler.h
+        include/unicmd/graphics_cmd_list.h
 )
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_include_directories(engine-demo PRIVATE Freetype::Freetype)
