@@ -279,7 +279,6 @@ namespace Prism {
     void UniGraphicsCommandList::Close() {
         if (in_render_pass_) LFATAL("Cannot close UniGraphicsCommandList: a RenderPass is still open");
         merged_auto_insert_barriers_.clear();
-        exit_states_.clear();
 
         std::map<VirtualResourceHandle, std::vector<ScopeStateRecord>> tracks;
         for (const auto& scope : sync_scopes_) {
@@ -295,14 +294,18 @@ namespace Prism {
         for (auto& [res, track] : tracks) {
             auto merged_track = MergeOuterScopeStates(track);
             if (merged_track.empty()) continue;
-            generated.push_back({
+            auto it = begin_states_.find(res);
+            if (it == begin_states_.end()) LFATAL("No begin states of resource (alias '{}')", res->alias);
+            if (it->second != merged_track[0].state) {
+                generated.push_back({
                 .cmd_idx = merged_track[0].cmd_idx,
                 .barrier = {
-                    .before = UniResourceStates::UNDEFINED,
+                    .before = it->second,
                     .after = merged_track[0].state,
                     .ref_resource = res
-                }
-            });
+                }});
+            }
+
             for (size_t i = 1; i < merged_track.size(); ++i) {
                 generated.push_back({
                     .cmd_idx = merged_track[i].cmd_idx,
@@ -313,7 +316,7 @@ namespace Prism {
                     }
                 });
             }
-            exit_states_[res] = merged_track.back().state;
+            begin_states_[res] = merged_track.back().state;
         }
 
         std::stable_sort(generated.begin(), generated.end(), [](const InsertBarrier& a, const InsertBarrier& b) {

@@ -9,6 +9,9 @@
 #include "sync.h"
 #include "../base.h"
 #include "../parallel/threads.h"
+#include "../unicmd/graphics_cmd_transpiler_d3d12.h"
+#include "../unicmd/unicmds.h"
+#include "../unicmd/unicmd_types_transpiler_d3d12.h"
 
 namespace Prism
 {
@@ -207,57 +210,110 @@ namespace Prism
     //     }
     // };
 
-    template<D3D12_COMMAND_LIST_TYPE Type>
+    template<typename UniCommandListType>
+    requires (std::is_same_v<UniCommandListType, UniGraphicsCommandList> ||
+        std::is_same_v<UniCommandListType, UniCopyCommandList> ||
+        std::is_same_v<UniCommandListType, UniComputeCommandList>)
     class CommandQueue {
+        using CommandListTrait = UniCommandListTrait<UniCommandListType>;
         DXDevice& device_;
-        Fence fence_;
+        FenceSet& fences_;
         struct Recorder {
             ComPtr<ID3D12GraphicsCommandList> list;
             ComPtr<ID3D12CommandAllocator> alloc;
-            uint64_t fence_value;
+            uint64_t fence_value {};
         };
         std::vector<Recorder> recorders_;
         ComPtr<ID3D12CommandQueue> queue_;
     public:
-        CommandQueue(DXDevice& device, Fence& fence, uint64_t max_commandlist_size) : device_(device), fence_(fence), recorders_(max_commandlist_size) {
+        CommandQueue(DXDevice& device, FenceSet& fence, uint64_t max_commandlist_size) : device_(device), fences_(fences), recorders_(max_commandlist_size) {
             D3D12_COMMAND_QUEUE_DESC desc {
-                .Type = Type,
+                .Type = CommandListTrait::ListType,
                 .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
                 .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
                 .NodeMask = 0
             };
             DXASSERT(device_->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue_)));
             for (auto& recorder : recorders_) {
-                DXASSERT(device_->CreateCommandAllocator(Type, IID_PPV_ARGS(&recorder.alloc)));
-                DXASSERT(device_->CreateCommandList(0, Type, recorder.alloc.Get(), nullptr, IID_PPV_ARGS(&recorder.list)));
+                DXASSERT(device_->CreateCommandAllocator(CommandListTrait::ListType, IID_PPV_ARGS(&recorder.alloc)));
+                DXASSERT(device_->CreateCommandList(0, CommandListTrait::ListType, recorder.alloc.Get(), nullptr, IID_PPV_ARGS(&recorder.list)));
                 DXASSERT(recorder.list->Close());
                 recorder.fence_value = 0;
             }
         }
 
-        void Wait(Fence& fence, uint64_t value) {
-            DXASSERT(queue_->Wait(fence, value));
+        Fence& GetQueueFence() {
+            if constexpr (std::is_same_v<UniCommandListType, UniGraphicsCommandList>) return fences_.GetRenderFence();
+            if constexpr (std::is_same_v<UniCommandListType, UniCopyCommandList>) return fences_.GetCopyFence();
+            if constexpr (std::is_same_v<UniCommandListType, UniComputeCommandList>) return fences_.GetComputeFence();
         }
 
-        GPUSync BatchedCommit(const std::vector<std::function<void(uint64_t, ID3D12GraphicsCommandList*)>>& rps) {
-            uint64_t fv = fence_.AssignAndIncrease();
+        template<typename Transpiler>
+        GPUSync Commit(Transpiler* transpiler) {
+            auto& qfence = GetQueueFence();
+            uint64_t fv = qfence.AssignAndIncrease();
             Recorder* select {};
             for (auto& recoder : recorders_) {
-                if (fence_.CurrentValue() >= recoder.fence_value) {
+                if (qfence.CurrentValue() >= recoder.fence_value) {
                     select = &recoder;
                 }
             }
             select->alloc->Reset();
             select->list->Reset(select->alloc.Get(), nullptr);
-            for (auto& rp : rps) {
-                rp(fv, select->list.Get());
+            uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
+            auto [gfv, cpfv, cmfv] = transpiler->SynchronizeResources(fv);
+            if (gfv > graphics_fv) graphics_fv = gfv;
+            if (cpfv > copy_fv) graphics_fv = cpfv;
+            if (cmfv > compute_fv) graphics_fv = cmfv;
+            DXASSERT(queue_->Wait(fences_.GetRenderFence(), graphics_fv));
+            DXASSERT(queue_->Wait(fences_.GetCopyFence(), copy_fv));
+            DXASSERT(queue_->Wait(fences_.GetComputeFence(), compute_fv));
+            transpiler->Translate(select->list.Get());
+            DXASSERT(select->list->Close());
+            ID3D12CommandList* lists[1] = { select->list.Get() };
+            queue_->ExecuteCommandLists(1, lists);
+            select->fence_value = fv;
+            queue_->Signal(qfence, fv);
+            return { qfence, fv };
+        }
+
+        template<typename Transpiler>
+        GPUSync BatchedCommit(std::vector<Transpiler*>& transpilers) {
+            auto& qfence = GetQueueFence();
+            uint64_t fv = qfence.AssignAndIncrease();
+            Recorder* select {};
+            for (auto& recoder : recorders_) {
+                if (qfence.CurrentValue() >= recoder.fence_value) {
+                    select = &recoder;
+                }
+            }
+            select->alloc->Reset();
+            select->list->Reset(select->alloc.Get(), nullptr);
+            uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
+            for (auto& transpiler : transpilers) {
+                auto [gfv, cpfv, cmfv] = transpiler->SynchronizeResources(fv);
+                if (gfv > graphics_fv) graphics_fv = gfv;
+                if (cpfv > copy_fv) graphics_fv = cpfv;
+                if (cmfv > compute_fv) graphics_fv = cmfv;
+            }
+            DXASSERT(queue_->Wait(fences_.GetRenderFence(), graphics_fv));
+            DXASSERT(queue_->Wait(fences_.GetCopyFence(), copy_fv));
+            DXASSERT(queue_->Wait(fences_.GetComputeFence(), compute_fv));
+            for (auto& transpiler : transpilers) {
+                transpiler->Translate(select->list.Get());
             }
             DXASSERT(select->list->Close());
             ID3D12CommandList* lists[1] = { select->list.Get() };
             queue_->ExecuteCommandLists(1, lists);
             select->fence_value = fv;
-            queue_->Signal(fence_, fv);
-            return { fence_, fv };
+            queue_->Signal(qfence, fv);
+            return { qfence, fv };
+        }
+
+        CPUSync Wait(uint64_t fv) {
+            CPUSync sync;
+            if (GetQueueFence().CurrentValue() < fv) GetQueueFence()->SetEventOnCompletion(fv, sync.GetRawEvent());
+            return sync;
         }
     };
 

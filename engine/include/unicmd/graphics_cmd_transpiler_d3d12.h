@@ -5,7 +5,7 @@
 #include "graphics_cmd_list.h"
 
 namespace Prism {
-    class UniGraphicsCommandTranspilerD3D12 : UniCommandTranspiler<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
+    class UniGraphicsCommandTranspilerD3D12 : public UniCommandTranspiler<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
         uint64_t cmd_idx_ {};
         ID3D12DescriptorHeap* bound_srv_heap_ {};
 
@@ -255,21 +255,6 @@ namespace Prism {
                 ++barrier_idx;
             }
             if (!trailing_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(trailing_barriers.size()), trailing_barriers.data());
-        }
-
-        std::tuple<uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
-            uint64_t max_copy_value {};
-            uint64_t max_compute_value {};
-            auto max = [](auto cmp, auto& dest) {
-                if (cmp > dest) dest = cmp;
-            };
-            for (auto h : list_.ref_handles_) {
-                max(h->real_handle->GetComputeFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_compute_value);
-                max(h->real_handle->GetCopyFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_copy_value);
-                h->real_handle->SetRenderFenceValue(fence_value, h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex());
-            }
-
-            return { max_copy_value, max_compute_value };
         }
     };
 }

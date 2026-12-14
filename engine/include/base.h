@@ -11,6 +11,8 @@
 #include <windows.h>
 #include <bcrypt.h>
 
+#include <fstream>
+
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
 

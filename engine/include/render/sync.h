@@ -3,6 +3,7 @@
 #include "framework.h"
 #include "../base.h"
 #include "../utils.h"
+#include "../parallel/threads.h"
 
 namespace Prism
 {
@@ -62,12 +63,16 @@ namespace Prism
     class CPUSync {
         HANDLE event_;
     public:
-        explicit CPUSync(HANDLE event) : event_(event) {}
+        CPUSync() : event_(CreateEvent(nullptr, false, false, nullptr)) {}
         CPUSync(const CPUSync& other) = delete;
         CPUSync(CPUSync&& other) noexcept : event_(other.event_) {
             other.event_ = INVALID_HANDLE_VALUE;
         }
         NO_COPY_MOVE_ASSIGNOP(CPUSync);
+
+        HANDLE GetRawEvent() const {
+            return event_;
+        }
 
         void Sync() {
             if (event_ != INVALID_HANDLE_VALUE) {
@@ -76,7 +81,9 @@ namespace Prism
             }
         }
 
-        ~CPUSync() = default;
+        ~CPUSync() {
+            CloseHandle(event_);
+        }
     };
 
     class GPUSync {

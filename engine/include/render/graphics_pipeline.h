@@ -729,6 +729,8 @@ namespace Prism
         GraphicsProgramHandle program;
         std::function<void(UniGraphicsCommandList&)> exec;
 
+        GraphicsDrawcall(GraphicsProgramHandle p, std::function<void(UniGraphicsCommandList&)> f)
+            : program(p), exec(std::move(f)) {}
         GraphicsDrawcall(const GraphicsDrawcall&) = delete;
         GraphicsDrawcall(GraphicsDrawcall&& other) noexcept : program(other.program), exec(std::move(other.exec)) {
             other.program = nullptr;

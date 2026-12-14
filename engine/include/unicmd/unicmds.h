@@ -7,7 +7,6 @@
 
 #include "../base.h"
 #include "../utils.h"
-#include "../io/alloc.h"
 #include "../io/buffer.h"
 #include "../render/types.h"
 #include "../render/context.h"
@@ -179,6 +178,7 @@ namespace Prism {
         uint64_t src_offset {};
         uint64_t dst_offset {};
         uint64_t size {};
+        uint64_t copy_mask {};
     };
 
     struct UniTextureCopyRegion {
@@ -189,6 +189,15 @@ namespace Prism {
         uint32_t dst_x {}, dst_y {}, dst_z {};
         uint32_t width {}, height {}, depth {};
         uint64_t buffer_offset {};
+        uint64_t copy_mask {};
+    };
+
+    enum class UniDataFormat {
+        R16_FLOAT,
+        R32_FLOAT,
+        D32_FLOAT,
+        R8G8B8A8_UNORM,
+        R8G8B8A8_UINT,
     };
 
 #define DECL_UNIGRAPCMD(cmd) struct UniGraphicsCommand##cmd : UniCommandBase<UniGraphicsCommandPrefix_##cmd>
@@ -283,18 +292,33 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
+    template<typename UniCommandList>
+    concept is_unicommandlist = requires(UniCommandList& list)
+    {
+
+    };
+
     struct UniCommandList {
         using ByteBuffer = ByteBuffer;
         using ByteBufferStream = ByteBufferStreamView<ByteBuffer>;
+
+        UniCommandList(const UniCommandList&) = delete;
+        NO_COPY_MOVE_ASSIGNOP(UniCommandList);
     protected:
         ByteBuffer buffer_;
         ByteBufferStream stream_ { buffer_ };
         std::set<VirtualResourceHandle> ref_handles_;
         uint64_t cmd_idx_ {};
+        std::map<VirtualResourceHandle, UniResourceStates>& begin_states_;
 
-        UniCommandList(ByteBuffer::Allocator& allocator) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()) {
+        UniCommandList(ByteBuffer::Allocator& allocator, std::map<VirtualResourceHandle, UniResourceStates>& begin_states) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()), begin_states_(begin_states) {
 
         }
+
+        UniCommandList(UniCommandList&& other) noexcept
+            : buffer_(std::move(other.buffer_)), stream_(buffer_, std::exchange(other.stream_.ReadPosition(), 0), std::exchange(other.stream_.WritePosition(), 0)),
+              ref_handles_(std::move(other.ref_handles_)), cmd_idx_(std::exchange(other.cmd_idx_, 0)),
+              begin_states_(other.begin_states_) {}
 
         template<typename Cmd>
         void AppendCommand(const Cmd& cmd) {
@@ -315,7 +339,7 @@ namespace Prism {
     struct UniComputeCommandList;
 
     template<typename CommandListType, fixed_string_view TranspilerName>
-    class UniCommandTranspiler {
+    struct UniCommandTranspiler {
     protected:
         CommandListType& list_;
         CommandListType::ByteBuffer& buffer_ { list_.buffer_ };
@@ -406,6 +430,24 @@ namespace Prism {
                     .StateAfter = d3d_after
                 }
             };
+        }
+    public:
+
+        std::tuple<uint64_t, uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
+            uint64_t max_graphics_value {};
+            uint64_t max_copy_value {};
+            uint64_t max_compute_value {};
+            auto max = [](auto cmp, auto& dest) {
+                if (cmp > dest) dest = cmp;
+            };
+            for (auto h : list_.ref_handles_) {
+                max(h->real_handle->GetRenderFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_graphics_value);
+                max(h->real_handle->GetComputeFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_compute_value);
+                max(h->real_handle->GetCopyFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_copy_value);
+                h->real_handle->SetRenderFenceValue(fence_value, h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex());
+            }
+
+            return { max_graphics_value, max_copy_value, max_compute_value };
         }
     };
 

@@ -30,6 +30,7 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/copy_cmd_list.h
         include/unicmd/copy_cmd_transpiler_d3d12.h
         src/unicmd/copy_cmd_list.cpp
+        include/unicmd/unicmd_types_transpiler_d3d12.h
 )
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_include_directories(engine-demo PRIVATE Freetype::Freetype)

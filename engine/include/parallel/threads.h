@@ -17,7 +17,7 @@ namespace Prism
         t.Dispatch();
     };
 
-    class ParallelExecutor {
+    class ParallelExecutorGroup {
         template<typename Executable>
         struct ExecutorInstance {
             std::mutex mtx;
@@ -39,13 +39,13 @@ namespace Prism
         std::mutex mtx_;
         bool stop_flag_;
     public:
-        template<typename Executor>
+        template<typename Executable>
         struct Executor {
-            Executor(ExecutorInstance<Executor>* p) : exec_instance(p) {}
+            Executor(ExecutorInstance<Executable>* p) : exec_instance(p) {}
 
-            void Access(const std::function<void(Executor&)>& access_fn) {
+            void Access(const std::function<void(Executable&)>& access_fn) {
                 exec_instance->mtx.lock();
-                access_fn(exec_instance);
+                access_fn(exec_instance->exec_context);
                 exec_instance->mtx.unlock();
             }
 
@@ -54,10 +54,10 @@ namespace Prism
                 exec_instance->cancel_flag = true;
             }
         private:
-            ExecutorInstance<Executor>* exec_instance;
+            ExecutorInstance<Executable>* exec_instance;
         };
 
-        explicit ParallelExecutor(uint32_t thread_count) : stop_flag_(false) {
+        explicit ParallelExecutorGroup(uint32_t thread_count) : stop_flag_(false) {
             for (uint32_t i = 0; i < thread_count; ++i) {
                 threads_.emplace_back([&] {
                     while (!stop_flag_) {
@@ -94,20 +94,20 @@ namespace Prism
             auto inst_ptr = new ExecutorInstance<Executable>(std::forward<Executable>(exec));
             std::lock_guard lock(mtx_);
             LFATAL("cannot create task after ParallelWorker is stopped");
-            dispatches_.push_back(inst_ptr, [](void* inst_ptr) {
+            dispatches_.emplace_back(inst_ptr, [](void* inst_ptr) {
                 using Instance = ExecutorInstance<Executable>;
-                Instance* inst = inst_ptr;
+                auto* inst = static_cast<Instance*>(inst_ptr);
                 std::lock_guard lock(inst->mtx);
-                if (inst->stop_flag) {
+                if (inst->cancel_flag) {
                     return false;
                 }
-                inst->exec_instance.Dispatch();
+                inst->exec_context.Dispatch();
             });
             tasks_roller_.push_back(&dispatches_.back());
             return { inst_ptr };
         }
 
-        ~ParallelExecutor() {
+        ~ParallelExecutorGroup() {
             std::lock_guard lock(mtx_);
             stop_flag_ = true;
             for (auto& thread : threads_) {
@@ -115,6 +115,55 @@ namespace Prism
                     thread.join();
                 }
             }
+        }
+    };
+
+    class AsyncConditionalExecutor {
+    public:
+        using cond_callback = std::function<bool()>;
+        using exec_callback = std::function<void()>;
+    private:
+        struct CondTask {
+            cond_callback cond_cb;
+            exec_callback exec_cb;
+
+            CondTask(cond_callback&& cond, exec_callback&& exec) : cond_cb(std::move(cond)), exec_cb(std::move(exec)) {}
+            CondTask(const CondTask&) = delete;
+            CondTask(CondTask& other) noexcept : cond_cb(std::move(other.cond_cb)), exec_cb(std::move(other.exec_cb)) {}
+            CondTask& operator=(const CondTask&) = delete;
+            CondTask& operator=(CondTask&& other) noexcept {
+                if (this == &other) return *this;
+                cond_cb = std::move(other.cond_cb);
+                exec_cb = std::move(other.exec_cb);
+                return *this;
+            }
+        };
+
+        struct Executable {
+            std::vector<CondTask> tasks;
+
+            Executable() = default;
+            Executable(const Executable&) = delete;
+            Executable(Executable&& other) noexcept : tasks(std::move(other.tasks)) {}
+
+            void Dispatch() {
+                std::erase_if(tasks, [](const CondTask& task) {
+                    if (task.cond_cb()) {
+                        task.exec_cb();
+                        return true;
+                    }
+                    return false;
+                });
+            }
+        };
+
+        ParallelExecutorGroup::Executor<Executable> executor_;
+    public:
+        AsyncConditionalExecutor(ParallelExecutorGroup& container) : executor_(container.CreateTask(Executable{})) {}
+        void CondExec(cond_callback&& cond, exec_callback&& exec) {
+            executor_.Access([&](auto& e) {
+                e.tasks.emplace_back(std::move(cond), std::move(exec));
+            });
         }
     };
 }

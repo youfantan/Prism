@@ -6,7 +6,14 @@
 
 namespace Prism {
     struct UniGraphicsCommandList : UniCommandList {
-        UniGraphicsCommandList(ByteBuffer::Allocator& allocator) : UniCommandList(allocator) {}
+        UniGraphicsCommandList(ByteBuffer::Allocator& allocator, std::map<VirtualResourceHandle, UniResourceStates>& begin) : UniCommandList(allocator, begin) {}
+        UniGraphicsCommandList(const UniGraphicsCommandList&) = delete;
+        UniGraphicsCommandList(UniGraphicsCommandList&& other) noexcept
+            : UniCommandList(std::move(other)),
+              in_render_pass_(std::exchange(other.in_render_pass_, false)),
+              sync_scopes_(std::move(other.sync_scopes_)),
+              merged_auto_insert_barriers_(std::move(other.merged_auto_insert_barriers_)) {}
+        NO_COPY_MOVE_ASSIGNOP(UniGraphicsCommandList);
 
         void BeginRenderPass(const std::vector<UniColorAttachment>& color_attachments, const UniDepthStencilAttachment* depth_stencil = nullptr);
         void EndRenderPass();
@@ -41,7 +48,6 @@ namespace Prism {
 
         std::deque<SynchronizeScope> sync_scopes_;
         std::deque<InsertBarrier> merged_auto_insert_barriers_;
-        std::map<VirtualResourceHandle, UniResourceStates> exit_states_;
 
         template<typename, fixed_string_view> friend class UniCommandTranspiler;
         friend UniGraphicsCommandTranspilerD3D12;

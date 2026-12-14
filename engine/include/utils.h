@@ -2,6 +2,7 @@
 
 #include "base.h"
 #include "microtrace.h"
+#include "io/buffer.h"
 
 template<typename T>
 requires (!std::is_reference_v<T> && !std::is_void_v<T>)
@@ -177,3 +178,50 @@ struct is_specialization_of<Compare<Args...>, Compare> : std::true_type {};
 
 template <typename T, template <typename...> class Compare>
 inline constexpr bool is_specialization_of_v = is_specialization_of<std::remove_cv_t<std::remove_reference_t<T>>, Compare>::value;
+
+template<typename Signature>
+class MoveOnlyFunction;
+
+template<typename R, typename... Args>
+class MoveOnlyFunction<R(Args...)> {
+    struct Concept {
+        virtual R Invoke(Args&&... args) = 0;
+        virtual ~Concept() = default;
+    };
+    template<typename F>
+    struct Model final : Concept {
+        F fn;
+        explicit Model(F&& f) : fn(std::move(f)) {}
+        R Invoke(Args&&... args) override { return fn(std::forward<Args>(args)...); }
+    };
+    std::unique_ptr<Concept> impl_;
+public:
+    MoveOnlyFunction() = default;
+    template<typename F>
+    requires (!std::is_same_v<std::remove_cvref_t<F>, MoveOnlyFunction> && std::is_invocable_r_v<R, std::decay_t<F>&, Args...>)
+    MoveOnlyFunction(F&& f) : impl_(std::make_unique<Model<std::decay_t<F>>>(std::forward<F>(f))) {}
+    MoveOnlyFunction(const MoveOnlyFunction&) = delete;
+    MoveOnlyFunction& operator=(const MoveOnlyFunction&) = delete;
+    MoveOnlyFunction(MoveOnlyFunction&&) noexcept = default;
+    MoveOnlyFunction& operator=(MoveOnlyFunction&&) noexcept = default;
+    R operator()(Args... args) const { return impl_->Invoke(std::forward<Args>(args)...); }
+    explicit operator bool() const noexcept { return impl_ != nullptr; }
+};
+
+static uint64_t ReadFileLength(std::ifstream& fin) {
+    uint64_t now = fin.tellg();
+    fin.seekg(0, std::ios::end);
+    uint64_t len = fin.tellg();
+    fin.seekg(now, std::ios::beg);
+    return len;
+}
+
+template<typename Allocator>
+static std::optional<Prism::ByteBuffer> ReadFileIntoBuffer(Allocator& alloc, const std::string& path) {
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in) return std::nullopt;
+    auto len = ReadFileLength(in);
+    Prism::ByteBuffer buffer(alloc, len, len);
+    in.read(reinterpret_cast<char*>(buffer.Data()), static_cast<std::streamsize>(len));
+    return buffer;
+}

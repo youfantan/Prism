@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "command.h"
 #include "context.h"
 #include "framework.h"
 #include "sync.h"
@@ -40,7 +39,7 @@ namespace Prism
         create_desc(desc), mem_type(mem_type), resource_handles(std::move(handles)),
         layers(static_cast<uint32_t>(resource_handles.size())),
         render_fence_value(layers), compute_fence_value(layers), copy_fence_value(layers),
-        alias(std::move(alias)) {
+        alias(std::move(alias)), mapped(layers) {
             if (mem_type == ResourceMemoryType::UPLOAD || mem_type == ResourceMemoryType::READBACK) {
                 for (uint64_t i = 0; i < layers; ++i) {
                     DXASSERT(resource_handles[i]->Map(0, nullptr, &mapped[i]));
@@ -50,7 +49,7 @@ namespace Prism
         Resource(const Resource& other) = delete;
         Resource(Resource&& other) noexcept : create_desc(other.create_desc), mem_type(other.mem_type),
         resource_handles(std::move(other.resource_handles)), layers(other.layers),
-        alias(std::move(other.alias)) {
+        alias(std::move(other.alias)), mapped(std::move(other.mapped)) {
             for (int i = 0; i < render_fence_value.size(); ++i) {
                 render_fence_value[i].exchange(other.render_fence_value[i]);
                 compute_fence_value[i].exchange(other.compute_fence_value[i]);
@@ -70,6 +69,7 @@ namespace Prism
             }
             layers = other.layers;
             alias = std::move(other.alias);
+            mapped = std::move(other.mapped);
             return *this;
         }
 
@@ -148,24 +148,6 @@ namespace Prism
             compute_fence_value[i].store(v);
         }
 
-        void Transition(D3D12_RESOURCE_STATES new_state, RenderContext& ctx, ID3D12GraphicsCommandList* list) {
-            if (new_state == state) {
-                return;
-            }
-            D3D12_RESOURCE_BARRIER barrier {
-                .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                .Transition = {
-                    .pResource = layers > 1 ? resource_handles[ctx.GetBufferIndex()] : resource_handles[0],
-                    .Subresource = create_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? create_desc.MipLevels : 0u,
-                    .StateBefore = state,
-                    .StateAfter = new_state
-                }
-            };
-            list->ResourceBarrier(1, &barrier);
-            state = new_state;
-        }
-
         bool operator==(const Resource& other) const {
             return alias == other.alias;
         }
@@ -206,6 +188,25 @@ namespace Prism
                     .Quality = 0
                 },
                 .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                .Flags = flags
+            };
+            return desc;
+        }
+
+        static D3D12_RESOURCE_DESC Texture2DDesc(uint32_t width, uint32_t height, DXGI_FORMAT format, uint16_t mip_levels = 0, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+            D3D12_RESOURCE_DESC desc {
+                .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                .Alignment = 0,
+                .Width = width,
+                .Height = height,
+                .DepthOrArraySize = 1,
+                .MipLevels = mip_levels,
+                .Format = format,
+                .SampleDesc = {
+                    .Count = 1,
+                    .Quality = 0
+                },
+                .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 .Flags = flags
             };
             return desc;
