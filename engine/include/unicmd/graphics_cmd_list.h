@@ -2,11 +2,11 @@
 
 #include "unicmds.h"
 #include "../io/buffer.h"
-#include "../render/types.h"
+#include "../types.h"
 
 namespace Prism {
     struct UniGraphicsCommandList : UniCommandList {
-        UniGraphicsCommandList(ByteBuffer::Allocator& allocator, std::map<VirtualResourceHandle, UniResourceStates>& begin) : UniCommandList(allocator, begin) {}
+        UniGraphicsCommandList(ByteBuffer::Allocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
         UniGraphicsCommandList(const UniGraphicsCommandList&) = delete;
         UniGraphicsCommandList(UniGraphicsCommandList&& other) noexcept
             : UniCommandList(std::move(other)),

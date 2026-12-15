@@ -225,3 +225,18 @@ static std::optional<Prism::ByteBuffer> ReadFileIntoBuffer(Allocator& alloc, con
     in.read(reinterpret_cast<char*>(buffer.Data()), static_cast<std::streamsize>(len));
     return buffer;
 }
+
+inline std::wstring StringToWString(const std::string& str) {
+    if (str.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(), static_cast<int>(str.size()), nullptr, 0);
+    if (len <= 0) {
+        LFATAL("MultiByteToWideChar failed to calculate length, error code: {}", GetLastError());
+        return {};
+    }
+    std::wstring wstr(static_cast<size_t>(len), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(), static_cast<int>(str.size()), wstr.data(), len) == 0) {
+        LFATAL("MultiByteToWideChar failed to convert string, error code: {}", GetLastError());
+        return {};
+    }
+    return wstr;
+}

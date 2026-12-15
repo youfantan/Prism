@@ -13,7 +13,7 @@
 
 #include "resource.h"
 #include "../base.h"
-#include "types.h"
+#include "../types.h"
 #include "../unicmd/graphics_cmd_list.h"
 
 namespace Prism
@@ -659,7 +659,7 @@ namespace Prism
                 .pParameters = root_params.empty() ? nullptr : root_params.data(),
                 .NumStaticSamplers = static_cast<uint32_t>(static_samplers.size()),
                 .pStaticSamplers = static_samplers.empty() ? nullptr : static_samplers.data(),
-                .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
             };
             ComPtr<ID3DBlob> rs_blob;
             ComPtr<ID3DBlob> err_blob;

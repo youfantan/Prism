@@ -4,7 +4,7 @@
 
 namespace Prism {
     struct UniCopyCommandList : UniCommandList {
-        UniCopyCommandList(ByteBuffer::Allocator& allocator, std::map<VirtualResourceHandle, UniResourceStates>& begin) : UniCommandList(allocator, begin) {}
+        UniCopyCommandList(ByteBuffer::Allocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
         UniCopyCommandList(const UniCopyCommandList&) = delete;
         UniCopyCommandList(UniCopyCommandList&& other) noexcept
             : UniCommandList(std::move(other)),

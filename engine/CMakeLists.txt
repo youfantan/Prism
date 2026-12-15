@@ -22,7 +22,7 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/render/context.h
         include/io/alloc.h
         include/unicmd/unicmds.h
-        include/render/types.h
+        include/types.h
         src/unicmd/graphics_cmd_list.cpp
         include/io/buffer.h
         include/unicmd/graphics_cmd_transpiler_d3d12.h
@@ -33,5 +33,7 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
 )
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
-target_include_directories(engine-demo PRIVATE Freetype::Freetype)
+if (MSVC)
+    target_compile_options(engine-demo PRIVATE /Zc:preprocessor)
+endif()
 target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxcompiler dxguid bcrypt libjpeg-turbo::turbojpeg)

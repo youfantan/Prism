@@ -9,7 +9,6 @@
 #include <utility>
 
 #include "../utils.h"
-#include "../render/framework.h"
 
 namespace Prism {
     struct HeapAllocator {
@@ -445,75 +444,6 @@ namespace Prism {
             if (ptr == nullptr) return;
             ptr->~T();
             Reclaim(ptr);
-        }
-    };
-
-    class CommonDXAllocator {
-        DXDevice& device_;
-
-        ID3D12Resource* AllocateCommitted(
-            D3D12_HEAP_TYPE heap_type,
-            const D3D12_RESOURCE_DESC& desc,
-            D3D12_RESOURCE_STATES initial_state,
-            const D3D12_CLEAR_VALUE* clear_value = nullptr
-        ) {
-            D3D12_HEAP_PROPERTIES heap_props {
-                .Type = heap_type,
-                .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
-                .CreationNodeMask = 1,
-                .VisibleNodeMask = 1
-            };
-            ID3D12Resource* resource = nullptr;
-            DXASSERT(device_->CreateCommittedResource(
-                &heap_props,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                initial_state,
-                clear_value,
-                IID_PPV_ARGS(&resource)
-            ));
-            return resource;
-        }
-    public:
-        explicit CommonDXAllocator(DXDevice& device) : device_(device) {
-
-        }
-
-        ID3D12Resource* AllocateUpload(const D3D12_RESOURCE_DESC& desc) {
-            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Upload heap resource must be a BUFFER, got dimension {}", static_cast<uint32_t>(desc.Dimension));
-            }
-            return AllocateCommitted(D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
-        }
-
-        ID3D12Resource* AllocateRemote(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES initial_state = D3D12_RESOURCE_STATE_COMMON, const D3D12_CLEAR_VALUE* clear_value = nullptr) {
-            return AllocateCommitted(D3D12_HEAP_TYPE_DEFAULT, desc, initial_state, clear_value);
-        }
-
-        ID3D12Resource* AllocateReadback(const D3D12_RESOURCE_DESC& desc) {
-            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Readback heap resource must be a BUFFER, got dimension {}", static_cast<uint32_t>(desc.Dimension));
-            }
-            return AllocateCommitted(D3D12_HEAP_TYPE_READBACK, desc, D3D12_RESOURCE_STATE_COPY_DEST);
-        }
-
-        void ReclaimUpload(ID3D12Resource* resource) {
-            if (resource != nullptr) {
-                resource->Release();
-            }
-        }
-
-        void ReclaimRemote(ID3D12Resource* resource) {
-            if (resource != nullptr) {
-                resource->Release();
-            }
-        }
-
-        void ReclaimReadback(ID3D12Resource* resource) {
-            if (resource != nullptr) {
-                resource->Release();
-            }
         }
     };
 }

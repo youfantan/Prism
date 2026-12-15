@@ -8,7 +8,7 @@
 #include "../base.h"
 #include "../utils.h"
 #include "../io/buffer.h"
-#include "../render/types.h"
+#include "../types.h"
 #include "../render/context.h"
 #include "../render/resource.h"
 
@@ -55,49 +55,17 @@ namespace Prism {
 
     DECL_UNICOPYCMD_PREFIX(ResourceBarrier, 0x100);
 
-    enum class UniResourceStates : uint32_t {
-        UNDEFINED = 0,
-        COMMON = 1u << 0,
-        /* ReadOnly States */
-        VERTEX_BUFFER = 1u << 1,
-        INDEX_BUFFER = 1u << 2,
-        CONSTANT_BUFFER = 1u << 3,
-        INDIRECT_DRAW = 1u << 4,
-        PIXEL_SHADER_RESOURCES = 1u << 5,
-        NON_PIXEL_SHADER_RESOURCES = 1u << 6,
-        COMPUTE_SHADER_RESOURCE = 1u << 7,
-        DEPTH_READ = 1u << 8,
-        COPY_SOURCE = 1u << 9,
-        RESOLVE_SOURCE = 1u << 10,
-        /* WriteOnly States */
-        RENDER_TARGET = 1u << 16,
-        DEPTH_WRITE = 1u << 17,
-        GRAPHICS_UAV = 1u << 18,
-        COMPUTE_UAV = 1u << 19,
-        COPY_DESTINATION = 1u << 20,
-        RESOLVE_DESTINATION = 1u << 21,
-        PRESENT = 1u << 22,
-    };
-
-    enum class UniResourceAccess {
-        NONE,
-        READ,
-        WRITE,
-        READWRITE
-    };
-
-
     constexpr UniResourceStates operator|(UniResourceStates a, UniResourceStates b) noexcept { return static_cast<UniResourceStates>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b)); }
     constexpr UniResourceStates operator&(UniResourceStates a, UniResourceStates b) noexcept { return static_cast<UniResourceStates>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b)); }
     constexpr UniResourceStates operator~(UniResourceStates a) noexcept { return static_cast<UniResourceStates>(~static_cast<uint32_t>(a)); }
     constexpr UniResourceStates& operator|=(UniResourceStates& a, UniResourceStates b) noexcept { return a = a | b; }
     constexpr bool HasAnyState(UniResourceStates s, UniResourceStates mask) noexcept { return (static_cast<uint32_t>(s) & static_cast<uint32_t>(mask)) != 0; }
 
-    constexpr static uint32_t UNISTATES_READ_MASK        = 0b0000'0000'0000'0000'1111'1111'1111'1111;
-    constexpr static uint32_t UNISTATES_WRITE_MASK       = 0b1111'1111'1111'1111'0000'0000'0000'0001;
-    constexpr static uint32_t UNISTATES_READ_ONLY_MASK   = 0b0000'0000'0000'0000'0000'0111'1111'1110;
-    constexpr static uint32_t UNISTATES_WRITE_ONLY_MASK  = static_cast<uint32_t>(UniResourceStates::RENDER_TARGET | UniResourceStates::DEPTH_WRITE | UniResourceStates::COPY_DESTINATION | UniResourceStates::RESOLVE_DESTINATION);
-    constexpr static uint32_t UNISTATES_UAV_MASK         = static_cast<uint32_t>(UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV);
+    constexpr static uint32_t UNISTATES_READ_MASK = 0b0000'0000'0000'0000'1111'1111'1111'1111;
+    constexpr static uint32_t UNISTATES_WRITE_MASK = 0b1111'1111'1111'1111'0000'0000'0000'0001;
+    constexpr static uint32_t UNISTATES_READ_ONLY_MASK = 0b0000'0000'0000'0000'0000'0111'1111'1110;
+    constexpr static uint32_t UNISTATES_WRITE_ONLY_MASK = static_cast<uint32_t>(UniResourceStates::RENDER_TARGET | UniResourceStates::DEPTH_WRITE | UniResourceStates::COPY_DESTINATION | UniResourceStates::RESOLVE_DESTINATION);
+    constexpr static uint32_t UNISTATES_UAV_MASK = static_cast<uint32_t>(UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV);
     constexpr static uint32_t UNISTATES_BUFFER_ONLY_MASK = static_cast<uint32_t>(UniResourceStates::VERTEX_BUFFER | UniResourceStates::INDEX_BUFFER | UniResourceStates::CONSTANT_BUFFER | UniResourceStates::INDIRECT_DRAW);
 
     static UniResourceAccess GetStatesAccess(uint32_t state) {
@@ -115,90 +83,6 @@ namespace Prism {
         }
         return access;
     }
-
-    struct UniResourceBarrier {
-        UniResourceStates before;
-        UniResourceStates after;
-        VirtualResourceHandle ref_resource;
-    };
-
-    enum class UniLoadOp : uint8_t { LOAD, CLEAR, DONT_CARE };
-    enum class UniStoreOp : uint8_t { STORE, DONT_CARE };
-
-    enum class UniPrimitiveTopology : uint8_t {
-        POINT_LIST,
-        LINE_LIST,
-        LINE_STRIP,
-        TRIANGLE_LIST,
-        TRIANGLE_STRIP,
-    };
-
-    enum class UniIndexFormat : uint8_t { UINT16, UINT32 };
-
-    struct UniColorAttachment {
-        RTVHeap* heap {};
-        uint64_t handle {};
-        UniLoadOp load_op { UniLoadOp::LOAD };
-        UniStoreOp store_op { UniStoreOp::STORE };
-        float clear_color[4] { 0.0f, 0.0f, 0.0f, 1.0f };
-    };
-
-    struct UniDepthStencilAttachment {
-        DSVHeap* heap {};
-        uint64_t handle {};
-        UniLoadOp depth_load_op { UniLoadOp::LOAD };
-        UniStoreOp depth_store_op { UniStoreOp::STORE };
-        UniLoadOp stencil_load_op { UniLoadOp::DONT_CARE };
-        UniStoreOp stencil_store_op { UniStoreOp::DONT_CARE };
-        float clear_depth { 1.0f };
-        uint8_t clear_stencil { 0 };
-        UniResourceStates states { UniResourceStates::DEPTH_WRITE };
-    };
-
-    struct UniViewport {
-        float x {}, y {}, width {}, height {};
-        float min_depth { 0.0f }, max_depth { 1.0f };
-    };
-
-    struct UniRect {
-        int32_t left {}, top {}, right {}, bottom {};
-    };
-
-    struct UniVertexBufferBinding {
-        VirtualResourceHandle handle {};
-        uint64_t offset {};
-        uint32_t size {};
-        uint32_t stride {};
-        UniResourceStates states { UniResourceStates::VERTEX_BUFFER };
-    };
-
-    struct UniBufferCopyRegion {
-        VirtualResourceHandle src {};
-        VirtualResourceHandle dst {};
-        uint64_t src_offset {};
-        uint64_t dst_offset {};
-        uint64_t size {};
-        uint64_t copy_mask {};
-    };
-
-    struct UniTextureCopyRegion {
-        VirtualResourceHandle src {};
-        VirtualResourceHandle dst {};
-        uint32_t src_subresource {}, dst_subresource {};
-        uint32_t src_x {}, src_y {}, src_z {};
-        uint32_t dst_x {}, dst_y {}, dst_z {};
-        uint32_t width {}, height {}, depth {};
-        uint64_t buffer_offset {};
-        uint64_t copy_mask {};
-    };
-
-    enum class UniDataFormat {
-        R16_FLOAT,
-        R32_FLOAT,
-        D32_FLOAT,
-        R8G8B8A8_UNORM,
-        R8G8B8A8_UINT,
-    };
 
 #define DECL_UNIGRAPCMD(cmd) struct UniGraphicsCommand##cmd : UniCommandBase<UniGraphicsCommandPrefix_##cmd>
 
@@ -292,12 +176,6 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
-    template<typename UniCommandList>
-    concept is_unicommandlist = requires(UniCommandList& list)
-    {
-
-    };
-
     struct UniCommandList {
         using ByteBuffer = ByteBuffer;
         using ByteBufferStream = ByteBufferStreamView<ByteBuffer>;
@@ -309,16 +187,16 @@ namespace Prism {
         ByteBufferStream stream_ { buffer_ };
         std::set<VirtualResourceHandle> ref_handles_;
         uint64_t cmd_idx_ {};
-        std::map<VirtualResourceHandle, UniResourceStates>& begin_states_;
+        RenderContext& rctx_;
+        uint64_t buffer_idx_;
 
-        UniCommandList(ByteBuffer::Allocator& allocator, std::map<VirtualResourceHandle, UniResourceStates>& begin_states) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()), begin_states_(begin_states) {
+        UniCommandList(ByteBuffer::Allocator& allocator, RenderContext& rctx) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()), rctx_(rctx), buffer_idx_(rctx.GetBufferIndex()) {
 
         }
 
         UniCommandList(UniCommandList&& other) noexcept
             : buffer_(std::move(other.buffer_)), stream_(buffer_, std::exchange(other.stream_.ReadPosition(), 0), std::exchange(other.stream_.WritePosition(), 0)),
-              ref_handles_(std::move(other.ref_handles_)), cmd_idx_(std::exchange(other.cmd_idx_, 0)),
-              begin_states_(other.begin_states_) {}
+              ref_handles_(std::move(other.ref_handles_)), cmd_idx_(std::exchange(other.cmd_idx_, 0)), rctx_(other.rctx_), buffer_idx_(other.buffer_idx_) {}
 
         template<typename Cmd>
         void AppendCommand(const Cmd& cmd) {
@@ -332,11 +210,12 @@ namespace Prism {
             stream_.Append(cmd);
             if (count > 0) stream_.Append(data, count * sizeof(Elem));
         }
-    };
 
-    struct UniGraphicsCommandList;
-    struct UniCopyCommandList;
-    struct UniComputeCommandList;
+    public:
+        uint64_t GetBufferIndex() const {
+            return buffer_idx_;
+        }
+    };
 
     template<typename CommandListType, fixed_string_view TranspilerName>
     struct UniCommandTranspiler {
@@ -344,9 +223,8 @@ namespace Prism {
         CommandListType& list_;
         CommandListType::ByteBuffer& buffer_ { list_.buffer_ };
         CommandListType::ByteBufferStream& stream_ { list_.stream_ };
-        RenderContext& ctx_;
 
-        UniCommandTranspiler(CommandListType& list, RenderContext& ctx) : list_(list), ctx_(ctx) {
+        UniCommandTranspiler(CommandListType& list, RenderContext& ctx) : list_(list) {
 
         }
 
@@ -381,7 +259,7 @@ namespace Prism {
                 UNI_TRANSPILER_THROW("Cannot translate '{}': resource or real handle is nullptr", cmd_name);
             }
             auto* r = handle->real_handle;
-            return r->GetLayers() == 1 ? (*r)[0] : (*r)[ctx_.GetBufferIndex()];
+            return r->GetLayers() == 1 ? (*r)[0] : (*r)[list_.GetBufferIndex()];
         }
 
         static D3D12_RESOURCE_STATES TranslateState(UniResourceStates s) {
@@ -441,17 +319,21 @@ namespace Prism {
                 if (cmp > dest) dest = cmp;
             };
             for (auto h : list_.ref_handles_) {
-                max(h->real_handle->GetRenderFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_graphics_value);
-                max(h->real_handle->GetComputeFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_compute_value);
-                max(h->real_handle->GetCopyFenceValue(h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex()), max_copy_value);
-                h->real_handle->SetRenderFenceValue(fence_value, h->real_handle->GetLayers() == 1 ? 0 : ctx_.GetBufferIndex());
+                const uint64_t layer = h->real_handle->GetLayers() == 1 ? 0 : list_.GetBufferIndex();
+                max(h->real_handle->GetRenderFenceValue(layer), max_graphics_value);
+                max(h->real_handle->GetComputeFenceValue(layer), max_compute_value);
+                max(h->real_handle->GetCopyFenceValue(layer), max_copy_value);
+                if constexpr (std::is_same_v<CommandListType, UniGraphicsCommandList>) {
+                    h->real_handle->SetRenderFenceValue(fence_value, layer);
+                } else if constexpr (std::is_same_v<CommandListType, UniCopyCommandList>) {
+                    h->real_handle->SetCopyFenceValue(fence_value, layer);
+                } else if constexpr (std::is_same_v<CommandListType, UniComputeCommandList>) {
+                    h->real_handle->SetComputeFenceValue(fence_value, layer);
+                }
             }
 
             return { max_graphics_value, max_copy_value, max_compute_value };
         }
     };
-
-    class UniGraphicsCommandTranspilerD3D12;
-    class UniCopyCommandTranspilerD3D12;
 
 }

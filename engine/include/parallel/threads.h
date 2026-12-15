@@ -70,7 +70,7 @@ namespace Prism
                                 tasks_roller_.pop_front();
                             }
                         }
-                        if (!dispatchable) {
+                        if (dispatchable) {
                             if (!dispatchable->dispatch_once(dispatchable->instance)) {
                                 std::lock_guard lock(mtx_);
                                 if (stop_flag_) break;
@@ -93,7 +93,7 @@ namespace Prism
         Executor<Executable> CreateTask(Executable&& exec) {
             auto inst_ptr = new ExecutorInstance<Executable>(std::forward<Executable>(exec));
             std::lock_guard lock(mtx_);
-            LFATAL("cannot create task after ParallelWorker is stopped");
+            if (stop_flag_) LFATAL("cannot create task after ParallelWorker is stopped");
             dispatches_.emplace_back(inst_ptr, [](void* inst_ptr) {
                 using Instance = ExecutorInstance<Executable>;
                 auto* inst = static_cast<Instance*>(inst_ptr);
@@ -102,6 +102,7 @@ namespace Prism
                     return false;
                 }
                 inst->exec_context.Dispatch();
+                return true;
             });
             tasks_roller_.push_back(&dispatches_.back());
             return { inst_ptr };
@@ -129,7 +130,7 @@ namespace Prism
 
             CondTask(cond_callback&& cond, exec_callback&& exec) : cond_cb(std::move(cond)), exec_cb(std::move(exec)) {}
             CondTask(const CondTask&) = delete;
-            CondTask(CondTask& other) noexcept : cond_cb(std::move(other.cond_cb)), exec_cb(std::move(other.exec_cb)) {}
+            CondTask(CondTask&& other) noexcept : cond_cb(std::move(other.cond_cb)), exec_cb(std::move(other.exec_cb)) {}
             CondTask& operator=(const CondTask&) = delete;
             CondTask& operator=(CondTask&& other) noexcept {
                 if (this == &other) return *this;

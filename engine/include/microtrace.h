@@ -218,6 +218,7 @@ namespace microtrace
         static std::mutex mtx;
 
         static void write_all(int fd, const void* data, size_t remaining) {
+            if (fd < 0) return;
             const auto* ptr = static_cast<const char*>(data);
             while (remaining > 0) {
 #ifdef _WIN32

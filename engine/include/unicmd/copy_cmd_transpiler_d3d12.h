@@ -10,7 +10,7 @@ namespace Prism {
             if (layers == 1) return 1ull;
             uint64_t resolved = mask & ~UniCopyCommandList::COPY_MASK_CURRENT_BIT;
             if (mask == 0 || (mask & UniCopyCommandList::COPY_MASK_CURRENT_BIT) != 0) {
-                resolved |= (1ull << ctx_.GetBufferIndex());
+                resolved |= (1ull << list_.rctx_.GetBufferIndex());
             }
             const uint64_t valid_bits = layers >= 64 ? ~0ull : ((1ull << layers) - 1);
             return resolved & valid_bits;
@@ -113,7 +113,7 @@ namespace Prism {
                         if (src_is_buf != dst_is_buf) {
                             const auto& tex_desc = src_is_buf ? r.dst->desc : r.src->desc;
                             const uint32_t sub = src_is_buf ? r.dst_subresource : r.src_subresource;
-                            ctx_.GetDevice()->GetCopyableFootprints(&tex_desc, sub, 1, r.buffer_offset, &footprint, nullptr, nullptr, nullptr);
+                            list_.rctx_.GetDevice()->GetCopyableFootprints(&tex_desc, sub, 1, r.buffer_offset, &footprint, nullptr, nullptr, nullptr);
                         }
                         D3D12_BOX src_box {
                             .left = r.src_x,

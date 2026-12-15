@@ -71,32 +71,51 @@ namespace Prism {
         ResourceManager& res_mgr_;
         CommandQueue<UniGraphicsCommandList>& graphics_queue_;
         CommandQueue<UniCopyCommandList>& copy_queue_;
-        AsyncConditionalExecutor& cleaner_;
 
         std::deque<VirtualResource> persist_resources_map_;
-        std::deque<VirtualResource> transient_resources_map_;
-        std::deque<std::variant<GraphicsPassInstance, CopyPassInstance> > passes_;
-        std::deque<PreExecuteInstance> pre_instances_;
-        std::deque<std::variant<UniGraphicsCommandList, UniCopyCommandList>> compiled_passes_;
-        std::map<VirtualResourceHandle, UniResourceStates> all_states_map_;
+
+        struct FrameResource {
+            Synchronizer graphics_sync_;
+            Synchronizer copy_sync_;
+            std::deque<VirtualResource> transient_resources_map_ {};
+            std::deque<std::variant<GraphicsPassInstance, CopyPassInstance> > passes_ {};
+            std::deque<PreExecuteInstance> pre_instances_ {};
+            std::deque<std::variant<UniGraphicsCommandList, UniCopyCommandList>> compiled_passes_ {};
+            bool completed_ { true };
+        };
+
+        std::vector<FrameResource> frame_resources_;
+
+        FrameResource& GetCurrentFrameResource() {
+            return frame_resources_[render_ctx_.GetBufferIndex()];
+        }
 
         void SaveGraphicsPass(GraphicsPassInstance&& pass) {
-            passes_.emplace_back(std::move(pass));
+            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
         }
 
         void SaveCopyPass(CopyPassInstance&& pass) {
-            passes_.emplace_back(std::move(pass));
+            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
         }
 
         void SavePreExecutes(PreExecuteInstance&& inst) {
-            pre_instances_.emplace_back(std::move(inst));
+            GetCurrentFrameResource().pre_instances_.emplace_back(std::move(inst));
         }
     public:
-        RenderGraph(TLSFAllocatorProfile profile, RenderContext& rc, ResourceManager& res_mgr,
-        CommandQueue<UniGraphicsCommandList>& gqueue, CommandQueue<UniCopyCommandList>& cpqueue,
-        AsyncConditionalExecutor& cleaner)
-            : allocator_(profile), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue), cleaner_(cleaner){
+        constexpr static const char* IMPORT_BUILTIN_BACKBUFFER_ALIAS = "BackBuffer";
 
+        RenderGraph(TLSFAllocatorProfile profile, RenderContext& rc, ResourceManager& res_mgr,
+        CommandQueue<UniGraphicsCommandList>& gqueue, CommandQueue<UniCopyCommandList>& cpqueue)
+            : allocator_(profile), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue) {
+            for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
+                frame_resources_.emplace_back(graphics_queue_.CreateSynchronizer(), copy_queue_.CreateSynchronizer());
+            }
+            auto* backbuffer = res_mgr_.CreateExistedResource(IMPORT_BUILTIN_BACKBUFFER_ALIAS, render_ctx_.GetBackBuffers(), ResourceMemoryType::REMOTE);
+            persist_resources_map_.emplace_back(IMPORT_BUILTIN_BACKBUFFER_ALIAS, backbuffer->GetDesc(), ResourceLifetimeType::PERSIST, backbuffer->GetMemoryType(), backbuffer->GetLayers(), UniResourceStates::COMMON, backbuffer);
+        }
+
+        VirtualResourceHandle GetBackBuffer() {
+            return &persist_resources_map_.front();
         }
 
         GraphicsPass BeginGraphicsPass() {
@@ -107,34 +126,24 @@ namespace Prism {
             return CopyPass { *this };
         }
 
-        VirtualResourceHandle AllocatePersistResource(const std::string &alias, const D3D12_RESOURCE_DESC &desc,
-                                                      ResourceMemoryType mem_type, uint64_t layers) {
+        VirtualResourceHandle AllocatePersistResource(const std::string &alias, const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers) {
             VirtualResource vr{alias};
             auto found = std::find(persist_resources_map_.begin(), persist_resources_map_.end(), vr);
             if (found != persist_resources_map_.end()) {
+                if (mem_type != found->mem_type || layers != found->layers) LWARN("Resource(alias '{}') info not matched while calling RenderGraph::AllocatePersistResource", alias);
                 return &*found;
             }
-            persist_resources_map_.emplace_back(alias, desc, ResourceLifetimeType::PERSIST, mem_type, layers);
+            persist_resources_map_.emplace_back(alias, desc, ResourceLifetimeType::PERSIST, mem_type, layers, UniResourceStates::COMMON);
             auto h = &persist_resources_map_.back();
-            all_states_map_[h] = UniResourceStates::COMMON;
             return h;
         }
 
         VirtualResourceHandle AllocateTransientResource(const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers) {
-            transient_resources_map_.emplace_back(
-                std::format("[TRANSIENT_RESOURCE] #{}", transient_resources_map_.size()), desc,
-                ResourceLifetimeType::TRANSIENT, mem_type, layers);
-            auto h = &transient_resources_map_.back();
-            all_states_map_[h] = UniResourceStates::COMMON;
+            GetCurrentFrameResource().transient_resources_map_.emplace_back(
+                std::format("[TRANSIENT_RESOURCE] #{}", GetCurrentFrameResource().transient_resources_map_.size()), desc,
+                ResourceLifetimeType::TRANSIENT, mem_type, layers, UniResourceStates::COMMON);
+            auto h = &GetCurrentFrameResource().transient_resources_map_.back();
             return h;
-        }
-
-        static bool CopyMaskX(uint64_t mask, uint64_t i) {
-            return (mask & (1ull << i)) != 0;
-        }
-
-        static uint64_t CopyMaskTotal(uint64_t mask) {
-            return static_cast<uint64_t>(std::popcount(mask));
         }
 
         uint64_t CopyMaskAll(VirtualResourceHandle vrh) const {
@@ -146,44 +155,64 @@ namespace Prism {
         }
 
         void Build() {
-            for (auto& p : passes_) {
+            for (auto& p : GetCurrentFrameResource().passes_) {
                 std::visit([&]<typename InstType>(InstType& pass) {
-                    typename PassInstanceTrait<InstType>::CommandListType cmdlist(allocator_, all_states_map_);
+                    typename PassInstanceTrait<InstType>::CommandListType cmdlist(allocator_, render_ctx_);
                     pass(cmdlist);
                     cmdlist.Close();
-                    compiled_passes_.emplace_back(std::move(cmdlist));
+                    GetCurrentFrameResource().compiled_passes_.emplace_back(std::move(cmdlist));
                 }, p);
             }
         }
 
         void Execute() {
+            if (!GetCurrentFrameResource().completed_) {
+                GetCurrentFrameResource().copy_sync_.CPUSync();
+                GetCurrentFrameResource().graphics_sync_.CPUSync();
+                AsyncCleanFrameResources();
+            }
             for (auto& h : persist_resources_map_) if (h.real_handle == nullptr) res_mgr_.InstancingResource(&h);
-            for (auto& h : transient_resources_map_) res_mgr_.InstancingResource(&h);
-            for (auto& i : pre_instances_) i();
-            uint64_t g_sync {}, cp_sync {};
-            for (auto& p : compiled_passes_) {
+            for (auto& h : GetCurrentFrameResource().transient_resources_map_) res_mgr_.InstancingResource(&h);
+            for (auto& i : GetCurrentFrameResource().pre_instances_) i();
+
+            for (auto& p : GetCurrentFrameResource().compiled_passes_) {
                 std::visit([&]<typename CmdType>(CmdType& cmdlist) {
                     if constexpr (std::is_same_v<CmdType, UniGraphicsCommandList>) {
                         UniGraphicsCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
-                        g_sync = graphics_queue_.Commit(&transpiler).GetValue();
+                        GetCurrentFrameResource().graphics_sync_ = graphics_queue_.Commit(&transpiler);
                     } else if constexpr (std::is_same_v<CmdType, UniCopyCommandList>) {
                         UniCopyCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
-                        cp_sync = copy_queue_.Commit(&transpiler).GetValue();
+                        GetCurrentFrameResource().copy_sync_ = copy_queue_.Commit(&transpiler);
                     }
                 }, p);
             }
-            graphics_queue_.Wait(g_sync).Sync();
-            copy_queue_.Wait(cp_sync).Sync();
-            for (const auto& h : transient_resources_map_) res_mgr_.DestroyResource(h.real_handle);
-            std::map<VirtualResourceHandle, UniResourceStates> keep_states;
-            for (const auto& pair : all_states_map_) {
-                if (pair.first->lifetime_type == ResourceLifetimeType::PERSIST) keep_states[pair.first] = pair.second;
+            auto* bb = GetBackBuffer();
+            auto& bb_state = bb->GetTrackStates(render_ctx_.GetBufferIndex());
+            if (bb_state != UniResourceStates::COMMON && bb_state != UniResourceStates::PRESENT) {
+                UniGraphicsCommandList present_cmd(allocator_, render_ctx_);
+                present_cmd.ResourceBarrier({{ bb_state, UniResourceStates::PRESENT, bb }});
+                present_cmd.Close();
+                bb_state = UniResourceStates::COMMON;
+                UniGraphicsCommandTranspilerD3D12 transpiler(present_cmd, render_ctx_);
+                GetCurrentFrameResource().graphics_sync_ = graphics_queue_.Commit(&transpiler);
             }
-            all_states_map_ = std::move(keep_states);
-            transient_resources_map_.clear();
-            passes_.clear();
-            pre_instances_.clear();
-            compiled_passes_.clear();
+            GetCurrentFrameResource().completed_ = false;
+            render_ctx_.Present();
+            AsyncCleanFrameResources();
+            res_mgr_.CleanResource();
+        }
+
+        void AsyncCleanFrameResources() {
+            for (auto& fr : frame_resources_) {
+                if (!fr.completed_ && fr.graphics_sync_.Completed() && fr.copy_sync_.Completed()) {
+                    for (const auto& h : fr.transient_resources_map_) res_mgr_.DestroyResource(h.real_handle);
+                    fr.transient_resources_map_.clear();
+                    fr.passes_.clear();
+                    fr.pre_instances_.clear();
+                    fr.compiled_passes_.clear();
+                    fr.completed_ = true;
+                }
+            }
         }
 
         friend class GraphicsPass;
@@ -246,7 +275,7 @@ namespace Prism {
     }
 
     inline CopyPass& CopyPass::UploadBuffer(std::vector<ByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask) {
-        const auto total = RenderGraph::CopyMaskTotal(copy_mask);
+        const auto total = CopyMaskTotal(copy_mask);
         if (total == 0 || total > dst->layers || buffer.size() != total) {
             LFATAL("Cannot execute CopyPass::UploadBuffer: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
         }
@@ -259,12 +288,10 @@ namespace Prism {
         auto src = graph_.AllocateTransientResource(ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
         graph_.SavePreExecutes([src, dst, copy_mask, limit, buffer = std::move(buffer)] {
             size_t buf_idx = 0;
-            for (uint64_t i = 0; i < dst->layers; ++i) {
-                if (RenderGraph::CopyMaskX(copy_mask, i)) {
-                    memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
-                    ++buf_idx;
-                }
-            }
+            ApplyCopyMask(copy_mask, [&](auto i) {
+                memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
+                ++buf_idx;
+            });
         });
         graph_.SaveCopyPass([src, dst, copy_mask, limit](UniCopyCommandList& cmdlist) {
             UniBufferCopyRegion region {
@@ -281,7 +308,7 @@ namespace Prism {
     }
 
     inline CopyPass& CopyPass::UploadTexture(std::vector<ByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource, uint64_t dst_subresource) {
-        const auto total = RenderGraph::CopyMaskTotal(copy_mask);
+        const auto total = CopyMaskTotal(copy_mask);
         if (total == 0 || total > dst->layers || tex_buffer.size() != total) {
             LFATAL("Cannot execute CopyPass::UploadTexture: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
         }
@@ -294,12 +321,10 @@ namespace Prism {
         auto src = graph_.AllocateTransientResource(ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
         graph_.SavePreExecutes( [src, dst, copy_mask, limit, buffer = std::move(tex_buffer)] {
             size_t buf_idx = 0;
-            for (uint64_t i = 0; i < dst->layers; ++i) {
-                if (RenderGraph::CopyMaskX(copy_mask, i)) {
-                    memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
-                    ++buf_idx;
-                }
-            }
+            ApplyCopyMask(copy_mask, [&](auto i) {
+                memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
+                ++buf_idx;
+            });
         });
         graph_.SaveCopyPass([src, dst, copy_mask, limit, src_subresource, dst_subresource](UniCopyCommandList& cmdlist) {
             UniTextureCopyRegion region {

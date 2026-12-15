@@ -60,58 +60,42 @@ namespace Prism
         Fence compute_fence_;
     };
 
-    class CPUSync {
-        HANDLE event_;
-    public:
-        CPUSync() : event_(CreateEvent(nullptr, false, false, nullptr)) {}
-        CPUSync(const CPUSync& other) = delete;
-        CPUSync(CPUSync&& other) noexcept : event_(other.event_) {
-            other.event_ = INVALID_HANDLE_VALUE;
-        }
-        NO_COPY_MOVE_ASSIGNOP(CPUSync);
-
-        HANDLE GetRawEvent() const {
-            return event_;
-        }
-
-        void Sync() {
-            if (event_ != INVALID_HANDLE_VALUE) {
-                WaitForSingleObject(event_, INFINITE);
-                event_ = INVALID_HANDLE_VALUE;
-            }
-        }
-
-        ~CPUSync() {
-            CloseHandle(event_);
-        }
-    };
-
-    class GPUSync {
+    class Synchronizer {
         Fence& fence_;
-        uint64_t value_;
+        HANDLE cpu_event_;
+        uint64_t fence_value_;
+
     public:
-        GPUSync(Fence& fence, uint64_t value) : fence_(fence), value_(value) {}
-        GPUSync(const GPUSync& other) = delete;
-        NO_COPY_MOVE_ASSIGNOP(GPUSync);
-
-        GPUSync(GPUSync&& other) noexcept : fence_(other.fence_), value_(other.value_) {
-            other.value_ = 0;
+        explicit Synchronizer(Fence& fence) : fence_(fence), cpu_event_(CreateEvent(nullptr, false, false, nullptr)), fence_value_(0) {}
+        Synchronizer(const Synchronizer&) = delete;
+        Synchronizer(Synchronizer&& other) noexcept : fence_(other.fence_), cpu_event_(other.cpu_event_), fence_value_(other.fence_value_) {
+            other.cpu_event_ = nullptr;
+            other.fence_value_ = 0;
         }
 
-        uint64_t GetValue() const {
-            return value_;
+        Synchronizer& operator=(const Synchronizer& other) {
+            if (this == &other) return *this;
+            if (&fence_ != &other.fence_) LFATAL("Cannot assign a different Synchronizer with different fence");
+            fence_value_ = other.fence_value_;
+            if (fence_->GetCompletedValue() < fence_value_) DXASSERT(fence_->SetEventOnCompletion(fence_value_, cpu_event_));
+            return* this;
         }
 
-        void CPUWait() const {
-            if (fence_->GetCompletedValue() < value_) {
-                DXASSERT(fence_->SetEventOnCompletion(value_, nullptr));
-            }
+        void CPUSync() const {
+            if (cpu_event_ == nullptr) LFATAL("Cannot use a invalid Synchronizer");
+            if (fence_->GetCompletedValue() < fence_value_) WaitForSingleObject(cpu_event_, INFINITE);
         }
 
-        void GPUWait(ID3D12CommandQueue* queue) {
-            DXASSERT(queue->Wait(fence_, value_));
+        uint64_t& GetFenceValue() {
+            return fence_value_;
         }
 
-        ~GPUSync() = default;
+        bool Completed() const {
+            return fence_.IsCompleted(fence_value_);
+        }
+
+        ~Synchronizer() {
+            if (cpu_event_ != nullptr) CloseHandle(cpu_event_);
+        }
     };
 }

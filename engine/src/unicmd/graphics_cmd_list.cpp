@@ -294,13 +294,12 @@ namespace Prism {
         for (auto& [res, track] : tracks) {
             auto merged_track = MergeOuterScopeStates(track);
             if (merged_track.empty()) continue;
-            auto it = begin_states_.find(res);
-            if (it == begin_states_.end()) LFATAL("No begin states of resource (alias '{}')", res->alias);
-            if (it->second != merged_track[0].state) {
+            auto& track_state = res->GetTrackStates(buffer_idx_);
+            if (track_state != merged_track[0].state) {
                 generated.push_back({
                 .cmd_idx = merged_track[0].cmd_idx,
                 .barrier = {
-                    .before = it->second,
+                    .before = track_state,
                     .after = merged_track[0].state,
                     .ref_resource = res
                 }});
@@ -316,7 +315,7 @@ namespace Prism {
                     }
                 });
             }
-            begin_states_[res] = merged_track.back().state;
+            track_state = merged_track.back().state;
         }
 
         std::stable_sort(generated.begin(), generated.end(), [](const InsertBarrier& a, const InsertBarrier& b) {

@@ -134,6 +134,10 @@ namespace Prism
         ID3D12Device* operator->() const {
             return device_.Get();
         }
+
+        IDXGIFactory* GetFactory() const {
+            return factory_.Get();
+        }
     };
 
     template<typename Context>
