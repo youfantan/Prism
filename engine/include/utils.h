@@ -44,7 +44,7 @@ public:
     : state_(other.state_) {
         if (other.state_ == state_t::constructed) {
             ::new (static_cast<void*>(storage_)) T(std::move(*other.ptr()));
-            destroy();
+            other.destroy();
             other.state_ = state_t::taken;
         }
     }

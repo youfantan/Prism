@@ -222,6 +222,8 @@ namespace Prism
         };
         std::vector<Recorder> recorders_;
         ComPtr<ID3D12CommandQueue> queue_;
+
+        uint64_t last_sync_ {};
     public:
         CommandQueue(DXDevice& device, FenceSet& fences, uint64_t max_commandlist_size) : device_(device), fences_(fences), recorders_(max_commandlist_size) {
             D3D12_COMMAND_QUEUE_DESC desc {
@@ -292,6 +294,7 @@ namespace Prism
             queue_->Signal(qfence, fv);
             Synchronizer sync(qfence);
             sync.GetFenceValue() = fv;
+            last_sync_ = fv;
             return sync;
         }
 
@@ -322,7 +325,22 @@ namespace Prism
             queue_->Signal(qfence, fv);
             Synchronizer sync(qfence);
             sync.GetFenceValue() = fv;
+            last_sync_ = fv;
             return sync;
+        }
+
+        Synchronizer Signal() {
+            auto& qfence = GetQueueFence();
+            uint64_t fv = qfence.AssignAndIncrease();
+            DXASSERT(queue_->Signal(qfence, fv));
+            last_sync_ = fv;
+            Synchronizer sync(qfence);
+            sync.GetFenceValue() = fv;
+            return sync;
+        }
+
+        void Flush() {
+            Signal().CPUSync();
         }
 
         Synchronizer CreateSynchronizer() {
@@ -335,6 +353,10 @@ namespace Prism
 
         operator ID3D12CommandQueue*() const {
             return queue_.Get();
+        }
+
+        ~CommandQueue() {
+            Flush();
         }
     };
 

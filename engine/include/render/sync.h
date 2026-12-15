@@ -77,13 +77,16 @@ namespace Prism
             if (this == &other) return *this;
             if (&fence_ != &other.fence_) LFATAL("Cannot assign a different Synchronizer with different fence");
             fence_value_ = other.fence_value_;
-            if (fence_->GetCompletedValue() < fence_value_) DXASSERT(fence_->SetEventOnCompletion(fence_value_, cpu_event_));
-            return* this;
+            return *this;
         }
 
         void CPUSync() const {
             if (cpu_event_ == nullptr) LFATAL("Cannot use a invalid Synchronizer");
-            if (fence_->GetCompletedValue() < fence_value_) WaitForSingleObject(cpu_event_, INFINITE);
+            if (fence_->GetCompletedValue() < fence_value_) {
+                ResetEvent(cpu_event_);
+                DXASSERT(fence_->SetEventOnCompletion(fence_value_, cpu_event_));
+                WaitForSingleObject(cpu_event_, INFINITE);
+            }
         }
 
         uint64_t& GetFenceValue() {

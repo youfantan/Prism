@@ -34,7 +34,7 @@ namespace Prism {
                 auto* src_res = (*src->real_handle)[src_layers == 1 ? 0 : layer];
                 auto* dst_res = (*dst->real_handle)[dst_layers == 1 ? 0 : layer];
 
-                if (src->mem_type == ResourceMemoryType::REMOTE && (src_layers > 1 || !src_single_added)) {
+                if (IsRemoteMemory(src->mem_type) && (src_layers > 1 || !src_single_added)) {
                     barriers.push_back({
                         .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -47,7 +47,7 @@ namespace Prism {
                     });
                     if (src_layers == 1) src_single_added = true;
                 }
-                if (dst->mem_type == ResourceMemoryType::REMOTE && dst_res != src_res && (dst_layers > 1 || !dst_single_added)) {
+                if (IsRemoteMemory(dst->mem_type) && dst_res != src_res && (dst_layers > 1 || !dst_single_added)) {
                     barriers.push_back({
                         .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,

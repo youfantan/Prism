@@ -318,17 +318,36 @@ namespace Prism {
             auto max = [](auto cmp, auto& dest) {
                 if (cmp > dest) dest = cmp;
             };
-            for (auto h : list_.ref_handles_) {
-                const uint64_t layer = h->real_handle->GetLayers() == 1 ? 0 : list_.GetBufferIndex();
-                max(h->real_handle->GetRenderFenceValue(layer), max_graphics_value);
-                max(h->real_handle->GetComputeFenceValue(layer), max_compute_value);
-                max(h->real_handle->GetCopyFenceValue(layer), max_copy_value);
+            auto sync_layer = [&](ResourceHandle r, uint64_t layer) {
+                max(r->GetRenderFenceValue(layer), max_graphics_value);
+                max(r->GetComputeFenceValue(layer), max_compute_value);
+                max(r->GetCopyFenceValue(layer), max_copy_value);
                 if constexpr (std::is_same_v<CommandListType, UniGraphicsCommandList>) {
-                    h->real_handle->SetRenderFenceValue(fence_value, layer);
+                    r->SetRenderFenceValue(fence_value, layer);
                 } else if constexpr (std::is_same_v<CommandListType, UniCopyCommandList>) {
-                    h->real_handle->SetCopyFenceValue(fence_value, layer);
+                    r->SetCopyFenceValue(fence_value, layer);
                 } else if constexpr (std::is_same_v<CommandListType, UniComputeCommandList>) {
-                    h->real_handle->SetComputeFenceValue(fence_value, layer);
+                    r->SetComputeFenceValue(fence_value, layer);
+                }
+            };
+            for (auto h : list_.ref_handles_) {
+                auto* r = h->real_handle;
+                const uint64_t layers = r->GetLayers();
+                if constexpr (std::is_same_v<CommandListType, UniCopyCommandList>) {
+                    if (layers == 1) {
+                        sync_layer(r, 0);
+                    } else {
+                        auto it = list_.ref_layer_masks_.find(h);
+                        const uint64_t raw = it != list_.ref_layer_masks_.end() ? it->second : 0;
+                        uint64_t mask = raw & ~CommandListType::COPY_MASK_CURRENT_BIT;
+                        if (raw == 0 || (raw & CommandListType::COPY_MASK_CURRENT_BIT) != 0) {
+                            mask |= (1ull << list_.GetBufferIndex());
+                        }
+                        const uint64_t valid_bits = layers >= 64 ? ~0ull : ((1ull << layers) - 1);
+                        ApplyCopyMask(mask & valid_bits, [&](uint64_t layer) { sync_layer(r, layer); });
+                    }
+                } else {
+                    sync_layer(r, layers == 1 ? 0 : list_.GetBufferIndex());
                 }
             }
 

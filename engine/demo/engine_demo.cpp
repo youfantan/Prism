@@ -142,7 +142,10 @@ int main() {
         .UploadBuffer(std::move(vb_data), vb, graph.CopyMaskAll(vb))
         .UploadBuffer(std::move(ib_data), ib, graph.CopyMaskAll(ib));
 
-    for (uint32_t frame = 0; frame < 1000; ++frame) {
+    window.Show();
+    while (!app.closed) {
+        while (window.FetchMessage()) {}
+        graph.Reset();
         graph.BeginGraphicsPass()
             .Draw(drawcall, PipelineBinding(
                 TargetDeps(

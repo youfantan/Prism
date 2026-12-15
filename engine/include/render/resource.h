@@ -66,11 +66,12 @@ namespace Prism
         Resource(const Resource& other) = delete;
         Resource(Resource&& other) noexcept : create_desc(other.create_desc), mem_type(other.mem_type),
         resource_handles(std::move(other.resource_handles)), layers(other.layers),
+        render_fence_value(other.layers), compute_fence_value(other.layers), copy_fence_value(other.layers),
         alias(std::move(other.alias)), mapped(std::move(other.mapped)) {
-            for (int i = 0; i < render_fence_value.size(); ++i) {
-                render_fence_value[i].exchange(other.render_fence_value[i]);
-                compute_fence_value[i].exchange(other.compute_fence_value[i]);
-                copy_fence_value[i].exchange(other.copy_fence_value[i]);
+            for (size_t i = 0; i < render_fence_value.size(); ++i) {
+                render_fence_value[i].store(other.render_fence_value[i].load());
+                compute_fence_value[i].store(other.compute_fence_value[i].load());
+                copy_fence_value[i].store(other.copy_fence_value[i].load());
             }
         }
         Resource& operator=(const Resource&) = delete;
@@ -79,12 +80,15 @@ namespace Prism
             create_desc = other.create_desc;
             mem_type = other.mem_type;
             resource_handles = std::move(other.resource_handles);
-            for (int i = 0; i < render_fence_value.size(); ++i) {
-                render_fence_value[i].exchange(other.render_fence_value[i]);
-                compute_fence_value[i].exchange(other.compute_fence_value[i]);
-                copy_fence_value[i].exchange(other.copy_fence_value[i]);
-            }
             layers = other.layers;
+            render_fence_value = std::vector<std::atomic<uint64_t>>(layers);
+            compute_fence_value = std::vector<std::atomic<uint64_t>>(layers);
+            copy_fence_value = std::vector<std::atomic<uint64_t>>(layers);
+            for (size_t i = 0; i < render_fence_value.size(); ++i) {
+                render_fence_value[i].store(other.render_fence_value[i].load());
+                compute_fence_value[i].store(other.compute_fence_value[i].load());
+                copy_fence_value[i].store(other.copy_fence_value[i].load());
+            }
             alias = std::move(other.alias);
             mapped = std::move(other.mapped);
             return *this;
@@ -118,7 +122,7 @@ namespace Prism
         }
 
         void* GetMapped(uint64_t i) {
-            if (mem_type == ResourceMemoryType::REMOTE) {
+            if (IsRemoteMemory(mem_type)) {
                 LFATAL("cannot get the mapping of resource (alias '{}'): REMOTE resource couldn't mapped", alias);
             }
             if (i >= resource_handles.size()) {
@@ -256,8 +260,10 @@ namespace Prism
                     for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimUpload((*handle)[i]);
                 } else if (handle->GetMemoryType() == ResourceMemoryType::REMOTE) {
                     for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimRemote((*handle)[i]);
-                } else {
+                } else if (handle->GetMemoryType() == ResourceMemoryType::READBACK) {
                     for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimReadback((*handle)[i]);
+                } else if (handle->GetMemoryType() == ResourceMemoryType::HOSTED_REMOTE) {
+                    
                 }
                 LDEBUG("Destroyed a virtual resource: alias '{}' with {} layers", handle->GetAlias(), handle->GetLayers());
                 ram_allocator_.Deconstruct(handle);
@@ -327,8 +333,10 @@ namespace Prism
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateUpload(res->desc);
             } else if (res->mem_type == ResourceMemoryType::REMOTE) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateRemote(res->desc);
-            } else {
+            } else if (res->mem_type == ResourceMemoryType::READBACK) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateReadback(res->desc);
+            } else {
+                LFATAL("Cannot instance HOSTED_REMOTE resource (alias '{}'): hosted resources must be created via CreateExistedResource", res->alias);
             }
             auto* t = ram_allocator_.Construct(res->desc, res->mem_type, std::move(res_ptrs), std::string(res->alias));
             LDEBUG("Instanced a virtual resource: alias '{}' with {} layers", res->alias, res->layers);
@@ -386,7 +394,9 @@ namespace Prism
             D3D12_DESCRIPTOR_HEAP_DESC desc {
                 .Type = Type,
                 .NumDescriptors = static_cast<uint32_t>(size),
-                .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                .Flags = (Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                    ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                    : D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 .NodeMask = 0
             };
             DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));

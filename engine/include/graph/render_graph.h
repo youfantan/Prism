@@ -110,12 +110,16 @@ namespace Prism {
             for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
                 frame_resources_.emplace_back(graphics_queue_.CreateSynchronizer(), copy_queue_.CreateSynchronizer());
             }
-            auto* backbuffer = res_mgr_.CreateExistedResource(IMPORT_BUILTIN_BACKBUFFER_ALIAS, render_ctx_.GetBackBuffers(), ResourceMemoryType::REMOTE);
+            auto* backbuffer = res_mgr_.CreateExistedResource(IMPORT_BUILTIN_BACKBUFFER_ALIAS, render_ctx_.GetBackBuffers(), ResourceMemoryType::HOSTED_REMOTE);
             persist_resources_map_.emplace_back(IMPORT_BUILTIN_BACKBUFFER_ALIAS, backbuffer->GetDesc(), ResourceLifetimeType::PERSIST, backbuffer->GetMemoryType(), backbuffer->GetLayers(), UniResourceStates::COMMON, backbuffer);
         }
 
         VirtualResourceHandle GetBackBuffer() {
             return &persist_resources_map_.front();
+        }
+
+        void Reset() {
+            CheckAndCleanFrameResource(render_ctx_.GetBufferIndex());
         }
 
         GraphicsPass BeginGraphicsPass() {
@@ -166,11 +170,6 @@ namespace Prism {
         }
 
         void Execute() {
-            if (!GetCurrentFrameResource().completed_) {
-                GetCurrentFrameResource().copy_sync_.CPUSync();
-                GetCurrentFrameResource().graphics_sync_.CPUSync();
-                AsyncCleanFrameResources();
-            }
             for (auto& h : persist_resources_map_) if (h.real_handle == nullptr) res_mgr_.InstancingResource(&h);
             for (auto& h : GetCurrentFrameResource().transient_resources_map_) res_mgr_.InstancingResource(&h);
             for (auto& i : GetCurrentFrameResource().pre_instances_) i();
@@ -196,22 +195,29 @@ namespace Prism {
                 UniGraphicsCommandTranspilerD3D12 transpiler(present_cmd, render_ctx_);
                 GetCurrentFrameResource().graphics_sync_ = graphics_queue_.Commit(&transpiler);
             }
-            GetCurrentFrameResource().completed_ = false;
+            auto& fr = GetCurrentFrameResource();
+            fr.completed_ = false;
             render_ctx_.Present();
-            AsyncCleanFrameResources();
+            fr.graphics_sync_ = graphics_queue_.Signal();
+        }
+
+        void CheckAndCleanFrameResource(uint64_t i) {
+            auto& fr = frame_resources_[i];
+            if (fr.completed_) return;
+            fr.graphics_sync_.CPUSync();
+            fr.copy_sync_.CPUSync();
+            for (const auto& h : fr.transient_resources_map_) res_mgr_.DestroyResource(h.real_handle);
+            fr.transient_resources_map_.clear();
+            fr.passes_.clear();
+            fr.pre_instances_.clear();
+            fr.compiled_passes_.clear();
+            fr.completed_ = true;
             res_mgr_.CleanResource();
         }
 
-        void AsyncCleanFrameResources() {
-            for (auto& fr : frame_resources_) {
-                if (!fr.completed_ && fr.graphics_sync_.Completed() && fr.copy_sync_.Completed()) {
-                    for (const auto& h : fr.transient_resources_map_) res_mgr_.DestroyResource(h.real_handle);
-                    fr.transient_resources_map_.clear();
-                    fr.passes_.clear();
-                    fr.pre_instances_.clear();
-                    fr.compiled_passes_.clear();
-                    fr.completed_ = true;
-                }
+        ~RenderGraph() {
+            for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
+                CheckAndCleanFrameResource(i);
             }
         }
 

@@ -5,7 +5,12 @@ namespace Prism {
         UPLOAD,
         REMOTE,
         READBACK,
+        HOSTED_REMOTE,
     };
+
+    constexpr bool IsRemoteMemory(ResourceMemoryType mt) noexcept {
+        return mt == ResourceMemoryType::REMOTE || mt == ResourceMemoryType::HOSTED_REMOTE;
+    }
 
     enum class ResourceLifetimeType {
         PERSIST,

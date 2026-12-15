@@ -213,6 +213,7 @@ namespace Prism {
             if (fl >= fl_count_) return nullptr;
             uint32_t sl_map = sl_bitmap_[fl] & (~uint32_t{0} << sl);
             if (sl_map == 0) {
+                if (fl + 1 >= 64) return nullptr;
                 uint64_t fl_map = fl_bitmap_ & (~uint64_t{0} << (fl + 1));
                 if (fl_map == 0) return nullptr;
                 fl = static_cast<uint32_t>(std::countr_zero(fl_map));
