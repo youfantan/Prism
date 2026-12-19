@@ -97,12 +97,18 @@ namespace Prism {
             auto res = c.heap->GetResourceHandle(c.handle);
             ref_handles_.insert(res);
             scope.barriers[res].push_back(UniResourceStates::RENDER_TARGET);
+            instancing_heap_handles_.emplace_back([heap = c.heap, handle = c.handle] {
+                heap->InstancingHandle({ handle });
+            });
         }
         if (depth_stencil != nullptr) {
             if (depth_stencil->heap == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: depth stencil DSVHeap is nullptr");
             auto res = depth_stencil->heap->GetResourceHandle(depth_stencil->handle);
             ref_handles_.insert(res);
             scope.barriers[res].push_back(depth_stencil->states);
+            instancing_heap_handles_.emplace_back([heap = depth_stencil->heap, handle = depth_stencil->handle]{
+                heap->InstancingHandle({ handle });
+            });
         }
         UniGraphicsCommandBeginRenderPass cmd {
             .color_attachment_count = static_cast<uint32_t>(color_attachments.size()),
@@ -174,6 +180,16 @@ namespace Prism {
         sync_scopes_.back().barriers[handle].push_back(states);
     }
 
+    void UniGraphicsCommandList::BindPushConstants(uint32_t index, const void* data, uint32_t num_32bit_values, uint32_t dest_offset_in_32bit_values) {
+        if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindPushConstants call: must be inside a RenderPass");
+        UniGraphicsCommandBindPushConstants cmd {
+            .index = index,
+            .num_32bit_values = num_32bit_values,
+            .dest_offset = dest_offset_in_32bit_values
+        };
+        AppendCommandWithArray(cmd, static_cast<const uint32_t*>(data), num_32bit_values);
+    }
+
     void UniGraphicsCommandList::BindDescriptorSet(uint32_t index, TextureHeap* heap, uint64_t handle, bool use_heap_start, const std::vector<uint64_t>& ref_handles, UniResourceStates states) {
         if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindDescriptorSet call: must be inside a RenderPass");
         UniGraphicsCommandBindDescriptorSet cmd {
@@ -189,6 +205,10 @@ namespace Prism {
                 ref_handles_.insert(res);
                 sync_scopes_.back().barriers[res].push_back(states);
             }
+            instancing_heap_handles_.emplace_back([heap, ref_handles] {
+                heap->InstancingHandle(ref_handles);
+            });
+
         }
     }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 namespace Prism {
     enum class ResourceMemoryType {
         UPLOAD,
@@ -59,14 +61,15 @@ namespace Prism {
         uint64_t layers;
         std::vector<UniResourceStates> track_states;
         ResourceHandle real_handle;
+        std::optional<D3D12_CLEAR_VALUE> clear_value;
 
-        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lt, ResourceMemoryType mt, uint64_t layers, UniResourceStates create_states, ResourceHandle real)
-            : alias(alias), desc(desc), lifetime_type(lt), mem_type(mt), layers(layers), track_states(layers), real_handle(real) {
+        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lt, ResourceMemoryType mt, uint64_t layers, UniResourceStates create_states, ResourceHandle real, std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt)
+            : alias(alias), desc(desc), lifetime_type(lt), mem_type(mt), layers(layers), track_states(layers), real_handle(real), clear_value(clear_value) {
             for (auto& state : track_states) state = create_states;
         }
 
-        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lt, ResourceMemoryType mt, uint64_t layers, UniResourceStates create_states)
-            : VirtualResource(alias, desc, lt, mt, layers, create_states, nullptr) {
+        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lt, ResourceMemoryType mt, uint64_t layers, UniResourceStates create_states, std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt)
+            : VirtualResource(alias, desc, lt, mt, layers, create_states, nullptr, clear_value) {
         }
 
         VirtualResource(const std::string& alias)
@@ -179,6 +182,7 @@ namespace Prism {
         R32_FLOAT,
         D32_FLOAT,
         R8G8B8A8_UNORM,
+        R8G8B8A8_UNORM_SRGB,
         R8G8B8A8_UINT,
     };
 
@@ -193,6 +197,10 @@ namespace Prism {
 
     template<uint64_t BaseShaderReg, uint64_t ShaderRegSpace, uint64_t HeapSize, D3D12_SHADER_VISIBILITY ShaderVisibility>
     struct TextureHeapBinding;
+
+    template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    requires (sizeof(T) > 0 && sizeof(T) % 4 == 0 && std::is_trivially_copyable_v<T>)
+    struct Const32BitsBinding;
 
     template<fixed_string_view Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset = D3D12_APPEND_ALIGNED_ELEMENT>
     struct IAElement;

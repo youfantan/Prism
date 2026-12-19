@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 4.3)
-project(Prism)
+project(Prism CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 
 find_package(Freetype REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)
+find_package(PNG REQUIRED)
+
 add_executable(engine-demo demo/engine_demo.cpp
         include/render/framework.h
         include/render/command.h
@@ -31,9 +33,14 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/copy_cmd_transpiler_d3d12.h
         src/unicmd/copy_cmd_list.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
+        include/io/model.h
+        include/render/camera.h
+        demo/glb_to_pm.cpp
 )
+
+
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 if (MSVC)
     target_compile_options(engine-demo PRIVATE /Zc:preprocessor)
 endif()
-target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxcompiler dxguid bcrypt libjpeg-turbo::turbojpeg)
+target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxguid bcrypt libjpeg-turbo::turbojpeg PNG::PNG)

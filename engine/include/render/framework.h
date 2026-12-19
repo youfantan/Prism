@@ -56,6 +56,50 @@ namespace Prism
                     }
                     break;
                 }
+
+                case WM_LBUTTONDOWN:
+                case WM_RBUTTONDOWN: {
+                    SetCapture(hwnd);
+                    if (app != nullptr) {
+                        if constexpr (requires { app->OnMouseButtonDown(0, 0, 0); }) {
+                            const int x = static_cast<int16_t>(lParam & 0xFFFF);
+                            const int y = static_cast<int16_t>((lParam >> 16) & 0xFFFF);
+                            app->OnMouseButtonDown(uMsg == WM_LBUTTONDOWN ? 0 : 1, x, y);
+                        }
+                    }
+                    break;
+                }
+
+                case WM_LBUTTONUP:
+                case WM_RBUTTONUP: {
+                    ReleaseCapture();
+                    if (app != nullptr) {
+                        if constexpr (requires { app->OnMouseButtonUp(0); }) {
+                            app->OnMouseButtonUp(uMsg == WM_LBUTTONUP ? 0 : 1);
+                        }
+                    }
+                    break;
+                }
+
+                case WM_MOUSEMOVE: {
+                    if (app != nullptr) {
+                        if constexpr (requires { app->OnMouseMove(0, 0); }) {
+                            const int x = static_cast<int16_t>(lParam & 0xFFFF);
+                            const int y = static_cast<int16_t>((lParam >> 16) & 0xFFFF);
+                            app->OnMouseMove(x, y);
+                        }
+                    }
+                    break;
+                }
+
+                case WM_MOUSEWHEEL: {
+                    if (app != nullptr) {
+                        if constexpr (requires { app->OnMouseWheel(0); }) {
+                            app->OnMouseWheel(static_cast<int16_t>((wParam >> 16) & 0xFFFF));
+                        }
+                    }
+                    break;
+                }
             }
             return DefWindowProc(hwnd, uMsg, wParam, lParam);
         }
@@ -85,6 +129,11 @@ namespace Prism
                 return true;
             }
             return false;
+        }
+
+        void SetTitle(const std::string& title) {
+            const auto wtitle = StringToWString(title);
+            SetWindowTextW(hwnd_, wtitle.c_str());
         }
 
         HWND GetHandle() {

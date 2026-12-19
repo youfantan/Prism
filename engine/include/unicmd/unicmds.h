@@ -124,6 +124,12 @@ namespace Prism {
         UniIndexFormat format { UniIndexFormat::UINT32 };
     };
 
+    DECL_UNIGRAPCMD(BindPushConstants) {
+        uint32_t index {};
+        uint32_t num_32bit_values {};
+        uint32_t dest_offset {};
+    };
+
     DECL_UNIGRAPCMD(BindDescriptorSet) {
         uint32_t index {};
         TextureHeap* heap {};

@@ -65,6 +65,28 @@ namespace Prism {
         CopyPass& UploadTexture(std::vector<ByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource = 0, uint64_t dst_subresource = 0);
     };
 
+    template<typename T>
+    requires std::is_default_constructible_v<T>
+    class StructuredUploadBufferView {
+        RenderGraph& graph_;
+        VirtualResourceHandle vrh_;
+        T t;
+
+        InplaceFunction<void(T&)> callback = [&src = t, vrh = vrh_](uint64_t layer) {
+            memcpy(vrh->real_handle->GetMapped(layer), &src, sizeof(T));
+        };
+    public:
+        StructuredUploadBufferView(RenderGraph& graph, VirtualResourceHandle vrh) : graph_(graph), vrh_(vrh) {}
+
+        T* operator->() {
+            return &t;
+        }
+
+        const T* operator->() const {
+            return &t;
+        }
+    };
+
     class RenderGraph {
         TLSFAllocator<HeapAllocator> allocator_;
         RenderContext& render_ctx_;
@@ -130,22 +152,22 @@ namespace Prism {
             return CopyPass { *this };
         }
 
-        VirtualResourceHandle AllocatePersistResource(const std::string &alias, const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers) {
+        VirtualResourceHandle AllocatePersistResource(const std::string &alias, const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers, std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt) {
             VirtualResource vr{alias};
             auto found = std::find(persist_resources_map_.begin(), persist_resources_map_.end(), vr);
             if (found != persist_resources_map_.end()) {
                 if (mem_type != found->mem_type || layers != found->layers) LWARN("Resource(alias '{}') info not matched while calling RenderGraph::AllocatePersistResource", alias);
                 return &*found;
             }
-            persist_resources_map_.emplace_back(alias, desc, ResourceLifetimeType::PERSIST, mem_type, layers, UniResourceStates::COMMON);
+            persist_resources_map_.emplace_back(alias, desc, ResourceLifetimeType::PERSIST, mem_type, layers, UniResourceStates::COMMON, clear_value);
             auto h = &persist_resources_map_.back();
             return h;
         }
 
-        VirtualResourceHandle AllocateTransientResource(const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers) {
+        VirtualResourceHandle AllocateTransientResource(const D3D12_RESOURCE_DESC &desc, ResourceMemoryType mem_type, uint64_t layers, std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt) {
             GetCurrentFrameResource().transient_resources_map_.emplace_back(
                 std::format("[TRANSIENT_RESOURCE] #{}", GetCurrentFrameResource().transient_resources_map_.size()), desc,
-                ResourceLifetimeType::TRANSIENT, mem_type, layers, UniResourceStates::COMMON);
+                ResourceLifetimeType::TRANSIENT, mem_type, layers, UniResourceStates::COMMON, clear_value);
             auto h = &GetCurrentFrameResource().transient_resources_map_.back();
             return h;
         }

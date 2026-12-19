@@ -8,7 +8,7 @@
 #include <typeinfo>
 #include <utility>
 
-#include "../utils.h"
+#include "../microtrace.h"
 
 namespace Prism {
     struct HeapAllocator {

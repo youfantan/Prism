@@ -27,6 +27,9 @@ namespace Prism {
             stream_.ReadPosition() = 0;
             cmd_idx_ = 0;
             bound_srv_heap_ = nullptr;
+            for (const auto& instancing_handle_fn : list_.instancing_heap_handles_) {
+                instancing_handle_fn();
+            }
             uint16_t prefix;
             const auto& insert_barriers = list_.merged_auto_insert_barriers_;
             size_t barrier_idx = 0;
@@ -156,7 +159,13 @@ namespace Prism {
                         break;
                     }
                     case UniGraphicsCommandPrefix_BindPushConstants: {
-                        // list->SetGraphicsRoot32BitConstants(...);
+                        const auto cmd = TryFetchCmd<UniGraphicsCommandBindPushConstants>(prefix);
+                        if (cmd.num_32bit_values > 64) {
+                            UNI_TRANSPILER_THROW("Cannot translate 'BindPushConstants': num_32bit_values {} exceeds limit 64", cmd.num_32bit_values);
+                        }
+                        uint32_t values[64];
+                        TryFetchArray(values, cmd.num_32bit_values, prefix);
+                        list->SetGraphicsRoot32BitConstants(cmd.index, cmd.num_32bit_values, values, cmd.dest_offset);
                         break;
                     }
                     case UniGraphicsCommandPrefix_BindDescriptorSet: {

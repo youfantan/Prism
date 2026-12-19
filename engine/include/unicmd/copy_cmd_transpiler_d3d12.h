@@ -29,12 +29,16 @@ namespace Prism {
             bool src_single_added = false;
             bool dst_single_added = false;
 
+            const bool src_is_buf = src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            const bool dst_is_buf = dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+
             for (uint64_t layer = 0; layer < max_layers; ++layer) {
                 if ((active_mask & (1ull << layer)) == 0) continue;
                 auto* src_res = (*src->real_handle)[src_layers == 1 ? 0 : layer];
                 auto* dst_res = (*dst->real_handle)[dst_layers == 1 ? 0 : layer];
 
-                if (IsRemoteMemory(src->mem_type) && (src_layers > 1 || !src_single_added)) {
+                // On COPY queues, textures must stay in COMMON layout (implicit promotion + decay); only transition remote buffers.
+                if (src_is_buf && IsRemoteMemory(src->mem_type) && (src_layers > 1 || !src_single_added)) {
                     barriers.push_back({
                         .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -47,7 +51,7 @@ namespace Prism {
                     });
                     if (src_layers == 1) src_single_added = true;
                 }
-                if (IsRemoteMemory(dst->mem_type) && dst_res != src_res && (dst_layers > 1 || !dst_single_added)) {
+                if (dst_is_buf && IsRemoteMemory(dst->mem_type) && dst_res != src_res && (dst_layers > 1 || !dst_single_added)) {
                     barriers.push_back({
                         .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,

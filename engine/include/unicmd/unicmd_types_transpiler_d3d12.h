@@ -10,6 +10,7 @@ namespace Prism {
             case UniDataFormat::D32_FLOAT : return DXGI_FORMAT_D32_FLOAT;
             case UniDataFormat::R8G8B8A8_UINT : return DXGI_FORMAT_R8G8B8A8_UINT;
             case UniDataFormat::R8G8B8A8_UNORM : return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case UniDataFormat::R8G8B8A8_UNORM_SRGB : return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
             default: {
                 LFATAL("Unsupport UniDataFormat {}", static_cast<uint32_t>(format));
             }

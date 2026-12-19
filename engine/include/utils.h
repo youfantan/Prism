@@ -1,8 +1,12 @@
 #pragma once
 
+#include <chrono>
+#include <format>
+#include <functional>
+#include <source_location>
+#include <string_view>
 #include "base.h"
 #include "microtrace.h"
-#include "io/buffer.h"
 
 template<typename T>
 requires (!std::is_reference_v<T> && !std::is_void_v<T>)
@@ -208,23 +212,94 @@ public:
     explicit operator bool() const noexcept { return impl_ != nullptr; }
 };
 
-static uint64_t ReadFileLength(std::ifstream& fin) {
-    uint64_t now = fin.tellg();
-    fin.seekg(0, std::ios::end);
-    uint64_t len = fin.tellg();
-    fin.seekg(now, std::ios::beg);
-    return len;
-}
+constexpr static size_t kInplaceFunctionDefaultSize = 128;
+constexpr static size_t kInplaceFunctionDefaultAlignment = alignof(std::max_align_t) > 16 ? alignof(std::max_align_t) : 16;
 
-template<typename Allocator>
-static std::optional<Prism::ByteBuffer> ReadFileIntoBuffer(Allocator& alloc, const std::string& path) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in) return std::nullopt;
-    auto len = ReadFileLength(in);
-    Prism::ByteBuffer buffer(alloc, len, len);
-    in.read(reinterpret_cast<char*>(buffer.Data()), static_cast<std::streamsize>(len));
-    return buffer;
-}
+template<typename F, size_t Size = kInplaceFunctionDefaultSize, size_t Alignment = kInplaceFunctionDefaultAlignment>
+class InplaceFunction;
+
+template<typename R, typename... Args, size_t Size, size_t Alignment>
+class InplaceFunction<R(Args...), Size, Alignment> {
+    alignas(Alignment) uint8_t storage_[Size];
+    struct functions {
+        R (*invoke)(void* obj, Args&&...);
+        void (*move)(void* obj, void* to) noexcept;
+        void (*deconstruct)(void* obj) noexcept;
+    };
+
+    template<typename F>
+    struct LambdaFns {
+        static R Invoke(void* obj, Args&&... args) {
+            auto& fn = *std::launder(static_cast<F*>(obj));
+            if constexpr (std::is_void_v<R>) { std::invoke(fn, std::forward<Args>(args)...); }
+            else { return std::invoke(fn, std::forward<Args>(args)...); }
+        }
+
+        static void Move(void* obj, void* to) noexcept {
+            auto* src = std::launder(static_cast<F*>(obj));
+            ::new (to) F(std::move(*src));
+            std::destroy_at(src);
+        }
+
+        static void Deconstruct(void* obj) noexcept {
+            std::destroy_at(std::launder(static_cast<F*>(obj)));
+        }
+
+        constexpr static functions fns = {
+            .invoke = &Invoke,
+            .move = &Move,
+            .deconstruct = &Deconstruct
+        };
+    };
+
+    const functions* fns_ { nullptr };
+public:
+    InplaceFunction() noexcept = default;
+
+    template<typename Lambda, typename F = std::decay_t<Lambda>>
+    requires (
+        !std::is_same_v<F, InplaceFunction> &&
+        sizeof(F) <= Size && alignof(F) <= Alignment &&
+        std::is_invocable_r_v<R, F&, Args...> &&
+        std::is_constructible_v<F, Lambda&&> &&
+        std::is_nothrow_move_constructible_v<F>
+    )
+    InplaceFunction(Lambda&& t) noexcept(std::is_nothrow_constructible_v<F, Lambda&&>) : fns_(&LambdaFns<F>::fns) {
+        ::new (static_cast<void*>(storage_)) F(std::forward<Lambda>(t));
+    }
+
+    InplaceFunction(const InplaceFunction&) = delete;
+    InplaceFunction& operator=(const InplaceFunction&) = delete;
+
+    InplaceFunction(InplaceFunction&& other) noexcept : fns_(other.fns_) {
+        if (fns_) {
+            fns_->move(other.storage_, storage_);
+            other.fns_ = nullptr;
+        }
+    }
+
+    InplaceFunction& operator=(InplaceFunction&& other) noexcept {
+        if (this != &other) {
+            if (fns_) { fns_->deconstruct(storage_); }
+            fns_ = other.fns_;
+            if (fns_) {
+                fns_->move(other.storage_, storage_);
+                other.fns_ = nullptr;
+            }
+        }
+        return *this;
+    }
+
+    R operator()(Args... args) {
+        return fns_->invoke(storage_, std::forward<Args>(args)...);
+    }
+
+    explicit operator bool() const noexcept { return fns_ != nullptr; }
+
+    ~InplaceFunction() {
+        if (fns_) { fns_->deconstruct(storage_); }
+    }
+};
 
 inline std::wstring StringToWString(const std::string& str) {
     if (str.empty()) return {};
@@ -240,3 +315,52 @@ inline std::wstring StringToWString(const std::string& str) {
     }
     return wstr;
 }
+
+class PerformanceMonitor {
+    using Clock = std::chrono::steady_clock;
+
+    Clock::time_point last_frame_time_;
+    double update_interval_sec_;
+    double accum_sec_ { 0.0 };
+    uint32_t accum_frames_ { 0 };
+    float delta_time_ { 0.0f };
+    float fps_ { 0.0f };
+    float frame_time_ms_ { 0.0f };
+
+public:
+    explicit PerformanceMonitor(double update_interval_sec = 0.25) noexcept
+        : last_frame_time_(Clock::now()), update_interval_sec_(update_interval_sec) {}
+
+    bool Tick() noexcept {
+        const auto now = Clock::now();
+        const double dt = std::chrono::duration<double>(now - last_frame_time_).count();
+        last_frame_time_ = now;
+        delta_time_ = static_cast<float>(dt);
+        accum_sec_ += dt;
+        ++accum_frames_;
+        if (accum_sec_ >= update_interval_sec_) {
+            fps_ = static_cast<float>(static_cast<double>(accum_frames_) / accum_sec_);
+            frame_time_ms_ = static_cast<float>((accum_sec_ * 1000.0) / static_cast<double>(accum_frames_));
+            accum_sec_ = 0.0;
+            accum_frames_ = 0;
+            return true;
+        }
+        return false;
+    }
+
+    float CountFPS() noexcept {
+        Tick();
+        return fps_;
+    }
+
+    template<typename WindowType>
+    bool UpdateWindowTitle(WindowType& window, std::string_view base_title = "Prism Renderer") {
+        if (!Tick()) return false;
+        window.SetTitle(std::format("{} | FPS: {:.1f} ({:.2f} ms)", base_title, fps_, frame_time_ms_));
+        return true;
+    }
+
+    float DeltaTime() const noexcept { return delta_time_; }
+    float FPS() const noexcept { return fps_; }
+    float FrameTimeMs() const noexcept { return frame_time_ms_; }
+};

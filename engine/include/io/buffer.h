@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
-
 #include "alloc.h"
+#include "../utils.h"
 
 namespace Prism {
     class ByteBuffer {
@@ -114,6 +116,76 @@ namespace Prism {
     };
 
     template<typename Buf>
+    class ByteBufferInputStreamView {
+        Buf& buffer_;
+        uint64_t self_limit_;
+        uint64_t& limit_;
+        uint64_t read_pos_;
+
+    public:
+        ByteBufferInputStreamView(Buf& buffer, uint64_t limit = std::numeric_limits<uint64_t>::max(), uint64_t read_offset = 0)
+            : buffer_(buffer), self_limit_(limit),
+              limit_(limit == std::numeric_limits<uint64_t>::max() ? buffer_.GetLimit() : self_limit_),
+              read_pos_(read_offset) {}
+
+        ByteBufferInputStreamView(const ByteBufferInputStreamView&) = delete;
+        ByteBufferInputStreamView(ByteBufferInputStreamView&& other) noexcept
+            : buffer_(other.buffer_), self_limit_(other.self_limit_),
+              limit_(other.self_limit_ == std::numeric_limits<uint64_t>::max() ? buffer_.GetLimit() : self_limit_),
+              read_pos_(other.read_pos_) {}
+        NO_COPY_MOVE_ASSIGNOP(ByteBufferInputStreamView)
+        ~ByteBufferInputStreamView() = default;
+
+        Buf& GetBuffer() const noexcept { return buffer_; }
+        uint64_t& GetLimit() noexcept { return limit_; }
+        uint64_t GetLimit() const noexcept { return limit_; }
+
+        template<typename T>
+        std::unique_ptr<T> Fetch() {
+            constexpr uint64_t size = sizeof(T);
+            if (read_pos_ + size > limit_ || read_pos_ + size > buffer_.GetCapacity()) return nullptr;
+            auto copied = std::make_unique<T>();
+            std::memcpy(copied.get(), &buffer_.Data()[read_pos_], size);
+            read_pos_ += size;
+            return copied;
+        }
+
+        template<typename T>
+        bool Fetch(T& t) {
+            constexpr uint64_t size = sizeof(T);
+            if (read_pos_ + size > limit_ || read_pos_ + size > buffer_.GetCapacity()) return false;
+            std::memcpy(&t, &buffer_.Data()[read_pos_], size);
+            read_pos_ += size;
+            return true;
+        }
+
+        std::unique_ptr<uint8_t[]> Fetch(uint64_t size) {
+            if (read_pos_ + size > limit_ || read_pos_ + size > buffer_.GetCapacity()) return nullptr;
+            auto copied = std::make_unique<uint8_t[]>(size);
+            std::memcpy(copied.get(), &buffer_.Data()[read_pos_], size);
+            read_pos_ += size;
+            return copied;
+        }
+
+        bool Read(void* dest, uint64_t size, uint64_t offset) const {
+            if (offset + size > limit_ || offset + size > buffer_.GetCapacity()) return false;
+            std::memcpy(dest, &buffer_.Data()[offset], size);
+            return true;
+        }
+
+        uint8_t& operator[](uint64_t i) {
+            return buffer_.Data()[i];
+        }
+
+        const uint8_t& operator[](uint64_t i) const {
+            return buffer_.Data()[i];
+        }
+
+        uint8_t& AtRead() const noexcept { return buffer_.Data()[read_pos_]; }
+        uint64_t& ReadPosition() noexcept { return read_pos_; }
+    };
+
+    template<typename Buf>
     class ByteBufferStreamView {
         Buf& buffer_;
         uint64_t read_pos_;
@@ -213,4 +285,22 @@ namespace Prism {
             return true;
         }
     };
+
+    static uint64_t ReadFileLength(std::ifstream& fin) {
+        uint64_t now = fin.tellg();
+        fin.seekg(0, std::ios::end);
+        uint64_t len = fin.tellg();
+        fin.seekg(now, std::ios::beg);
+        return len;
+    }
+
+    template<typename Allocator>
+    static std::optional<Prism::ByteBuffer> ReadFileIntoBuffer(Allocator& alloc, const std::string& path) {
+        std::ifstream in(path, std::ios::in | std::ios::binary);
+        if (!in) return std::nullopt;
+        auto len = ReadFileLength(in);
+        Prism::ByteBuffer buffer(alloc, len, len);
+        in.read(reinterpret_cast<char*>(buffer.Data()), static_cast<std::streamsize>(len));
+        return buffer;
+    }
 }

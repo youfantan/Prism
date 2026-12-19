@@ -332,7 +332,8 @@ namespace Prism
             if (res->mem_type == ResourceMemoryType::UPLOAD) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateUpload(res->desc);
             } else if (res->mem_type == ResourceMemoryType::REMOTE) {
-                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateRemote(res->desc);
+                const D3D12_CLEAR_VALUE* cv = res->clear_value.has_value() ? &res->clear_value.value() : nullptr;
+                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateRemote(res->desc, D3D12_RESOURCE_STATE_COMMON, cv);
             } else if (res->mem_type == ResourceMemoryType::READBACK) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateReadback(res->desc);
             } else {
@@ -384,6 +385,7 @@ namespace Prism
         struct InternalHandle {
             VirtualResourceHandle vrs;
             uint64_t real_offset;
+            ResourceHandle instanced_real { nullptr };
         };
         std::vector<InternalHandle> handles_;
     public:
@@ -404,20 +406,21 @@ namespace Prism
         }
 
         Handle BindHandle(VirtualResourceHandle handle) {
-            handles_.push_back({ handle, alloc_index_ });
+            handles_.push_back({ handle, alloc_index_, nullptr });
             alloc_index_ += handle->layers;
             return handles_.size() - 1;
         }
 
-        void InstancingHandle(const std::vector<Handle>& handles) const {
+        void InstancingHandle(const std::vector<Handle>& handles) {
             for (auto handle : handles) {
-                auto ih = handles_[handle];
+                auto& ih = handles_[handle];
                 if (ih.vrs == nullptr) {
                     LFATAL("cannot instancing descriptor because its virtual resource handle is null");
                 }
                 if (ih.vrs->real_handle == nullptr) {
                     LFATAL("cannot instancing descriptor(resource aliasing '{}') because its real handle not instanced yet", ih.vrs->alias);
                 }
+                if (ih.instanced_real == ih.vrs->real_handle) continue;
                 D3D12_CPU_DESCRIPTOR_HANDLE ch = heap_->GetCPUDescriptorHandleForHeapStart();
                 ch.ptr += ih.real_offset * increment_;
                 for (uint64_t i = 0; i < ih.vrs->layers; ++i, ch.ptr += increment_) {
@@ -434,6 +437,7 @@ namespace Prism
                             "unsupported descriptor heap type for InstancingHandle");
                     }
                 }
+                ih.instanced_real = ih.vrs->real_handle;
             }
         }
 

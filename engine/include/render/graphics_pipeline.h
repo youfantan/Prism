@@ -190,45 +190,41 @@ namespace Prism
         }
     };
 
-/*
     template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
-    requires (sizeof(T) % 4 == 0)
+    requires (sizeof(T) > 0 && sizeof(T) % 4 == 0 && std::is_trivially_copyable_v<T>)
     struct Const32BitsBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;
+        constexpr static uint32_t Num32BitValues = static_cast<uint32_t>(sizeof(T) / 4);
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static ResourceAccess Access = ResourceAccess::READ;
 
         struct RuntimeBinding {
-            const T value;
+            T value {};
+            bool prefill { true };
         } binding;
 
-        template<typename... Args>
-        Const32BitsBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {
-
-        }
+        Const32BitsBinding() : binding { T{}, false } {}
+        Const32BitsBinding(const T& val) : binding { val, true } {}
+        Const32BitsBinding(const Const32BitsBinding&) = delete;
+        Const32BitsBinding(Const32BitsBinding&& other) noexcept : binding(std::move(other.binding)) {}
+        NO_COPY_MOVE_ASSIGNOP(Const32BitsBinding);
 
         static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
             rp.push_back({
                 .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                .Constants = D3D12_ROOT_CONSTANTS{
+                .Constants = {
                     .ShaderRegister = BaseShaderReg,
                     .RegisterSpace = ShaderRegSpace,
-                    .Num32BitValues = 1
+                    .Num32BitValues = Num32BitValues
                 },
                 .ShaderVisibility = ShaderVisibility
             });
         }
 
-        static void BindGraphicsCommands(ID3D12GraphicsCommandList* cmd, uint32_t rpi, Const32BitsBinding& real) {
-            cmd->SetGraphicsRoot32BitConstant(rpi, static_cast<uint32_t>(real.binding.value), 0);
-        }
-
-        static void CollectResourcesUsages(std::vector<ResourceUsage>& usages, const Const32BitsBinding& real) {
-
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const Const32BitsBinding& real) {
+            if (real.binding.prefill) cmdlist.BindPushConstants(rpi, real.binding.value);
         }
     };
-*/
 
     template<typename... ResourceBindings>
     struct GraphicsPipelineResourceDependencies {
@@ -243,6 +239,14 @@ namespace Prism
             std::vector<D3D12_ROOT_PARAMETER> result;
             (ResourceBindings::BindRootParams(result), ...);
             return result;
+        }
+
+        template<typename Target>
+        consteval static uint32_t RootParamIndex() {
+            static_assert((std::is_same_v<Target, ResourceBindings> || ...), "Target binding is not declared in GraphicsPipelineResourceDependencies");
+            constexpr std::array<bool, sizeof...(ResourceBindings)> matches { std::is_same_v<Target, ResourceBindings>... };
+            for (uint32_t i = 0; i < sizeof...(ResourceBindings); ++i) if (matches[i]) return i;
+            return 0;
         }
 
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
@@ -598,6 +602,11 @@ namespace Prism
         GraphicsPipelineResourceDependencies<ResourceBindings...>,
         GraphicsPipelineStaticSamplerDependencies<StaticSamplerBindings...>
     > {
+        using TargetDependencies = GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>;
+        using IADependencies = GraphicsPipelineIADependencies<IABindings...>;
+        using ResourceDependencies = GraphicsPipelineResourceDependencies<ResourceBindings...>;
+        using StaticSamplerDependecies = GraphicsPipelineStaticSamplerDependencies<StaticSamplerBindings...>;
+
         static std::vector<D3D12_INPUT_ELEMENT_DESC> BindInputElements() {
             return GraphicsPipelineIADependencies<IABindings...>::BindInputElements();
         }
@@ -621,6 +630,18 @@ namespace Prism
         GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding> target_dependencies;
         GraphicsPipelineIADependencies<IABindings...> ia_dependencies;
         GraphicsPipelineResourceDependencies<ResourceBindings...> resource_dependencies;
+
+        const GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>& GetTargetDependencies() const & {
+            return target_dependencies;
+        }
+
+        const GraphicsPipelineIADependencies<IABindings...>& GetIADependencies() const & {
+            return ia_dependencies;
+        }
+
+        const GraphicsPipelineResourceDependencies<ResourceBindings...>& GetResourceDependencies() const & {
+            return resource_dependencies;
+        }
 
         GraphicsPipelineBindings(
             GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>&& target_dependencies,
@@ -659,7 +680,9 @@ namespace Prism
                 .pParameters = root_params.empty() ? nullptr : root_params.data(),
                 .NumStaticSamplers = static_cast<uint32_t>(static_samplers.size()),
                 .pStaticSamplers = static_samplers.empty() ? nullptr : static_samplers.data(),
-                .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                .Flags = input_elements.empty()
+                    ? D3D12_ROOT_SIGNATURE_FLAG_NONE
+                    : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
             };
             ComPtr<ID3DBlob> rs_blob;
             ComPtr<ID3DBlob> err_blob;
