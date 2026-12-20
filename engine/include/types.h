@@ -184,6 +184,11 @@ namespace Prism {
         R8G8B8A8_UNORM,
         R8G8B8A8_UNORM_SRGB,
         R8G8B8A8_UINT,
+        R16G16B16A16_FLOAT,
+        BC4_UNORM,
+        BC5_UNORM,
+        BC7_UNORM,
+        BC7_UNORM_SRGB,
     };
 
     template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>

@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 20)
 find_package(Freetype REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)
 find_package(PNG REQUIRED)
+find_package(directxtex CONFIG REQUIRED)
 
 add_executable(engine-demo demo/engine_demo.cpp
         include/render/framework.h
@@ -35,12 +36,18 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
         include/io/model.h
         include/render/camera.h
-        demo/glb_to_pm.cpp
+        src/tools/glb_to_pm.cpp
+        src/tools/font_sampler.cpp
+        src/io/image.cpp
 )
 
-
+add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp)
+add_executable(prism-tools-ftsampler src/tools/font_sampler.cpp)
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
+target_compile_definitions(prism-tools-glb2pm PRIVATE UNICODE NOMINMAX)
 if (MSVC)
     target_compile_options(engine-demo PRIVATE /Zc:preprocessor)
 endif()
-target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxguid bcrypt libjpeg-turbo::turbojpeg PNG::PNG)
+target_link_libraries(engine-demo PRIVATE Freetype::Freetype d3d12 dxgi dxguid bcrypt)
+target_link_libraries(prism-tools-glb2pm PRIVATE Microsoft::DirectXTex libjpeg-turbo::turbojpeg PNG::PNG)
+target_link_libraries(prism-tools-ftsampler PRIVATE Microsoft::DirectXTex Freetype::Freetype)

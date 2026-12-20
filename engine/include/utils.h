@@ -1,8 +1,11 @@
 #pragma once
 
+#include <charconv>
 #include <chrono>
+#include <concepts>
 #include <format>
 #include <functional>
+#include <map>
 #include <source_location>
 #include <string_view>
 #include "base.h"
@@ -126,6 +129,7 @@ public:
 };
 
 #define DXASSERT(callexpr) dx_assert(#callexpr, (callexpr), std::source_location::current())
+#define RUNTIME_ASSERT(expr) if (!(expr)) LFATAL("Runtime Assert '" #expr "' Failed")
 
 static void dx_assert(const char* callexpr, HRESULT result, const std::source_location& loc) {
     if (!SUCCEEDED(result)) {
@@ -363,4 +367,88 @@ public:
     float DeltaTime() const noexcept { return delta_time_; }
     float FPS() const noexcept { return fps_; }
     float FrameTimeMs() const noexcept { return frame_time_ms_; }
+};
+
+class ParametersResolver {
+    int argc_;
+    char** argv_;
+
+    struct ParameterTarget {
+        void* dst;
+        bool (*parse)(void*, std::string_view);
+        bool necessary;
+        std::string errmsg;
+    };
+
+    std::map<std::string, ParameterTarget, std::less<>> targets_;
+
+    template<typename T>
+    static constexpr bool kSupportedParamType =
+        std::same_as<T, const char*> || std::same_as<T, std::string_view> || std::same_as<T, std::string> ||
+        std::same_as<T, int32_t> || std::same_as<T, uint32_t> || std::same_as<T, int64_t> || std::same_as<T, uint64_t> ||
+        std::same_as<T, float> || std::same_as<T, double> || std::same_as<T, bool>;
+
+    template<typename T>
+    static bool ParseValue(void* dst, std::string_view v) {
+        if constexpr (std::same_as<T, const char*>) {
+            *static_cast<const char**>(dst) = v.data();
+            return true;
+        } else if constexpr (std::same_as<T, std::string_view>) {
+            *static_cast<std::string_view*>(dst) = v;
+            return true;
+        } else if constexpr (std::same_as<T, std::string>) {
+            *static_cast<std::string*>(dst) = std::string(v);
+            return true;
+        } else if constexpr (std::same_as<T, bool>) {
+            if (v == "true" || v == "1") { *static_cast<bool*>(dst) = true; return true; }
+            if (v == "false" || v == "0") { *static_cast<bool*>(dst) = false; return true; }
+            return false;
+        } else {
+            T val {};
+            const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), val);
+            if (ec != std::errc{} || ptr != v.data() + v.size()) return false;
+            *static_cast<T*>(dst) = val;
+            return true;
+        }
+    }
+
+public:
+    ParametersResolver(int argc, char** argv) : argc_(argc), argv_(argv) {}
+
+    template<typename T>
+    requires kSupportedParamType<T>
+    void BindResolveTarget(T& target, std::string_view prefix, bool necessary, std::string error_msg = "invalid value") {
+        if (targets_.contains(prefix)) {
+            LFATAL("Cannot call ParametersResolver::BindResolveTarget: prefix '{}' already exists", prefix);
+        }
+        targets_.try_emplace(std::string(prefix), ParameterTarget {
+            .dst = &target,
+            .parse = &ParseValue<T>,
+            .necessary = necessary,
+            .errmsg = std::move(error_msg)
+        });
+    }
+
+    void Resolve() {
+        if (argc_ <= 1 || argc_ % 2 == 0) {
+            LFATAL("Cannot call ParametersResolver::Resolve: parameters count '{}' is invalid", argc_ > 0 ? argc_ - 1 : 0);
+        }
+        for (int i = 1; i < argc_; i += 2) {
+            const std::string_view k(argv_[i]);
+            const std::string_view v(argv_[i + 1]);
+            const auto it = targets_.find(k);
+            if (it == targets_.end()) {
+                LFATAL("Cannot resolve parameter '{} {}': unknown parameter", k, v);
+            }
+            if (!it->second.parse(it->second.dst, v)) {
+                LFATAL("Cannot resolve parameter '{} {}': {}", k, v, it->second.errmsg);
+            }
+            targets_.erase(it);
+        }
+        for (const auto& pair : targets_) {
+            if (pair.second.necessary) {
+                LFATAL("Need parameter {}: {}", pair.first, pair.second.errmsg);
+            }
+        }
+    }
 };

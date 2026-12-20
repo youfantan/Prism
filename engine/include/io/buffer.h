@@ -84,7 +84,7 @@ namespace Prism {
         Allocator& GetAllocator() const noexcept { return allocator_; }
     };
 
-    template<typename Buf, typename T>
+    template<typename T, typename Buf = ByteBuffer>
     class ByteBufferArrayView {
         Buf& buffer_;
         uint64_t offset_;
@@ -302,5 +302,12 @@ namespace Prism {
         Prism::ByteBuffer buffer(alloc, len, len);
         in.read(reinterpret_cast<char*>(buffer.Data()), static_cast<std::streamsize>(len));
         return buffer;
+    }
+
+    static bool WriteBufferIntoFile(const ByteBuffer& buffer, const std::string& path) {
+        std::ofstream out(path, std::ios::out | std::ios::binary);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char *>(buffer.Data()), static_cast<long long>(buffer.GetLimit()));
+        return true;
     }
 }
