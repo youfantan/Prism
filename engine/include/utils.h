@@ -3,6 +3,7 @@
 #include <charconv>
 #include <chrono>
 #include <concepts>
+#include <deque>
 #include <format>
 #include <functional>
 #include <map>
@@ -451,4 +452,61 @@ public:
             }
         }
     }
+};
+
+template<typename T>
+class Tree {
+    struct Node {
+        T t {};
+        Node* parent {};
+        std::vector<Node*> children {};
+    };
+    std::deque<Node> allocator_;
+public:
+    struct Accessor {
+        Accessor(Tree* tree, Node* node) : tree(tree), node(node) {}
+        Accessor(const Accessor& other) : tree(other.tree), node(other.node) {}
+        Accessor(Accessor&&) = delete;
+        Accessor& operator=(const Accessor& other) {
+            if (this == &other) return *this;
+            tree = other.tree;
+            node = other.node;
+            return *this;
+        }
+        Accessor& operator=(Accessor&&) = delete;
+
+        Accessor AddChild(const T& t) {
+            auto& child = tree->allocator_.emplace_back(t, node);
+            node->children.push_back(&child);
+            return { tree, child };
+        }
+
+        std::vector<Accessor> GetChildren() {
+            std::vector<Accessor> accessors;
+            accessors.reserve(node->children.size());
+            for (auto* c : node->children) accessors.emplace_back(tree, c);
+            return accessors;
+        }
+
+        std::optional<Accessor> GetParent() {
+            if (node->parent == nullptr) return std::nullopt;
+            return Accessor { tree, node->parent };
+        }
+
+        T& GetData() {
+            return node->t;
+        }
+    private:
+        Tree* tree;
+        Node* node;
+    };
+
+    Tree() {
+        allocator_.emplace_back();
+    }
+
+    Accessor Root() {
+        return { this, &allocator_.front() };
+    }
+
 };

@@ -100,21 +100,22 @@ namespace Prism {
         Mat4DFP32 model_transform;
     };
 
-    /* Deliver Format */
-    struct PrismModel {
-        ByteBuffer primitive_desc;
-        ByteBuffer material_desc;
-        ByteBuffer sampler_desc;
-
-        ByteBuffer vertex_buffer;
-        ByteBuffer index_buffer;
-
-        std::vector<BCxImage> textures;
-        std::vector<Instance> instances;
-        std::string model_name;
+    struct PrismModelHeader {
+        char magic[6] { 'P', 'R', 'I', 'S', 'M', 0x00 };
+        uint16_t version;
+        uint64_t textures_count;
+        uint64_t samplers_count;
+        uint64_t instances_count;
+        uint64_t materials_count;
     };
 
-    class PrismModelLoader {
-
+    struct PrismModelTextureHeader {
+        UniDataFormat format;
+        ColorSpace color_space;
+        GammaCurve gamma_curve;
+        uint16_t mip_count;
+        uint32_t width;
+        uint32_t height;
+        uint64_t offset;
     };
 }

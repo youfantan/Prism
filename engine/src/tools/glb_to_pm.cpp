@@ -1,4 +1,3 @@
-#pragma once
 #include "../../include/utils.h"
 #include "../../include/io/alloc.h"
 #include "../../include/io/buffer.h"
@@ -55,6 +54,19 @@ struct GLBAccessor {
             default: LFATAL("Unknown accessor component type {}", static_cast<uint32_t>(component_type));
         }
         return 0;
+    }
+
+    static std::string ParseComponentTypeToString(GLBAccessor::ComponentType component_type) {
+        switch (component_type) {
+            case GLBAccessor::ComponentType::FLOAT: return "FLOAT / 4";
+            case GLBAccessor::ComponentType::UNSIGNED_INT: return "UINT32 / 4";
+            case GLBAccessor::ComponentType::SHORT: return "INT16 / 2";
+            case GLBAccessor::ComponentType::UNSIGNED_SHORT: return "UINT16 / 2";
+            case GLBAccessor::ComponentType::BYTE: return "INT8 / 1";
+            case GLBAccessor::ComponentType::UNSIGNED_BYTE: return "UINT8 / 1";
+            default: LFATAL("Unknown accessor component type {}", static_cast<uint32_t>(component_type));
+        }
+        return "UNKNOWN / UNKNOWN";
     }
 
     ByteBuffer buffer;
@@ -120,9 +132,9 @@ struct GLBTexture {
 };
 
 Mat4DFP32 BuildGLBMatrix(const Vec3DFP32& t, const Vec4DFP32& r, const Vec3DFP32& s) {
-    XMMATRIX S = XMMatrixScalingFromVector(XMLoadFloat3(reinterpret_cast<const XMFLOAT3 *>(&t)));
+    XMMATRIX S = XMMatrixScalingFromVector(XMLoadFloat3(reinterpret_cast<const XMFLOAT3 *>(&s)));
     XMMATRIX R = XMMatrixRotationQuaternion(XMLoadFloat4(reinterpret_cast<const XMFLOAT4 *>(&r)));
-    XMMATRIX T = XMMatrixTranslationFromVector(XMLoadFloat3(reinterpret_cast<const XMFLOAT3 *>(&s)));
+    XMMATRIX T = XMMatrixTranslationFromVector(XMLoadFloat3(reinterpret_cast<const XMFLOAT3 *>(&t)));
     Mat4DFP32 result;
     XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4 *>(&result), S * R * T);
     return result;
@@ -159,10 +171,17 @@ struct GLBMesh {
 };
 
 struct GLBNode {
-    std::string name {};
     Mat4DFP32 trs {};
     std::vector<uint64_t> children {};
-    GLBMesh* mesh;
+    GLBMesh* mesh { nullptr };
+};
+
+struct GLBInstance {
+    struct Mesh {
+        Mat4DFP32 trs;
+        GLBMesh* mesh;
+    };
+    std::vector<Mesh> meshes;
 };
 
 struct GLBContext {
@@ -172,6 +191,7 @@ struct GLBContext {
     std::vector<GLBBufferView> buffer_views;
     std::vector<GLBAccessor> accessors;
     std::vector<GLBNode> nodes;
+    std::vector<GLBInstance> instances;
     std::vector<GLBMesh> meshes;
     std::vector<GLBImage> images;
     std::vector<GLBTexture> textures;
@@ -199,7 +219,16 @@ struct PMContext {
     std::vector<MaterialDesc> material_desc;
 };
 
+std::string ParseName(const json& obj, const std::string& name_key) {
+    if (obj.contains(name_key)) {
+        RUNTIME_ASSERT(obj[name_key].is_string());
+        return obj[name_key];
+    }
+    return "[ANONYMOUS]";
+}
+
 void ParseNodes(const json& nodes, GLBContext& context);
+void ParseScenes(const json& scenes, GLBContext& context);
 void ParseBufferViews(const json& root, GLBContext& context);
 void ParseAccessors(const json& accessors, GLBContext& context);
 void ParseTextures(const json& root, GLBContext& context);
@@ -222,52 +251,68 @@ int main(int argc, char** argv) {
     RUNTIME_ASSERT(input.good());
     RUNTIME_ASSERT(output.good());
     RUNTIME_ASSERT(default_tex.good());
-    TLSFAllocator<HeapAllocator> allocator(TLSFAllocatorProfile{ .Total = 64 * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
+    TLSFAllocator<HeapAllocator> allocator(TLSFAllocatorProfile{ .Total = 128 * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
     auto opbuffer = ReadFileIntoBuffer(allocator, input_path);
+    RUNTIME_ASSERT(opbuffer.has_value());
     ByteBuffer& buffer = opbuffer.value();
     ByteBufferInputStreamView buffer_istream(buffer);
     GLBHeader header;
-    if (!buffer_istream.Fetch(header) || header.magic != 0x46546C67 || header.version != 0x02) {
+    if (!buffer_istream.Fetch(header) || header.magic != 0x46546C67 || header.version != 0x02 || header.length > buffer.GetLimit()) {
         LFATAL("Cannot parse GLB model {}: file is illegal", input_path);
     }
     ChunkHeader json_header;
-    if (!buffer_istream.Fetch(json_header) || json_header.magic != 0x4E4F534A) {
+    if (!buffer_istream.Fetch(json_header) || json_header.magic != 0x4E4F534A || json_header.length > header.length - buffer_istream.ReadPosition()) {
         LFATAL("Cannot parse GLB model {}: first chunk must be json chunk", input_path);
     }
     std::string_view json_view(reinterpret_cast<const char *>(&buffer_istream.AtRead()), json_header.length);
     buffer_istream.ReadPosition() += json_header.length;
-    ChunkHeader bin_header;
-    if (!buffer_istream.Fetch(bin_header) || bin_header.magic != 0x004E4942) {
-        LFATAL("Cannot parse GLB model {}: second chunk must be bin chunk", input_path);
+    uint64_t bin_offset = buffer_istream.ReadPosition();
+    uint64_t bin_limit = bin_offset;
+    if (buffer_istream.ReadPosition() < header.length) {
+        ChunkHeader bin_header;
+        if (!buffer_istream.Fetch(bin_header) || bin_header.magic != 0x004E4942 || bin_header.length > header.length - buffer_istream.ReadPosition()) {
+            LFATAL("Cannot parse GLB model {}: second chunk must be bin chunk", input_path);
+        }
+        bin_offset = buffer_istream.ReadPosition();
+        bin_limit = bin_offset + bin_header.length;
     }
-    GLBContext context { .path = input_path, .allocator = allocator, .bin_view = ByteBufferArrayView<uint8_t> { buffer, buffer_istream.ReadPosition(), buffer.GetLimit() } };
-    auto default_tex_img = ReadFileIntoBuffer(allocator, default_texture_path).value();
+    GLBContext context { .path = input_path, .allocator = allocator, .bin_view = ByteBufferArrayView<uint8_t> { buffer, bin_offset, bin_limit } };
+    auto default_tex_opt = ReadFileIntoBuffer(allocator, default_texture_path);
+    RUNTIME_ASSERT(default_tex_opt.has_value());
+    auto default_tex_img = std::move(default_tex_opt.value());
     auto default_tex_mime = GLBImage::MimeType::ILLGAL_TYPE;
     if (default_texture_path.ends_with(".jpg") || default_texture_path.ends_with(".jpeg")) {
         default_tex_mime = GLBImage::MimeType::JPEG;
     } else if (default_texture_path.ends_with(".png")) {
         default_tex_mime = GLBImage::MimeType::PNG;
     } else {
-        LFATAL("Unsupported default texture file format: ", default_texture_path);
+        LFATAL("Unsupported default texture file format: {}", default_texture_path);
     }
     context.images.emplace_back(std::move(default_tex_img), default_tex_mime);
     const json json = json::parse(json_view);
-    const auto& scene = json["scenes"][0];
-    RUNTIME_ASSERT(json.contains("nodes") && json["nodes"].is_array());
-    const auto& nodes = json["nodes"];
-    RUNTIME_ASSERT(json.contains("accessors") && json["accessors"].is_array());
-    const auto& accessors = json["accessors"];
-    RUNTIME_ASSERT(json.contains("meshes") && json["meshes"].is_array());
-    const auto& meshes = json["meshes"];
-    RUNTIME_ASSERT(json.contains("meshes") && json["meshes"].is_array());
-    const auto& materials = json["materials"];
-    RUNTIME_ASSERT(json.contains("meshes") && json["materials"].is_array());
+    RUNTIME_ASSERT(json.is_object());
     ParseBufferViews(json, context);
-    ParseAccessors(json["accessors"], context);
-    ParseMeshes(meshes, context);
-    ParseNodes(nodes, context);
+    if (json.contains("accessors")) {
+        RUNTIME_ASSERT(json["accessors"].is_array());
+        ParseAccessors(json["accessors"], context);
+    }
     ParseTextures(json, context);
-    ParseMaterials(materials, context);
+    if (json.contains("materials")) {
+        RUNTIME_ASSERT(json["materials"].is_array());
+        ParseMaterials(json["materials"], context);
+    }
+    if (json.contains("meshes")) {
+        RUNTIME_ASSERT(json["meshes"].is_array());
+        ParseMeshes(json["meshes"], context);
+    }
+    if (json.contains("nodes")) {
+        RUNTIME_ASSERT(json["nodes"].is_array());
+        ParseNodes(json["nodes"], context);
+    }
+    if (json.contains("scenes")) {
+        RUNTIME_ASSERT(json["scenes"].is_array());
+        ParseScenes(json["scenes"], context);
+    }
     
 }
 
@@ -275,98 +320,136 @@ void ParseBufferViews(const json& root, GLBContext& context) {
     if (!root.contains("buffers")) return;
     const auto& buffers = root["buffers"];
     RUNTIME_ASSERT(buffers.is_array() && buffers.size() == 1);
-    RUNTIME_ASSERT(root.contains("bufferViews") && root["bufferViews"].is_array() && root["bufferViews"].size() >= 1);
+    if (!root.contains("bufferViews")) return;
+    RUNTIME_ASSERT(root["bufferViews"].is_array());
     const auto& buffer_views = root["bufferViews"];
     context.buffer_views.resize(buffer_views.size());
     for (uint64_t i = 0; i < buffer_views.size(); ++i) {
         const auto& buffer_view = buffer_views[i];
-        RUNTIME_ASSERT(buffer_view.contains("buffer") && buffer_view["buffer"].is_number_integer() && buffer_view["buffer"] == 0);
-        RUNTIME_ASSERT(buffer_view.contains("byteLength") && buffer_view["byteLength"].is_number_integer());
+        RUNTIME_ASSERT(buffer_view.is_object());
+        RUNTIME_ASSERT(buffer_view.contains("buffer") && buffer_view["buffer"].is_number_unsigned() && buffer_view["buffer"].get<uint64_t>() == 0);
+        RUNTIME_ASSERT(buffer_view.contains("byteLength") && buffer_view["byteLength"].is_number_unsigned() && buffer_view["byteLength"].get<uint64_t>() > 0);
         context.buffer_views[i].index = buffer_view["buffer"];
         context.buffer_views[i].length = buffer_view["byteLength"];
         if (buffer_view.contains("byteStride")) {
-            RUNTIME_ASSERT(buffer_view["byteStride"].is_number_integer());
-            context.buffer_views[i].stride = buffer_view["byteStride"];
-        } else context.buffer_views[i].stride = 1;
+            RUNTIME_ASSERT(buffer_view["byteStride"].is_number_unsigned());
+            const uint32_t stride = buffer_view["byteStride"];
+            RUNTIME_ASSERT(stride >= 4 && stride <= 252);
+            context.buffer_views[i].stride = stride;
+        } else context.buffer_views[i].stride = 0;
         if (buffer_view.contains("byteOffset")) {
-            RUNTIME_ASSERT(buffer_view["byteOffset"].is_number_integer());
+            RUNTIME_ASSERT(buffer_view["byteOffset"].is_number_unsigned());
             context.buffer_views[i].offset = buffer_view["byteOffset"];
         } else context.buffer_views[i].offset = 0;
         if (buffer_view.contains("target")) {
             RUNTIME_ASSERT(buffer_view["target"].is_number_integer());
             context.buffer_views[i].target = buffer_view["target"];
         } else context.buffer_views[i].target = 0;
+        const uint64_t offset = context.buffer_views[i].offset;
+        const uint64_t length = context.buffer_views[i].length;
+        RUNTIME_ASSERT(offset <= context.bin_view.GetLength() && length <= context.bin_view.GetLength() - offset);
     }
 }
 
 void ParseAccessors(const json& accessors, GLBContext& context) {
+    context.accessors.reserve(accessors.size());
     for (uint64_t i = 0; i < accessors.size(); ++i) {
         const auto& accessor = accessors[i];
-        RUNTIME_ASSERT(accessor.contains("count") && accessor["count"].is_number_integer());
-        RUNTIME_ASSERT(accessor.contains("componentType") && accessor["componentType"].is_number_integer());
+        RUNTIME_ASSERT(accessor.is_object());
+        RUNTIME_ASSERT(accessor.contains("count") && accessor["count"].is_number_unsigned() && accessor["count"].get<uint64_t>() > 0);
+        RUNTIME_ASSERT(accessor.contains("componentType") && accessor["componentType"].is_number_unsigned());
         RUNTIME_ASSERT(accessor.contains("type") && accessor["type"].is_string());
-        const uint32_t comp_size = GLBAccessor::ParseComponentType(static_cast<GLBAccessor::ComponentType>(static_cast<uint32_t>(accessor["componentType"])));
-        const uint32_t type_size = GLBAccessor::ParseAccessType(accessor["type"]);
+        const auto comp_type = static_cast<GLBAccessor::ComponentType>(accessor["componentType"].get<uint32_t>());
+        const uint64_t comp_size = GLBAccessor::ParseComponentType(comp_type);
+        const uint64_t type_size = GLBAccessor::ParseAccessType(accessor["type"]);
+        const uint64_t elem_size = comp_size * type_size;
         const uint32_t count = accessor["count"];
-        ByteBuffer buffer(context.allocator, count * comp_size * type_size);
+        uint64_t byte_offset {};
+        if (accessor.contains("byteOffset")) {
+            RUNTIME_ASSERT(accessor["byteOffset"].is_number_unsigned());
+            byte_offset = accessor["byteOffset"];
+        }
+        ByteBuffer buffer(context.allocator, static_cast<uint64_t>(count) * elem_size);
         memset(buffer.Data(), 0, buffer.GetLimit());
         ByteBufferArrayView<uint8_t> view(buffer, 0, buffer.GetLimit());
         if (accessor.contains("bufferView")) {
-            RUNTIME_ASSERT(accessor["bufferView"].is_number_integer());
-            auto& buffer_view = context.buffer_views[accessor["bufferView"]];
-            for (uint64_t j = 0; j < buffer_view.length; j += buffer_view.stride) {
-                view[j] = context.bin_view[buffer_view.offset + j];
+            RUNTIME_ASSERT(accessor["bufferView"].is_number_unsigned() && accessor["bufferView"].get<uint64_t>() < context.buffer_views.size());
+            const auto& buffer_view = context.buffer_views[accessor["bufferView"].get<uint64_t>()];
+            const uint64_t stride = buffer_view.stride == 0 ? elem_size : buffer_view.stride;
+            RUNTIME_ASSERT(stride >= elem_size && byte_offset <= buffer_view.length);
+            const uint64_t required = (static_cast<uint64_t>(count) - 1) * stride + elem_size;
+            RUNTIME_ASSERT(required <= buffer_view.length - byte_offset);
+            if (stride == elem_size) {
+                memcpy(&view[0], &context.bin_view[buffer_view.offset + byte_offset], static_cast<uint64_t>(count) * elem_size);
+            } else {
+                for (uint64_t e = 0; e < count; ++e) {
+                    memcpy(&view[e * elem_size], &context.bin_view[buffer_view.offset + byte_offset + e * stride], elem_size);
+                }
             }
         }
         if (accessor.contains("sparse")) {
             const auto& sparse = accessor["sparse"];
             RUNTIME_ASSERT(sparse.is_object());
-            RUNTIME_ASSERT(sparse.contains("count") && sparse["count"].is_number_integer());
+            RUNTIME_ASSERT(sparse.contains("count") && sparse["count"].is_number_unsigned());
             const uint32_t sparse_count = sparse["count"];
-            RUNTIME_ASSERT(sparse.contains("indices") && sparse["indices"].is_array() && sparse["indices"].size() == sparse_count);
-            RUNTIME_ASSERT(sparse.contains("values") && sparse["values"].is_array() && sparse["values"].size() == sparse_count);
+            RUNTIME_ASSERT(sparse_count <= count);
+            RUNTIME_ASSERT(sparse.contains("indices") && sparse["indices"].is_object());
+            RUNTIME_ASSERT(sparse.contains("values") && sparse["values"].is_object());
             const auto& indices = sparse["indices"];
             const auto& values = sparse["values"];
-            RUNTIME_ASSERT(indices.contains("bufferView") && indices["bufferView"].is_number_integer());
-            RUNTIME_ASSERT(indices.contains("componentType") && indices["componentType"].is_number_integer());
-            RUNTIME_ASSERT(!indices.contains("byteOffset") || (indices.contains("byteOffset") && indices["byteOffset"].is_number_integer()));
-            const uint32_t i_buffer_view = indices["bufferView"];
-            const uint32_t i_offset = indices.contains("byteOffset") ? indices["byteOffset"].get<uint32_t>() : 0;
-            const uint32_t i_stride = GLBAccessor::ParseComponentType(static_cast<GLBAccessor::ComponentType>(static_cast<uint32_t>(indices["componentType"])));
-            RUNTIME_ASSERT(values.contains("bufferView") && values["bufferView"].is_number_integer());
-            RUNTIME_ASSERT(!values.contains("byteOffset") || (values.contains("byteOffset") && values["byteOffset"].is_number_integer()));
-            const uint32_t v_buffer_view = values["bufferView"];
-            const uint32_t v_offset = values.contains("byteOffset") ? values["byteOffset"].get<uint32_t>() : 0;
+            RUNTIME_ASSERT(indices.contains("bufferView") && indices["bufferView"].is_number_unsigned() && indices["bufferView"].get<uint64_t>() < context.buffer_views.size());
+            RUNTIME_ASSERT(indices.contains("componentType") && indices["componentType"].is_number_unsigned());
+            RUNTIME_ASSERT(!indices.contains("byteOffset") || indices["byteOffset"].is_number_unsigned());
+            const auto i_comp = static_cast<GLBAccessor::ComponentType>(indices["componentType"].get<uint32_t>());
+            RUNTIME_ASSERT(i_comp == GLBAccessor::ComponentType::UNSIGNED_BYTE || i_comp == GLBAccessor::ComponentType::UNSIGNED_SHORT || i_comp == GLBAccessor::ComponentType::UNSIGNED_INT);
+            const uint64_t i_buffer_view = indices["bufferView"];
+            const uint64_t i_offset = indices.contains("byteOffset") ? indices["byteOffset"].get<uint64_t>() : 0;
+            const uint64_t i_stride = GLBAccessor::ParseComponentType(i_comp);
+            RUNTIME_ASSERT(values.contains("bufferView") && values["bufferView"].is_number_unsigned() && values["bufferView"].get<uint64_t>() < context.buffer_views.size());
+            RUNTIME_ASSERT(!values.contains("byteOffset") || values["byteOffset"].is_number_unsigned());
+            const uint64_t v_buffer_view = values["bufferView"];
+            const uint64_t v_offset = values.contains("byteOffset") ? values["byteOffset"].get<uint64_t>() : 0;
             const auto& i_view = context.buffer_views[i_buffer_view];
             const auto& v_view = context.buffer_views[v_buffer_view];
-            for (uint64_t j = sparse_count; j < sparse_count; ++j) {
+            RUNTIME_ASSERT(i_view.stride == 0 && i_offset <= i_view.length && static_cast<uint64_t>(sparse_count) * i_stride <= i_view.length - i_offset);
+            const uint64_t v_stride = v_view.stride == 0 ? elem_size : v_view.stride;
+            RUNTIME_ASSERT(v_stride >= elem_size && v_offset <= v_view.length);
+            if (sparse_count > 0) {
+                const uint64_t v_required = (static_cast<uint64_t>(sparse_count) - 1) * v_stride + elem_size;
+                RUNTIME_ASSERT(v_required <= v_view.length - v_offset);
+            }
+            for (uint64_t j = 0; j < sparse_count; ++j) {
                 uint32_t index {};
                 memcpy(&index, &context.bin_view[i_view.offset + i_offset + j * i_stride], i_stride);
-                memcpy(&view[index], &context.bin_view[v_view.offset + v_offset + j * comp_size], comp_size);
+                RUNTIME_ASSERT(index < count);
+                memcpy(&view[static_cast<uint64_t>(index) * elem_size], &context.bin_view[v_view.offset + v_offset + j * v_stride], elem_size);
             }
         }
-        bool normalized = accessor.contains("normalized") ? accessor["normalized"].get<bool>() : false;
-        context.accessors.emplace_back(std::move(buffer), normalized, count, static_cast<GLBAccessor::ComponentType>(static_cast<uint32_t>(accessor["componentType"])), accessor["type"]);
+        bool normalized = false;
+        if (accessor.contains("normalized")) {
+            RUNTIME_ASSERT(accessor["normalized"].is_boolean());
+            normalized = accessor["normalized"].get<bool>();
+        }
+        context.accessors.emplace_back(std::move(buffer), normalized, count, comp_type, accessor["type"]);
     }
-
 }
 
 void ParseNodes(const json& nodes, GLBContext& context) {
     context.nodes.resize(nodes.size());
     for (uint64_t i = 0; i < nodes.size(); ++i) {
         const auto& node = nodes[i];
-        context.nodes[i].name = node["name"];
+        RUNTIME_ASSERT(node.is_object());
+        LDEBUG("Parsing node '{}' of model {}", ParseName(node, "name"), context.path);
         if (node.contains("mesh")) {
-            RUNTIME_ASSERT(node["mesh"].is_number_integer());
-            RUNTIME_ASSERT(node["mesh"].get<uint32_t>() < context.meshes.size());
-            context.nodes[i].mesh = &context.meshes[node["mesh"].get<uint32_t>()];
+            RUNTIME_ASSERT(node["mesh"].is_number_unsigned() && node["mesh"].get<uint64_t>() < context.meshes.size());
+            context.nodes[i].mesh = &context.meshes[node["mesh"].get<uint64_t>()];
         }
         if (node.contains("children")) {
             const auto& children = node["children"];
             RUNTIME_ASSERT(children.is_array());
             context.nodes[i].children.resize(children.size());
             for (uint64_t j = 0; j < children.size(); ++j) {
-                RUNTIME_ASSERT(children[j].is_number_integer());
+                RUNTIME_ASSERT(children[j].is_number_unsigned() && children[j].get<uint64_t>() < nodes.size());
                 context.nodes[i].children[j] = children[j];
             }
         }
@@ -388,19 +471,21 @@ void ParseNodes(const json& nodes, GLBContext& context) {
                     RUNTIME_ASSERT(translation[j].is_number());
                     t[j] = translation[j].get<float>();
                 }
-            } else if (node.contains("rotation")) {
+            }
+            if (node.contains("rotation")) {
                 const auto& rotation = node["rotation"];
                 RUNTIME_ASSERT(rotation.is_array() && rotation.size() == 4);
                 for (uint64_t j = 0; j < 4; ++j) {
                     RUNTIME_ASSERT(rotation[j].is_number());
-                    t[j] = rotation[j].get<float>();
+                    r[j] = rotation[j].get<float>();
                 }
-            } else if (node.contains("scale")) {
+            }
+            if (node.contains("scale")) {
                 const auto& scale = node["scale"];
                 RUNTIME_ASSERT(scale.is_array() && scale.size() == 3);
                 for (uint64_t j = 0; j < 3; ++j) {
                     RUNTIME_ASSERT(scale[j].is_number());
-                    t[j] = scale[j].get<float>();
+                    s[j] = scale[j].get<float>();
                 }
             }
             context.nodes[i].trs = BuildGLBMatrix(t, r, s);
@@ -408,55 +493,241 @@ void ParseNodes(const json& nodes, GLBContext& context) {
     }
 }
 
+void ParseScenes(const json& scenes, GLBContext& context) {
+    auto mul_mat = [](const Mat4DFP32& local, const Mat4DFP32& parent) {
+        XMMATRIX mat_local = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(&local));
+        XMMATRIX mat_parent = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(&parent));
+        Mat4DFP32 result;
+        XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4 *>(&result), mat_local * mat_parent);
+        return result;
+    };
+    struct StackFrame {
+        uint64_t node_index;
+        Mat4DFP32 world_trs;
+    };
+    context.instances.resize(scenes.size());
+    std::vector<uint8_t> visited;
+    std::vector<StackFrame> stack;
+    for (uint64_t i = 0; i < scenes.size(); ++i) {
+        auto& instance = context.instances[i];
+        const auto& scene = scenes[i];
+        RUNTIME_ASSERT(scene.is_object());
+        LDEBUG("Parsing scene '{}' of model {}", ParseName(scene, "name"), context.path);
+        if (scene.contains("nodes")) {
+            const auto& root_nodes = scene["nodes"];
+            RUNTIME_ASSERT(root_nodes.is_array());
+            visited.assign(context.nodes.size(), 0);
+            for (uint64_t n = 0; n < root_nodes.size(); ++n) {
+                RUNTIME_ASSERT(root_nodes[n].is_number_unsigned() && root_nodes[n].get<uint64_t>() < context.nodes.size());
+                const uint64_t root_idx = root_nodes[n].get<uint64_t>();
+                RUNTIME_ASSERT(!visited[root_idx]);
+                visited[root_idx] = 1;
+                stack.push_back(StackFrame {
+                    .node_index = root_idx,
+                    .world_trs = context.nodes[root_idx].trs
+                });
+            }
+            while (!stack.empty()) {
+                const StackFrame current = stack.back();
+                stack.pop_back();
+                const auto& node = context.nodes[current.node_index];
+                if (node.mesh != nullptr) {
+                    instance.meshes.push_back(GLBInstance::Mesh {
+                        .trs = current.world_trs,
+                        .mesh = node.mesh
+                    });
+                }
+                for (uint64_t c = 0; c < node.children.size(); ++c) {
+                    const uint64_t child_idx = node.children[c];
+                    RUNTIME_ASSERT(child_idx < context.nodes.size() && !visited[child_idx]);
+                    visited[child_idx] = 1;
+                    stack.push_back(StackFrame {
+                        .node_index = child_idx,
+                        .world_trs = mul_mat(context.nodes[child_idx].trs, current.world_trs)
+                    });
+                }
+            }
+        }
+        LDEBUG("\tScene '{}' resolved {} mesh instances", ParseName(scene, "name"), instance.meshes.size());
+    }
+}
+
+template<typename T>
+ByteBuffer NormalizeUV(ByteBuffer& origin) {
+    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
+    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
+    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+    for (uint64_t e = 0; e < acc_view.GetLength(); ++e) {
+        fp_view[e] = static_cast<float>(acc_view[e]) / static_cast<float>(std::numeric_limits<T>::max());
+    }
+    if constexpr (std::is_same_v<T, uint16_t>) {
+        LDEBUG("\t\tNormalized UV attribute from UINT16 to FLOAT");
+    } else {
+        LDEBUG("\t\tNormalized UV attribute from UINT8 to FLOAT");
+    }
+    return fpbuffer;
+}
+
+template<typename T>
+ByteBuffer NormalizeColor3(ByteBuffer& origin) {
+    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
+    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * 4 * (acc_view.GetLength() / 3));
+    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+    constexpr float scale = std::is_floating_point_v<T> ? 1.0f : (1.0f / static_cast<float>(std::numeric_limits<T>::max()));
+    for (uint64_t e = 0; e < acc_view.GetLength() / 3; ++e) {
+        fp_view[e * 4 + 0] = static_cast<float>(acc_view[e * 3 + 0]) * scale;
+        fp_view[e * 4 + 1] = static_cast<float>(acc_view[e * 3 + 1]) * scale;
+        fp_view[e * 4 + 2] = static_cast<float>(acc_view[e * 3 + 2]) * scale;
+        fp_view[e * 4 + 3] = 1.0f;
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        LDEBUG("\t\tCompleted FLOAT COLOR attribute from RGB to RGBA");
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        LDEBUG("\t\tNormalized COLOR attribute from UINT16 to FLOAT / Complete RGB to RGBA");
+    } else {
+        LDEBUG("\t\tNormalized COLOR attribute from UINT8 to FLOAT / Complete RGB to RGBA");
+    }
+    return fpbuffer;
+}
+
+template<typename T>
+ByteBuffer NormalizeColor4(ByteBuffer& origin) {
+    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
+    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
+    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+    for (uint64_t e = 0; e < acc_view.GetLength() / 4; ++e) {
+        fp_view[e * 4 + 0] = static_cast<float>(acc_view[e * 4 + 0]) / static_cast<float>(std::numeric_limits<T>::max());
+        fp_view[e * 4 + 1] = static_cast<float>(acc_view[e * 4 + 1]) / static_cast<float>(std::numeric_limits<T>::max());
+        fp_view[e * 4 + 2] = static_cast<float>(acc_view[e * 4 + 2]) / static_cast<float>(std::numeric_limits<T>::max());
+        fp_view[e * 4 + 3] = static_cast<float>(acc_view[e * 4 + 3]) / static_cast<float>(std::numeric_limits<T>::max());
+    }
+    if constexpr (std::is_same_v<T, uint16_t>) {
+        LDEBUG("\t\tNormalized COLOR attribute from UINT16 to FLOAT");
+    } else {
+        LDEBUG("\t\tNormalized COLOR attribute from UINT8 to FLOAT");
+    }
+    return fpbuffer;
+}
+
 void ParseMeshes(const json& meshes, GLBContext& context) {
     context.meshes.resize(meshes.size());
-    auto place_attr = [&](lazy<ByteBuffer>& target, uint32_t acc) {
+    auto place_normalized_uv = [&](GLBAccessor& accessor, lazy<ByteBuffer>& target) {
         RUNTIME_ASSERT(!target.available());
-        target.construct(context.accessors[acc].buffer);
+        RUNTIME_ASSERT(accessor.type == "VEC2");
+        RUNTIME_ASSERT(accessor.component == GLBAccessor::ComponentType::FLOAT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE);
+        if (accessor.component == GLBAccessor::ComponentType::FLOAT) {
+            RUNTIME_ASSERT(!accessor.normalized);
+            target.construct(accessor.buffer);
+        } else {
+            RUNTIME_ASSERT(accessor.normalized);
+            if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
+                target.construct(NormalizeUV<uint16_t>(accessor.buffer));
+            } else {
+                target.construct(NormalizeUV<uint8_t>(accessor.buffer));
+            }
+        }
+    };
+    auto place_normalized_color = [&](GLBAccessor& accessor, lazy<ByteBuffer>& target) {
+        RUNTIME_ASSERT(!target.available());
+        RUNTIME_ASSERT(accessor.type == "VEC3" || accessor.type == "VEC4");
+        RUNTIME_ASSERT(accessor.component == GLBAccessor::ComponentType::FLOAT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE);
+        if (accessor.component == GLBAccessor::ComponentType::FLOAT) {
+            RUNTIME_ASSERT(!accessor.normalized);
+            if (accessor.type == "VEC3") target.construct(NormalizeColor3<float>(accessor.buffer));
+            else target.construct(accessor.buffer);
+        } else {
+            RUNTIME_ASSERT(accessor.normalized);
+            if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
+                if (accessor.type == "VEC3") target.construct(NormalizeColor3<uint16_t>(accessor.buffer));
+                else target.construct(NormalizeColor4<uint16_t>(accessor.buffer));
+            } else {
+                if (accessor.type == "VEC3") target.construct(NormalizeColor3<uint8_t>(accessor.buffer));
+                else target.construct(NormalizeColor4<uint8_t>(accessor.buffer));
+            }
+        }
     };
     for (uint64_t i = 0; i < meshes.size(); ++i) {
+        RUNTIME_ASSERT(meshes[i].is_object() && meshes[i].contains("primitives") && meshes[i]["primitives"].is_array());
+        LDEBUG("Parsing mesh '{}' of model {}", ParseName(meshes[i], "name"), context.path);
         const auto& primitives = meshes[i]["primitives"];
         context.meshes[i].primitives.resize(primitives.size());
         for (uint64_t p = 0; p < primitives.size(); ++p) {
             const auto& primitive = primitives[p];
+            RUNTIME_ASSERT(primitive.is_object());
+            LDEBUG("Parsing primitive #{} of model {}", p, context.path);
             if (primitive.contains("indices")) {
-                RUNTIME_ASSERT(primitive["indices"].is_number_integer());
-                place_attr(context.meshes[i].primitives[p].index, primitive["indices"]);
+                LDEBUG("\tFound primitive indices");
+                RUNTIME_ASSERT(primitive["indices"].is_number_unsigned() && primitive["indices"].get<uint64_t>() < context.accessors.size());
+                auto& accessor = context.accessors[primitive["indices"].get<uint64_t>()];
+                RUNTIME_ASSERT(!accessor.normalized && accessor.type == "SCALAR" && (accessor.component == GLBAccessor::ComponentType::UNSIGNED_INT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE));
+                if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_INT) {
+                    context.meshes[i].primitives[p].index.construct(accessor.buffer);
+                } else if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
+                    ByteBufferArrayView<uint16_t> u16_view(accessor.buffer, 0, accessor.buffer.GetLimit());
+                    ByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u16_view.GetLength());
+                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer, 0, u32_buffer.GetLimit());
+                    for (uint64_t e = 0; e < u16_view.GetLength(); ++e) {
+                        u32_view[e] = u16_view[e];
+                    }
+                    context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
+                } else {
+                    ByteBufferArrayView<uint8_t> u8_view(accessor.buffer, 0, accessor.buffer.GetLimit());
+                    ByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u8_view.GetLength());
+                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer, 0, u32_buffer.GetLimit());
+                    for (uint64_t e = 0; e < u8_view.GetLength(); ++e) {
+                        u32_view[e] = u8_view[e];
+                    }
+                    context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
+                }
             }
             if (primitive.contains("material")) {
-                RUNTIME_ASSERT(primitive["material"].is_number_integer());
-                context.meshes[i].primitives[p].material = primitive["material"];
+                RUNTIME_ASSERT(primitive["material"].is_number_unsigned() && primitive["material"].get<uint64_t>() < context.material_descs.size());
+                context.meshes[i].primitives[p].material = primitive["material"].get<int32_t>();
             }
-            if (primitives.contains("mode")) {
-                RUNTIME_ASSERT(primitive["material"].is_number_integer() && primitive["material"].get<uint32_t>() <= static_cast<uint32_t>(GLBMesh::GLBPrimitive::Topology::TOPOLOGY_SIZE));
+            if (primitive.contains("mode")) {
+                RUNTIME_ASSERT(primitive["mode"].is_number_unsigned() && primitive["mode"].get<uint32_t>() < static_cast<uint32_t>(GLBMesh::GLBPrimitive::Topology::TOPOLOGY_SIZE));
                 context.meshes[i].primitives[p].topology = static_cast<GLBMesh::GLBPrimitive::Topology>(primitive["mode"].get<uint32_t>());
             }
             RUNTIME_ASSERT(primitive.contains("attributes") && primitive["attributes"].is_object());
             const auto& attrs = primitive["attributes"];
+            uint32_t expected_vertex_count = 0;
             for (const auto& [key, acc] : attrs.items()) {
-                RUNTIME_ASSERT(acc.is_number_integer());
+                RUNTIME_ASSERT(acc.is_number_unsigned() && acc.get<uint64_t>() < context.accessors.size());
+                LDEBUG("\tFound attribute {}", key);
+                auto& accessor = context.accessors[acc.get<uint64_t>()];
                 if (key == "POSITION") {
-                    place_attr(context.meshes[i].primitives[p].position, acc);
+                    RUNTIME_ASSERT(!context.meshes[i].primitives[p].position.available());
+                    RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
+                    context.meshes[i].primitives[p].position.construct(accessor.buffer);
                 } else if (key == "NORMAL") {
-                    place_attr(context.meshes[i].primitives[p].normal, acc);
+                    RUNTIME_ASSERT(!context.meshes[i].primitives[p].normal.available());
+                    RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
+                    context.meshes[i].primitives[p].normal.construct(accessor.buffer);
                 } else if (key == "TANGENT") {
-                    place_attr(context.meshes[i].primitives[p].tangent, acc);
+                    RUNTIME_ASSERT(!context.meshes[i].primitives[p].tangent.available());
+                    RUNTIME_ASSERT(accessor.type == "VEC4" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
+                    context.meshes[i].primitives[p].tangent.construct(accessor.buffer);
                 } else if (key == "TEXCOORD_0") {
-                    place_attr(context.meshes[i].primitives[p].uv0, acc);
+                    place_normalized_uv(accessor, context.meshes[i].primitives[p].uv0);
                 } else if (key == "TEXCOORD_1") {
-                    place_attr(context.meshes[i].primitives[p].uv1, acc);
+                    place_normalized_uv(accessor, context.meshes[i].primitives[p].uv1);
                 } else if (key == "COLOR_0") {
-                    place_attr(context.meshes[i].primitives[p].color0, acc);
+                    place_normalized_color(accessor, context.meshes[i].primitives[p].color0);
                 } else if (key == "COLOR_1") {
-                    place_attr(context.meshes[i].primitives[p].color1, acc);
+                    place_normalized_color(accessor, context.meshes[i].primitives[p].color1);
                 } else if (key == "TEXCOORD_2") {
-                    place_attr(context.meshes[i].primitives[p].uv2, acc);
+                    place_normalized_uv(accessor, context.meshes[i].primitives[p].uv2);
                 } else if (key == "TEXCOORD_3") {
-                    place_attr(context.meshes[i].primitives[p].uv3, acc);
+                    place_normalized_uv(accessor, context.meshes[i].primitives[p].uv3);
                 } else {
-                    LFATAL("Unsupported vertex attr {}", key);
+                    LWARN("Unsupported vertex attr {}, ignored", key);
+                    continue;
                 }
+                if (expected_vertex_count == 0) expected_vertex_count = accessor.count;
+                else RUNTIME_ASSERT(accessor.count == expected_vertex_count);
+                LDEBUG("\t\tType: {} | Component: {}", accessor.type, GLBAccessor::ParseComponentTypeToString(accessor.component));
             }
+            RUNTIME_ASSERT(context.meshes[i].primitives[p].position.available());
         }
     }
 }
@@ -464,28 +735,11 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
 void ParseTextures(const json& root, GLBContext& context) {
     auto verify_sampler_field = [](const json& sampler, const std::string& key) -> std::optional<uint32_t> {
         if (sampler.contains(key)) {
-            RUNTIME_ASSERT(sampler[key].is_number_integer());
+            RUNTIME_ASSERT(sampler[key].is_number_unsigned());
             return sampler[key].get<uint32_t>();
         }
-        return std::nullopt;;
+        return std::nullopt;
     };
-    RUNTIME_ASSERT(root.contains("images") && root["images"].is_array());
-    const auto& images = root["images"];
-    for (uint64_t i = 0; i < images.size(); ++i) {
-        const auto& image = images[i];
-        RUNTIME_ASSERT(image.contains("bufferView") && image["bufferView"].is_number_integer() && image["bufferView"].get<uint32_t>() < context.buffer_views.size());
-        RUNTIME_ASSERT(image.contains("mimeType") && image["mimeType"].is_string());
-        const auto& view = context.buffer_views[image["bufferView"]];
-        auto mime = GLBImage::ParseMimeType(image["mimeType"]);
-        ByteBuffer raw_buffer(context.allocator, view.length);
-        ByteBufferArrayView<uint8_t> raw_buffer_view(raw_buffer, 0, raw_buffer.GetLimit());
-        for (uint64_t b = 0; b < view.length; ++b) {
-            raw_buffer_view[b] = context.bin_view[view.offset + b * view.stride];
-        }
-        context.images.emplace_back(std::move(raw_buffer), mime);
-    }
-    RUNTIME_ASSERT(root.contains("samplers") && root["samplers"].is_array());
-    const auto& samplers = root["samplers"];
     SamplerDesc default_sampler {
         .mag = SamplerDesc::Filter::LINEAR,
         .min = SamplerDesc::Filter::LINEAR,
@@ -493,35 +747,60 @@ void ParseTextures(const json& root, GLBContext& context) {
         .wrap_t = SamplerDesc::Wrap::REPEAT
     };
     context.sampler_descs.push_back(default_sampler);
-    for (uint64_t i = 0; i < samplers.size(); ++i) {
-        const auto& sampler = samplers[i];
-        SamplerDesc desc = default_sampler;
-        auto parse_filter = [&](const std::string& field, SamplerDesc::Filter& ft) {
-            auto opt = verify_sampler_field(sampler, field);
-            if (opt) ft = GLBTexture::ParseFilter(opt.value());
-        };
-        auto parse_wrap = [&](const std::string& field, SamplerDesc::Wrap& wr) {
-            auto opt = verify_sampler_field(sampler, field);
-            if (opt) wr = GLBTexture::ParseWrap(opt.value());
-        };
-        parse_filter("magFilter", desc.mag);
-        parse_filter("minFilter", desc.min);
-        parse_wrap("wrapS", desc.wrap_s);
-        parse_wrap("wrapT", desc.wrap_t);
-        context.sampler_descs.push_back(desc);
-    }
-    RUNTIME_ASSERT(root.contains("textures") && root["textures"].is_array());
-    const auto& textures = root["textures"];
-    context.textures.resize(textures.size());
-    for (uint64_t i = 0; i < textures.size(); ++i) {
-        const auto& texture = textures[i];
-        if (texture.contains("source")) {
-            RUNTIME_ASSERT(texture["source"].is_number_integer() && texture["source"].get<uint32_t>() + 1 < context.images.size());
-            context.textures[i].image = texture["source"].get<uint32_t>() + 1;
+    if (root.contains("images")) {
+        RUNTIME_ASSERT(root["images"].is_array());
+        const auto& images = root["images"];
+        for (uint64_t i = 0; i < images.size(); ++i) {
+            const auto& image = images[i];
+            RUNTIME_ASSERT(image.is_object());
+            RUNTIME_ASSERT(image.contains("bufferView") && image["bufferView"].is_number_unsigned() && image["bufferView"].get<uint64_t>() < context.buffer_views.size());
+            RUNTIME_ASSERT(image.contains("mimeType") && image["mimeType"].is_string());
+            LDEBUG("Parsing image '{}' (mimetype {}) of model {}", ParseName(image, "name"), image["mimeType"].get<std::string>(), context.path);
+            const auto& view = context.buffer_views[image["bufferView"].get<uint64_t>()];
+            RUNTIME_ASSERT(view.stride == 0);
+            auto mime = GLBImage::ParseMimeType(image["mimeType"]);
+            ByteBuffer raw_buffer(context.allocator, view.length);
+            memcpy(raw_buffer.Data(), &context.bin_view[view.offset], view.length);
+            context.images.emplace_back(std::move(raw_buffer), mime);
         }
-        if (texture.contains("sampler")) {
-            RUNTIME_ASSERT(texture["sampler"].is_number_integer() && texture["sampler"].get<uint32_t>() + 1 < context.sampler_descs.size());
-            context.textures[i].sampler = texture["sampler"].get<uint32_t>() + 1;
+    }
+    if (root.contains("samplers")) {
+        RUNTIME_ASSERT(root["samplers"].is_array());
+        const auto& samplers = root["samplers"];
+        for (uint64_t i = 0; i < samplers.size(); ++i) {
+            const auto& sampler = samplers[i];
+            RUNTIME_ASSERT(sampler.is_object());
+            SamplerDesc desc = default_sampler;
+            auto parse_filter = [&](const std::string& field, SamplerDesc::Filter& ft) {
+                auto opt = verify_sampler_field(sampler, field);
+                if (opt) ft = GLBTexture::ParseFilter(opt.value());
+            };
+            auto parse_wrap = [&](const std::string& field, SamplerDesc::Wrap& wr) {
+                auto opt = verify_sampler_field(sampler, field);
+                if (opt) wr = GLBTexture::ParseWrap(opt.value());
+            };
+            parse_filter("magFilter", desc.mag);
+            parse_filter("minFilter", desc.min);
+            parse_wrap("wrapS", desc.wrap_s);
+            parse_wrap("wrapT", desc.wrap_t);
+            context.sampler_descs.push_back(desc);
+        }
+    }
+    if (root.contains("textures")) {
+        RUNTIME_ASSERT(root["textures"].is_array());
+        const auto& textures = root["textures"];
+        context.textures.resize(textures.size());
+        for (uint64_t i = 0; i < textures.size(); ++i) {
+            const auto& texture = textures[i];
+            RUNTIME_ASSERT(texture.is_object());
+            if (texture.contains("source")) {
+                RUNTIME_ASSERT(texture["source"].is_number_unsigned() && texture["source"].get<uint64_t>() + 1 < context.images.size());
+                context.textures[i].image = texture["source"].get<uint32_t>() + 1;
+            }
+            if (texture.contains("sampler")) {
+                RUNTIME_ASSERT(texture["sampler"].is_number_unsigned() && texture["sampler"].get<uint64_t>() + 1 < context.sampler_descs.size());
+                context.textures[i].sampler = texture["sampler"].get<uint32_t>() + 1;
+            }
         }
     }
 }
@@ -532,27 +811,31 @@ void ParseMaterials(const json& materials, GLBContext& context) {
                 auto& dst_index, auto& dst_texcoord_index, auto& dst_sampler_index) {
         if (upper.contains(key)) {
             RUNTIME_ASSERT(upper[key].is_object());
-            auto& tex_info = upper[key];
-            RUNTIME_ASSERT(tex_info.contains("index") && tex_info["index"].is_number_integer() && tex_info["index"] < context.textures.size());
-            dst_index = context.textures[tex_info["index"]].image;
-            RUNTIME_ASSERT(dst_index < context.textures.size());
-            dst_sampler_index = context.textures[tex_info["index"]].sampler;
+            const auto& tex_info = upper[key];
+            RUNTIME_ASSERT(tex_info.contains("index") && tex_info["index"].is_number_unsigned() && tex_info["index"].get<uint64_t>() < context.textures.size());
+            const auto& glb_tex = context.textures[tex_info["index"].get<uint64_t>()];
+            RUNTIME_ASSERT(glb_tex.image < context.images.size() && glb_tex.sampler < context.sampler_descs.size());
+            dst_index = static_cast<int32_t>(glb_tex.image);
+            dst_sampler_index = static_cast<int32_t>(glb_tex.sampler);
             if (tex_info.contains("texCoord")) {
-                RUNTIME_ASSERT(tex_info["texCoord"].is_number_integer());
-                dst_texcoord_index = tex_info["texCoord"];
+                RUNTIME_ASSERT(tex_info["texCoord"].is_number_unsigned());
+                dst_texcoord_index = tex_info["texCoord"].get<uint32_t>();
             }
         }
     };
     for (uint64_t i = 0; i < materials.size(); ++i) {
         const auto& material = materials[i];
+        RUNTIME_ASSERT(material.is_object());
+        LDEBUG("Parsing material '{}' of model {}", ParseName(material, "name"), context.path);
         auto& material_desc = context.material_descs[i];
         if (material.contains("pbrMetallicRoughness")) {
             const auto& pbr = material["pbrMetallicRoughness"];
             RUNTIME_ASSERT(pbr.is_object());
             if (pbr.contains("baseColorFactor")) {
-                RUNTIME_ASSERT(pbr["baseColorFactor"].size() == 4);
+                RUNTIME_ASSERT(pbr["baseColorFactor"].is_array() && pbr["baseColorFactor"].size() == 4);
                 for (uint64_t j = 0; j < 4; ++j) {
-                    material_desc.base_color_factor[j] = pbr["baseColorFactor"][j];
+                    RUNTIME_ASSERT(pbr["baseColorFactor"][j].is_number());
+                    material_desc.base_color_factor[j] = pbr["baseColorFactor"][j].get<float>();
                 }
             }
             parse_tex_info(pbr, "baseColorTexture", context,
@@ -567,11 +850,11 @@ void ParseMaterials(const json& materials, GLBContext& context) {
             );
             if (pbr.contains("metallicFactor")) {
                 RUNTIME_ASSERT(pbr["metallicFactor"].is_number());
-                material_desc.metallic_factor = pbr["metallicFactor"];
+                material_desc.metallic_factor = pbr["metallicFactor"].get<float>();
             }
             if (pbr.contains("roughnessFactor")) {
                 RUNTIME_ASSERT(pbr["roughnessFactor"].is_number());
-                material_desc.roughness_factor = pbr["roughnessFactor"];
+                material_desc.roughness_factor = pbr["roughnessFactor"].get<float>();
             }
         }
         parse_tex_info(material, "normalTexture", context,
@@ -579,11 +862,19 @@ void ParseMaterials(const json& materials, GLBContext& context) {
             material_desc.normal_texcoord_index,
             material_desc.normal_texture_sampler_index
         );
+        if (material.contains("normalTexture") && material["normalTexture"].contains("scale")) {
+            RUNTIME_ASSERT(material["normalTexture"]["scale"].is_number());
+            material_desc.normal_scale = material["normalTexture"]["scale"].get<float>();
+        }
         parse_tex_info(material, "occlusionTexture", context,
             material_desc.occlusion_texture_index,
             material_desc.occlusion_texcoord_index,
             material_desc.occlusion_texture_sampler_index
         );
+        if (material.contains("occlusionTexture") && material["occlusionTexture"].contains("strength")) {
+            RUNTIME_ASSERT(material["occlusionTexture"]["strength"].is_number());
+            material_desc.occlusion_strength = material["occlusionTexture"]["strength"].get<float>();
+        }
         parse_tex_info(material, "emissiveTexture", context,
             material_desc.emissive_texture_index,
             material_desc.emissive_texcoord_index,
@@ -593,7 +884,7 @@ void ParseMaterials(const json& materials, GLBContext& context) {
             RUNTIME_ASSERT(material["emissiveFactor"].is_array() && material["emissiveFactor"].size() == 3);
             for (uint64_t j = 0; j < 3; ++j) {
                 RUNTIME_ASSERT(material["emissiveFactor"][j].is_number());
-                material_desc.emissive_factor[j] = material["emissiveFactor"][j];
+                material_desc.emissive_factor[j] = material["emissiveFactor"][j].get<float>();
             }
         }
         if (material.contains("alphaMode")) {
@@ -602,10 +893,15 @@ void ParseMaterials(const json& materials, GLBContext& context) {
             if (alpha_mode == "OPAQUE") material_desc.alpha_mode = static_cast<uint32_t>(AlphaMode::A_OPAQUE);
             else if (alpha_mode == "MASK") material_desc.alpha_mode = static_cast<uint32_t>(AlphaMode::A_MASK);
             else if (alpha_mode == "BLEND") material_desc.alpha_mode = static_cast<uint32_t>(AlphaMode::A_BLEND);
+            else LFATAL("Unsupported alphaMode {}", alpha_mode);
+        }
+        if (material.contains("alphaCutoff")) {
+            RUNTIME_ASSERT(material["alphaCutoff"].is_number());
+            material_desc.alpha_cutoff = material["alphaCutoff"].get<float>();
         }
         if (material.contains("doubleSided")) {
             RUNTIME_ASSERT(material["doubleSided"].is_boolean());
-            material_desc.double_sided = material["doubleSided"];
+            material_desc.double_sided = material["doubleSided"].get<bool>() ? 1u : 0u;
         }
     }
 }

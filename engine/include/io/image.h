@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include "../types.h"
 #include "buffer.h"
 
@@ -31,9 +30,9 @@ namespace Prism {
         UniDataFormat format { UniDataFormat::BC7_UNORM_SRGB };
         ColorSpace color_space { ColorSpace::REC709 };
         GammaCurve gamma_curve { GammaCurve::sRGB };
+        uint16_t mip_count {};
         uint32_t width {};
         uint32_t height {};
-        uint32_t mip_count { 1 };
         ByteBuffer pixels;
     };
 

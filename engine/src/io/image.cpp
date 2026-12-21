@@ -47,6 +47,8 @@ using namespace Prism;
         return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     }
 
+    uint32_t Align4(uint32_t d) { return std::max(4u, (d + 2u) & ~3u); }
+
     EncodedPixels CompressBC(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw_in,
         DXGI_FORMAT dst_fmt, UniDataFormat out_fmt, bool srgb) {
         RawPixels raw(std::move(raw_in));
@@ -60,8 +62,24 @@ using namespace Prism;
             .slicePitch = row_pitch * raw.height,
             .pixels = const_cast<uint8_t*>(raw.pixels.Data()),
         };
+        const uint32_t target_w = Align4(raw.width);
+        const uint32_t target_h = Align4(raw.height);
+        constexpr auto filter = DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_FORCE_NON_WIC;
+        DirectX::ScratchImage resized;
+        const DirectX::Image* base = &src;
+        if (target_w != raw.width || target_h != raw.height) {
+            if (FAILED(DirectX::Resize(src, target_w, target_h, filter, resized))) {
+                LFATAL("CompressBC: DirectXTex resize failed ({}x{} -> {}x{})", raw.width, raw.height, target_w, target_h);
+            }
+            base = resized.GetImage(0, 0, 0);
+        }
+        DirectX::ScratchImage mip_chain;
+        if (FAILED(DirectX::GenerateMipMaps(*base, filter, 0, mip_chain))) {
+            LFATAL("CompressBC: DirectXTex mipmap generation failed ({}x{})", target_w, target_h);
+        }
         DirectX::ScratchImage compressed;
-        if (FAILED(DirectX::Compress(src, dst_fmt, DirectX::TEX_COMPRESS_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, compressed))) {
+        if (FAILED(DirectX::Compress(mip_chain.GetImages(), mip_chain.GetImageCount(), mip_chain.GetMetadata(),
+            dst_fmt, DirectX::TEX_COMPRESS_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, compressed))) {
             LFATAL("CompressBC: DirectXTex compression failed (dst_fmt={})", static_cast<uint32_t>(dst_fmt));
         }
         const size_t out_size = compressed.GetPixelsSize();
@@ -71,9 +89,9 @@ using namespace Prism;
             .format = out_fmt,
             .color_space = raw.color_space,
             .gamma_curve = srgb ? GammaCurve::sRGB : GammaCurve::LINEAR,
-            .width = raw.width,
-            .height = raw.height,
-            .mip_count = 1,
+            .mip_count = static_cast<uint16_t>(compressed.GetMetadata().mipLevels),
+            .width = target_w,
+            .height = target_h,
             .pixels = std::move(pixels),
         };
     }
@@ -200,9 +218,12 @@ namespace Prism {
 
     EncodedPixels EncodeRGBA16F(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw_in) {
         RawPixels raw(std::move(raw_in));
+        DirectX::ScratchImage base;
+        if (FAILED(base.Initialize2D(DXGI_FORMAT_R16G16B16A16_FLOAT, raw.width, raw.height, 1, 1))) {
+            LFATAL("EncodeRGBA16F: failed to initialize ScratchImage ({}x{})", raw.width, raw.height);
+        }
         const size_t pixel_count = static_cast<size_t>(raw.width) * raw.height;
-        ByteBuffer pixels(allocator, pixel_count * 4 * sizeof(uint16_t));
-        auto* dst = reinterpret_cast<uint16_t*>(pixels.Data());
+        auto* dst = reinterpret_cast<uint16_t*>(base.GetPixels());
         const bool is16 = raw.bit_depth == 16;
         const uint8_t* src8 = raw.pixels.Data();
         const auto* src16 = reinterpret_cast<const uint16_t*>(src8);
@@ -222,13 +243,26 @@ namespace Prism {
             dst[i * 4 + 2] = DirectX::PackedVector::XMConvertFloatToHalf(ToLinear(b, raw.gamma_curve));
             dst[i * 4 + 3] = DirectX::PackedVector::XMConvertFloatToHalf(a);
         }
+
+        DirectX::ScratchImage mip_chain;
+        const DirectX::ScratchImage* result = &base;
+        if (raw.width > 1 || raw.height > 1) {
+            constexpr auto filter = DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_FORCE_NON_WIC;
+            if (FAILED(DirectX::GenerateMipMaps(*base.GetImage(0, 0, 0), filter, 0, mip_chain))) {
+                LFATAL("EncodeRGBA16F: DirectXTex mipmap generation failed ({}x{})", raw.width, raw.height);
+            }
+            result = &mip_chain;
+        }
+        const size_t out_size = result->GetPixelsSize();
+        ByteBuffer pixels(allocator, out_size);
+        std::memcpy(pixels.Data(), result->GetPixels(), out_size);
         return {
             .format = UniDataFormat::R16G16B16A16_FLOAT,
             .color_space = raw.color_space,
             .gamma_curve = GammaCurve::LINEAR,
+            .mip_count = static_cast<uint16_t>(result->GetMetadata().mipLevels),
             .width = raw.width,
             .height = raw.height,
-            .mip_count = 1,
             .pixels = std::move(pixels),
         };
     }

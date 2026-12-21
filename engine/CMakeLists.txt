@@ -36,8 +36,6 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
         include/io/model.h
         include/render/camera.h
-        src/tools/glb_to_pm.cpp
-        src/tools/font_sampler.cpp
         src/io/image.cpp
 )
 

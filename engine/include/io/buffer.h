@@ -104,7 +104,7 @@ namespace Prism {
         Buf& GetBuffer() const noexcept { return buffer_; }
         uint64_t& GetOffset() noexcept { return offset_; }
         uint64_t& GetLimit() noexcept { return limit_; }
-        uint64_t GetLength() const noexcept { return limit_ - offset_; }
+        uint64_t GetLength() const noexcept { return (limit_ - offset_) / sizeof(T); }
 
         T& operator[](uint64_t index) {
             return *reinterpret_cast<T*>(&buffer_.Data()[offset_ + index * sizeof(T)]);

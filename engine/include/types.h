@@ -1,6 +1,11 @@
 #pragma once
 
+#include <bit>
+
+#include "base.h"
+#include "utils.h"
 #include <optional>
+
 
 namespace Prism {
     enum class ResourceMemoryType {

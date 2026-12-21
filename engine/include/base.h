@@ -12,6 +12,9 @@
 #include <bcrypt.h>
 
 #include <fstream>
+#include <vector>
+#include <map>
+#include <string>
 
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
