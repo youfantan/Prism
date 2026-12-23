@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <concepts>
@@ -9,7 +10,7 @@
 #include <map>
 #include <source_location>
 #include <string_view>
-#include "base.h"
+
 #include "microtrace.h"
 
 template<typename T>
@@ -321,6 +322,16 @@ inline std::wstring StringToWString(const std::string& str) {
     return wstr;
 }
 
+
+inline uint64_t GenerateUID() noexcept {
+    static std::atomic<uint64_t> counter { 0 };
+    uint64_t x = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    x += counter.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
 class PerformanceMonitor {
     using Clock = std::chrono::steady_clock;
 
@@ -452,61 +463,4 @@ public:
             }
         }
     }
-};
-
-template<typename T>
-class Tree {
-    struct Node {
-        T t {};
-        Node* parent {};
-        std::vector<Node*> children {};
-    };
-    std::deque<Node> allocator_;
-public:
-    struct Accessor {
-        Accessor(Tree* tree, Node* node) : tree(tree), node(node) {}
-        Accessor(const Accessor& other) : tree(other.tree), node(other.node) {}
-        Accessor(Accessor&&) = delete;
-        Accessor& operator=(const Accessor& other) {
-            if (this == &other) return *this;
-            tree = other.tree;
-            node = other.node;
-            return *this;
-        }
-        Accessor& operator=(Accessor&&) = delete;
-
-        Accessor AddChild(const T& t) {
-            auto& child = tree->allocator_.emplace_back(t, node);
-            node->children.push_back(&child);
-            return { tree, child };
-        }
-
-        std::vector<Accessor> GetChildren() {
-            std::vector<Accessor> accessors;
-            accessors.reserve(node->children.size());
-            for (auto* c : node->children) accessors.emplace_back(tree, c);
-            return accessors;
-        }
-
-        std::optional<Accessor> GetParent() {
-            if (node->parent == nullptr) return std::nullopt;
-            return Accessor { tree, node->parent };
-        }
-
-        T& GetData() {
-            return node->t;
-        }
-    private:
-        Tree* tree;
-        Node* node;
-    };
-
-    Tree() {
-        allocator_.emplace_back();
-    }
-
-    Accessor Root() {
-        return { this, &allocator_.front() };
-    }
-
 };

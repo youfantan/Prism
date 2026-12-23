@@ -33,7 +33,7 @@ namespace Prism {
             uint16_t prefix;
             const auto& insert_barriers = list_.merged_auto_insert_barriers_;
             size_t barrier_idx = 0;
-            while (stream_.Fetch(prefix)) {
+            while (stream_.TryFetch(prefix)) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
                 while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
                     if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
@@ -258,6 +258,7 @@ namespace Prism {
                 }
                 ++cmd_idx_;
             }
+            if (!stream_.Eof()) UNI_TRANSPILER_THROW("cannot fetch command prefix: command buffer is illegal(EOF)");
             std::vector<D3D12_RESOURCE_BARRIER> trailing_barriers;
             while (barrier_idx < insert_barriers.size()) {
                 if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) trailing_barriers.push_back(*b);

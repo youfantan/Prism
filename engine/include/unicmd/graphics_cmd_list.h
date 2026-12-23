@@ -6,7 +6,7 @@
 
 namespace Prism {
     struct UniGraphicsCommandList : UniCommandList {
-        UniGraphicsCommandList(ByteBuffer::Allocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
+        UniGraphicsCommandList(BufferAllocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
         UniGraphicsCommandList(const UniGraphicsCommandList&) = delete;
         UniGraphicsCommandList(UniGraphicsCommandList&& other) noexcept
             : UniCommandList(std::move(other)),

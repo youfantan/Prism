@@ -23,7 +23,7 @@ namespace Prism {
         uint8_t bit_depth {};
         ColorSpace color_space { ColorSpace::REC709 };
         GammaCurve gamma_curve { GammaCurve::sRGB };
-        ByteBuffer pixels;
+        FixedByteBuffer pixels;
     };
 
     struct EncodedPixels {
@@ -33,13 +33,14 @@ namespace Prism {
         uint16_t mip_count {};
         uint32_t width {};
         uint32_t height {};
-        ByteBuffer pixels;
+        FixedByteBuffer pixels;
     };
 
-    RawPixels DecompressJPG(TLSFAllocator<HeapAllocator>& allocator, ByteBuffer&& jpg, bool colored);
-    RawPixels DecompressPNG(TLSFAllocator<HeapAllocator>& allocator, ByteBuffer&& png_buf, bool colored);
-    EncodedPixels EncodeBC4(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw);
-    EncodedPixels EncodeBC5(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw);
-    EncodedPixels EncodeBC7(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw, bool srgb);
-    EncodedPixels EncodeRGBA16F(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw);
+    RawPixels DecompressJPG(FixedByteBuffer&& jpg, GammaCurve gamma = GammaCurve::sRGB);
+    RawPixels DecompressPNG(FixedByteBuffer&& png_buf, GammaCurve gamma = GammaCurve::sRGB);
+    EncodedPixels EncodeBC4(RawPixels&& raw);
+    EncodedPixels EncodeBC5(RawPixels&& raw);
+    EncodedPixels EncodeBC7(RawPixels&& raw);
+    EncodedPixels EncodeRGBA16F(RawPixels&& raw);
+
 }

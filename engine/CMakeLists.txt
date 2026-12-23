@@ -36,7 +36,6 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
         include/io/model.h
         include/render/camera.h
-        src/io/image.cpp
 )
 
 add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp)

@@ -75,7 +75,7 @@ namespace Prism {
         void Translate(ID3D12GraphicsCommandList* list) {
             stream_.ReadPosition() = 0;
             uint16_t prefix;
-            while (stream_.Fetch(prefix)) {
+            while (stream_.TryFetch(prefix)) {
                 switch (prefix) {
                     case UniCopyCommandPrefix_CopyBuffer: {
                         const auto cmd = TryFetchCmd<UniCopyCommandCopyBuffer>(prefix);
@@ -167,6 +167,7 @@ namespace Prism {
                     default: UNI_TRANSPILER_THROW("Unknown UniCopyCommand prefix '0x{:04X}'", prefix);
                 }
             }
+            if (!stream_.Eof()) UNI_TRANSPILER_THROW("cannot fetch command prefix: command buffer is illegal(EOF)");
         }
     };
 }

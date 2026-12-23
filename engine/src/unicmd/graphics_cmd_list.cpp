@@ -343,5 +343,6 @@ namespace Prism {
         });
         for (const auto& b : generated) merged_auto_insert_barriers_.push_back(b);
         sync_scopes_.clear();
+        FreezeCommandBuffer();
     }
 }

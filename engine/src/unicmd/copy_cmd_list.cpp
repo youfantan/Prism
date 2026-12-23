@@ -43,5 +43,7 @@ namespace Prism {
         });
     }
 
-    void UniCopyCommandList::Close() {}
+    void UniCopyCommandList::Close() {
+        FreezeCommandBuffer();
+    }
 }

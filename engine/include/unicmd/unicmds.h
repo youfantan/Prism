@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -183,38 +184,57 @@ namespace Prism {
     };
 
     struct UniCommandList {
-        using ByteBuffer = ByteBuffer;
-        using ByteBufferStream = ByteBufferStreamView<ByteBuffer>;
-
         UniCommandList(const UniCommandList&) = delete;
         NO_COPY_MOVE_ASSIGNOP(UniCommandList);
     protected:
-        ByteBuffer buffer_;
-        ByteBufferStream stream_ { buffer_ };
+        std::optional<FlexibleByteBuffer> rec_buffer_;
+        std::optional<ByteBufferOutputStream> rec_stream_;
+        std::optional<FixedByteBuffer> cmd_buffer_;
         std::set<VirtualResourceHandle> ref_handles_;
         uint64_t cmd_idx_ {};
         RenderContext& rctx_;
         uint64_t buffer_idx_;
 
-        UniCommandList(ByteBuffer::Allocator& allocator, RenderContext& rctx) : buffer_(allocator, 32 * 1024, std::numeric_limits<uint64_t>::max()), rctx_(rctx), buffer_idx_(rctx.GetBufferIndex()) {
-
-        }
+        UniCommandList(BufferAllocator& allocator, RenderContext& rctx)
+            : rec_buffer_(std::in_place, allocator, 32 * 1024),
+              rec_stream_(std::in_place, *rec_buffer_),
+              rctx_(rctx),
+              buffer_idx_(rctx.GetBufferIndex()) {}
 
         UniCommandList(UniCommandList&& other) noexcept
-            : buffer_(std::move(other.buffer_)), stream_(buffer_, std::exchange(other.stream_.ReadPosition(), 0), std::exchange(other.stream_.WritePosition(), 0)),
-              ref_handles_(std::move(other.ref_handles_)), cmd_idx_(std::exchange(other.cmd_idx_, 0)), rctx_(other.rctx_), buffer_idx_(other.buffer_idx_) {}
+            : rec_buffer_(std::move(other.rec_buffer_)),
+              cmd_buffer_(std::move(other.cmd_buffer_)),
+              ref_handles_(std::move(other.ref_handles_)),
+              cmd_idx_(std::exchange(other.cmd_idx_, 0)),
+              rctx_(other.rctx_),
+              buffer_idx_(other.buffer_idx_) {
+            if (other.rec_stream_.has_value() && rec_buffer_.has_value()) {
+                const uint64_t pos = std::exchange(other.rec_stream_->WritePosition(), 0);
+                rec_stream_.emplace(*rec_buffer_, pos);
+                other.rec_stream_.reset();
+            }
+        }
+
+        void FreezeCommandBuffer() {
+            if (!rec_buffer_.has_value()) LFATAL("UniCommandList is already closed");
+            rec_stream_.reset();
+            cmd_buffer_.emplace(std::move(*rec_buffer_).Freeze());
+            rec_buffer_.reset();
+        }
 
         template<typename Cmd>
         void AppendCommand(const Cmd& cmd) {
+            if (!rec_stream_.has_value()) LFATAL("Cannot append command to closed UniCommandList");
             ++cmd_idx_;
-            stream_.Append(cmd);
+            rec_stream_->Append(cmd);
         }
 
         template<typename Cmd, typename Elem>
         void AppendCommandWithArray(const Cmd& cmd, const Elem* data, uint64_t count) {
+            if (!rec_stream_.has_value()) LFATAL("Cannot append command to closed UniCommandList");
             ++cmd_idx_;
-            stream_.Append(cmd);
-            if (count > 0) stream_.Append(data, count * sizeof(Elem));
+            rec_stream_->Append(cmd);
+            if (count > 0) rec_stream_->AppendArray(data, count);
         }
 
     public:
@@ -225,18 +245,25 @@ namespace Prism {
 
     template<typename CommandListType, fixed_string_view TranspilerName>
     struct UniCommandTranspiler {
+    private:
+        static const FixedByteBuffer& RequireFrozenBuffer(const CommandListType& list) {
+            if (!list.cmd_buffer_.has_value()) LFATAL("UniCommandTranspiler requires a closed UniCommandList");
+            return *list.cmd_buffer_;
+        }
+
     protected:
         CommandListType& list_;
-        CommandListType::ByteBuffer& buffer_ { list_.buffer_ };
-        CommandListType::ByteBufferStream& stream_ { list_.stream_ };
+        const FixedByteBuffer& buffer_;
+        ByteBufferInputStream stream_;
 
-        UniCommandTranspiler(CommandListType& list, RenderContext& ctx) : list_(list) {
-
-        }
+        UniCommandTranspiler(CommandListType& list, RenderContext& ctx)
+            : list_(list),
+              buffer_(RequireFrozenBuffer(list)),
+              stream_(buffer_, 0, TranspilerName.view()) {}
 
         template<typename... Args>
         void Throw(const std::source_location& loc, const std::string& fmt, Args&&... args) const {
-            microtrace::basic_logger::output<microtrace::log_level::FATAL>(loc, fmt, TranspilerName.view(), stream_.ReadPosition(), std::forward<Args>(args)...);
+            microtrace::basic_logger::output<microtrace::log_level::FATAL>(loc, fmt, TranspilerName.view(), stream_.GetReadPosition(), std::forward<Args>(args)...);
         }
 
 #define UNI_TRANSPILER_THROW(fmt, ...) Throw(std::source_location::current(), "Error occurred in {} | CommandBuffer[{}] | " fmt __VA_OPT__(,) __VA_ARGS__)
@@ -245,7 +272,7 @@ namespace Prism {
         T TryFetchCmd(uint16_t prefix) {
             stream_.ReadPosition() -= sizeof(uint16_t);
             T t;
-            if (!stream_.Fetch(t)) {
+            if (!stream_.TryFetch(t)) {
                 UNI_TRANSPILER_THROW("cannot fetch command: command buffer is illegal(EOF)");
             }
             return t;
@@ -253,10 +280,8 @@ namespace Prism {
 
         template<typename T>
         void TryFetchArray(T* dst, uint64_t count, uint16_t prefix) {
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!stream_.Fetch(dst[i])) {
-                    UNI_TRANSPILER_THROW("cannot fetch command array: command buffer is illegal(EOF)");
-                }
+            if (!stream_.TryFetchArray(dst, count)) {
+                UNI_TRANSPILER_THROW("cannot fetch command array: command buffer is illegal(EOF)");
             }
         }
 

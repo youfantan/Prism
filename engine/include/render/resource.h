@@ -236,7 +236,7 @@ namespace Prism
     constexpr static uint64_t ResourcesCountHint = 128;
 
     class ResourceManager {
-        using RAMAllocator = FixedPoolAllocator<HeapAllocator, Resource, sizeof(Resource) * ResourcesCountHint>;
+        using RAMAllocator = FixedPoolAllocator<HeapAllocator, Resource, ResourcesCountHint>;
         using ResAllocator = CommonDXAllocator;
 
         FenceSet& fences_;

@@ -42,14 +42,17 @@ using namespace Prism;
     }
 
     DXGI_FORMAT GetRawDxgiFormat(const RawPixels& raw, bool srgb) {
+        RUNTIME_ASSERT(raw.bit_depth == 8 || raw.bit_depth == 16);
         if (raw.channels == 1) return raw.bit_depth == 16 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+        if (raw.channels == 2) return raw.bit_depth == 16 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+        RUNTIME_ASSERT(raw.channels == 4);
         if (raw.bit_depth == 16) return DXGI_FORMAT_R16G16B16A16_UNORM;
         return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     }
 
     uint32_t Align4(uint32_t d) { return std::max(4u, (d + 2u) & ~3u); }
 
-    EncodedPixels CompressBC(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw_in,
+    EncodedPixels CompressBC(BufferAllocator& allocator, RawPixels&& raw_in,
         DXGI_FORMAT dst_fmt, UniDataFormat out_fmt, bool srgb) {
         RawPixels raw(std::move(raw_in));
         const DXGI_FORMAT src_fmt = GetRawDxgiFormat(raw, srgb);
@@ -64,7 +67,8 @@ using namespace Prism;
         };
         const uint32_t target_w = Align4(raw.width);
         const uint32_t target_h = Align4(raw.height);
-        constexpr auto filter = DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_FORCE_NON_WIC;
+        const auto filter = DirectX::TEX_FILTER_DEFAULT | DirectX::TEX_FILTER_FORCE_NON_WIC |
+            (srgb ? DirectX::TEX_FILTER_SRGB : DirectX::TEX_FILTER_DEFAULT);
         DirectX::ScratchImage resized;
         const DirectX::Image* base = &src;
         if (target_w != raw.width || target_h != raw.height) {
@@ -77,13 +81,15 @@ using namespace Prism;
         if (FAILED(DirectX::GenerateMipMaps(*base, filter, 0, mip_chain))) {
             LFATAL("CompressBC: DirectXTex mipmap generation failed ({}x{})", target_w, target_h);
         }
+        const auto compress_flags = DirectX::TEX_COMPRESS_PARALLEL |
+            (srgb ? DirectX::TEX_COMPRESS_SRGB : DirectX::TEX_COMPRESS_DEFAULT);
         DirectX::ScratchImage compressed;
         if (FAILED(DirectX::Compress(mip_chain.GetImages(), mip_chain.GetImageCount(), mip_chain.GetMetadata(),
-            dst_fmt, DirectX::TEX_COMPRESS_DEFAULT, DirectX::TEX_THRESHOLD_DEFAULT, compressed))) {
+            dst_fmt, compress_flags, DirectX::TEX_THRESHOLD_DEFAULT, compressed))) {
             LFATAL("CompressBC: DirectXTex compression failed (dst_fmt={})", static_cast<uint32_t>(dst_fmt));
         }
         const size_t out_size = compressed.GetPixelsSize();
-        ByteBuffer pixels(allocator, out_size);
+        FixedByteBuffer pixels(allocator, out_size);
         std::memcpy(pixels.Data(), compressed.GetPixels(), out_size);
         return {
             .format = out_fmt,
@@ -97,36 +103,33 @@ using namespace Prism;
     }
 
 namespace Prism {
-    RawPixels DecompressJPG(TLSFAllocator<HeapAllocator>& allocator, ByteBuffer&& jpg_in, bool colored) {
-        ByteBuffer jpg(std::move(jpg_in));
+    RawPixels DecompressJPG(FixedByteBuffer&& jpg_in, GammaCurve gamma) {
+        FixedByteBuffer jpg(std::move(jpg_in));
         std::unique_ptr<void, TjHandleGuard> handle(tjInitDecompress());
         if (!handle) LFATAL("DecompressJPG: failed to initialize TurboJPEG decompressor");
         int width {}, height {}, sub_sample {}, tj_cs {};
-        const auto jpg_size = static_cast<unsigned long>(jpg.GetLimit());
+        const auto jpg_size = static_cast<unsigned long>(jpg.GetReadLimit());
         if (tjDecompressHeader3(handle.get(), jpg.Data(), jpg_size, &width, &height, &sub_sample, &tj_cs) != 0) {
             LFATAL("DecompressJPG: failed to parse header: {}", tjGetErrorStr2(handle.get()));
         }
-        const bool grayscale = !colored || tj_cs == TJCS_GRAY;
-        const int pixel_fmt = grayscale ? TJPF_GRAY : TJPF_RGBA;
-        const uint8_t channels = grayscale ? 1 : 4;
-        ByteBuffer pixels(allocator, static_cast<uint64_t>(width) * height * channels);
-        if (tjDecompress2(handle.get(), jpg.Data(), jpg_size, pixels.Data(), width, 0, height, pixel_fmt, TJFLAG_FASTDCT) != 0) {
+        FixedByteBuffer pixels(jpg.GetAllocator(), static_cast<uint64_t>(width) * height * 4);
+        if (tjDecompress2(handle.get(), jpg.Data(), jpg_size, pixels.Data(), width, 0, height, TJPF_RGBA, TJFLAG_FASTDCT) != 0) {
             LFATAL("DecompressJPG: failed to decompress: {}", tjGetErrorStr2(handle.get()));
         }
         return {
             .width = static_cast<uint32_t>(width),
             .height = static_cast<uint32_t>(height),
-            .channels = channels,
+            .channels = 4,
             .bit_depth = 8,
             .color_space = ColorSpace::REC709,
-            .gamma_curve = colored ? GammaCurve::sRGB : GammaCurve::LINEAR,
+            .gamma_curve = gamma,
             .pixels = std::move(pixels),
         };
     }
 
-    RawPixels DecompressPNG(TLSFAllocator<HeapAllocator>& allocator, ByteBuffer&& png_in, bool colored) {
-        ByteBuffer png_buf(std::move(png_in));
-        if (png_buf.GetLimit() < 8 || png_sig_cmp(png_buf.Data(), 0, 8) != 0) {
+    RawPixels DecompressPNG(FixedByteBuffer&& png_in, GammaCurve gamma) {
+        FixedByteBuffer png_buf(std::move(png_in));
+        if (png_buf.GetReadLimit() < 8 || png_sig_cmp(png_buf.Data(), 0, 8) != 0) {
             LFATAL("DecompressPNG: invalid PNG signature");
         }
         png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -142,10 +145,10 @@ namespace Prism {
         } guard { png, info };
 
         std::vector<png_bytep> row_ptrs;
-        std::optional<ByteBuffer> pixels;
+        std::optional<FixedByteBuffer> pixels;
         if (setjmp(png_jmpbuf(png))) LFATAL("DecompressPNG: libpng decode error");
 
-        PNGPixels reader { png_buf.Data(), static_cast<size_t>(png_buf.GetLimit()), 8 };
+        PNGPixels reader { png_buf.Data(), static_cast<size_t>(png_buf.GetReadLimit()), 8 };
         png_set_read_fn(png, &reader, ReadPngFromMemory);
         png_set_sig_bytes(png, 8);
         png_read_info(png, info);
@@ -154,37 +157,23 @@ namespace Prism {
         const auto height = static_cast<uint32_t>(png_get_image_height(png, info));
         const png_byte color_type = png_get_color_type(png, info);
         const png_byte bit_depth = png_get_bit_depth(png, info);
+        const bool has_trns = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
 
         if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
         if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
-        if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+        if (has_trns) png_set_tRNS_to_alpha(png);
+        if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
 
         const uint8_t out_bit_depth = (bit_depth == 16) ? 16 : 8;
         if (out_bit_depth == 16) png_set_swap(png);
-
-        const bool keep_gray = !colored && color_type == PNG_COLOR_TYPE_GRAY && !png_get_valid(png, info, PNG_INFO_tRNS);
-        uint8_t channels = 4;
-        if (keep_gray) {
-            channels = 1;
-        } else {
-            if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-            if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE) {
-                png_set_filler(png, out_bit_depth == 16 ? 0xFFFF : 0xFF, PNG_FILLER_AFTER);
-            }
-        }
-
-        GammaCurve gamma = colored ? GammaCurve::sRGB : GammaCurve::LINEAR;
-        int intent {};
-        double file_gamma {};
-        if (png_get_sRGB(png, info, &intent)) {
-            gamma = GammaCurve::sRGB;
-        } else if (png_get_gAMA(png, info, &file_gamma)) {
-            gamma = (file_gamma > 0.9 && file_gamma < 1.1) ? GammaCurve::LINEAR : GammaCurve::sRGB;
+        if (!has_trns && (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE)) {
+            png_set_filler(png, out_bit_depth == 16 ? 0xFFFF : 0xFF, PNG_FILLER_AFTER);
         }
 
         png_read_update_info(png, info);
-        const uint64_t row_bytes = static_cast<uint64_t>(width) * channels * (out_bit_depth / 8);
-        pixels.emplace(allocator, row_bytes * height);
+        RUNTIME_ASSERT(png_get_channels(png, info) == 4);
+        const uint64_t row_bytes = static_cast<uint64_t>(width) * 4 * (out_bit_depth / 8);
+        pixels.emplace(png_buf.GetAllocator(), row_bytes * height);
         row_ptrs.resize(height);
         for (uint32_t y = 0; y < height; ++y) row_ptrs[y] = pixels->Data() + static_cast<uint64_t>(y) * row_bytes;
 
@@ -193,7 +182,7 @@ namespace Prism {
         return {
             .width = width,
             .height = height,
-            .channels = channels,
+            .channels = 4,
             .bit_depth = out_bit_depth,
             .color_space = ColorSpace::REC709,
             .gamma_curve = gamma,
@@ -201,22 +190,25 @@ namespace Prism {
         };
     }
 
-    EncodedPixels EncodeBC4(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw) {
-        return CompressBC(allocator, std::move(raw), DXGI_FORMAT_BC4_UNORM, UniDataFormat::BC4_UNORM, false);
+    EncodedPixels EncodeBC4(RawPixels&& raw) {
+        auto& alloc = raw.pixels.GetAllocator();
+        return CompressBC(alloc, std::move(raw), DXGI_FORMAT_BC4_UNORM, UniDataFormat::BC4_UNORM, false);
     }
 
-    EncodedPixels EncodeBC5(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw) {
-        return CompressBC(allocator, std::move(raw), DXGI_FORMAT_BC5_UNORM, UniDataFormat::BC5_UNORM, false);
+    EncodedPixels EncodeBC5(RawPixels&& raw) {
+        auto& alloc = raw.pixels.GetAllocator();
+        return CompressBC(alloc, std::move(raw), DXGI_FORMAT_BC5_UNORM, UniDataFormat::BC5_UNORM, false);
     }
 
-    EncodedPixels EncodeBC7(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw, bool srgb) {
-        const bool use_srgb = srgb && raw.bit_depth == 8;
-        const DXGI_FORMAT dst_fmt = use_srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
-        const UniDataFormat out_fmt = use_srgb ? UniDataFormat::BC7_UNORM_SRGB : UniDataFormat::BC7_UNORM;
-        return CompressBC(allocator, std::move(raw), dst_fmt, out_fmt, use_srgb);
+    EncodedPixels EncodeBC7(RawPixels&& raw) {
+        const bool srgb = raw.gamma_curve == GammaCurve::sRGB;
+        const DXGI_FORMAT dst_fmt = srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+        const UniDataFormat out_fmt = srgb ? UniDataFormat::BC7_UNORM_SRGB : UniDataFormat::BC7_UNORM;
+        auto& alloc = raw.pixels.GetAllocator();
+        return CompressBC(alloc, std::move(raw), dst_fmt, out_fmt, srgb);
     }
 
-    EncodedPixels EncodeRGBA16F(TLSFAllocator<HeapAllocator>& allocator, RawPixels&& raw_in) {
+    EncodedPixels EncodeRGBA16F(RawPixels&& raw_in) {
         RawPixels raw(std::move(raw_in));
         DirectX::ScratchImage base;
         if (FAILED(base.Initialize2D(DXGI_FORMAT_R16G16B16A16_FLOAT, raw.width, raw.height, 1, 1))) {
@@ -233,7 +225,10 @@ namespace Prism {
             const size_t s = i * raw.channels;
             float r = (is16 ? src16[s] : src8[s]) * inv;
             float g = r, b = r, a = 1.0f;
-            if (raw.channels == 4) {
+            if (raw.channels == 2) {
+                g = (is16 ? src16[s + 1] : src8[s + 1]) * inv;
+                b = 0.0f;
+            } else if (raw.channels == 4) {
                 g = (is16 ? src16[s + 1] : src8[s + 1]) * inv;
                 b = (is16 ? src16[s + 2] : src8[s + 2]) * inv;
                 a = (is16 ? src16[s + 3] : src8[s + 3]) * inv;
@@ -254,7 +249,7 @@ namespace Prism {
             result = &mip_chain;
         }
         const size_t out_size = result->GetPixelsSize();
-        ByteBuffer pixels(allocator, out_size);
+        FixedByteBuffer pixels(raw.pixels.GetAllocator(), out_size);
         std::memcpy(pixels.Data(), result->GetPixels(), out_size);
         return {
             .format = UniDataFormat::R16G16B16A16_FLOAT,

@@ -69,7 +69,7 @@ struct GLBAccessor {
         return "UNKNOWN / UNKNOWN";
     }
 
-    ByteBuffer buffer;
+    FixedByteBuffer buffer;
     bool normalized;
     uint32_t count;
     ComponentType component;
@@ -88,44 +88,55 @@ struct GLBImage {
     enum class MimeType {
         JPEG,
         PNG,
-        ILLGAL_TYPE
+        ILLEGAL_TYPE
+    };
+
+    enum Usage : uint8_t {
+        USAGE_NONE = 0,
+        USAGE_BASE_COLOR = 1 << 0,
+        USAGE_EMISSIVE = 1 << 1,
+        USAGE_METALLIC_ROUGHNESS = 1 << 2,
+        USAGE_NORMAL = 1 << 3,
+        USAGE_OCCLUSION = 1 << 4,
+        USAGE_SRGB_MASK = USAGE_BASE_COLOR | USAGE_EMISSIVE,
+        USAGE_LINEAR_MASK = USAGE_METALLIC_ROUGHNESS | USAGE_NORMAL | USAGE_OCCLUSION,
     };
 
     static MimeType ParseMimeType(const std::string& mime) {
         if (mime == "image/jpeg") return MimeType::JPEG;
         if (mime == "image/png") return MimeType::PNG;
         LFATAL("Unsupported Image MimeType {}", mime);
-        return MimeType::ILLGAL_TYPE;
+        return MimeType::ILLEGAL_TYPE;
     }
 
-    ByteBuffer raw_buffer;
-    MimeType type { MimeType::ILLGAL_TYPE };
+    FixedByteBuffer raw_buffer;
+    MimeType type { MimeType::ILLEGAL_TYPE };
+    uint8_t usage { USAGE_NONE };
 };
 
 struct GLBTexture {
-    static SamplerDesc::Filter ParseFilter(uint32_t filter) {
+    static PrismModelSerialize::PrismModelSamplerDesc::Filter ParseFilter(uint32_t filter) {
         switch (filter) {
-            case 9728: return SamplerDesc::Filter::NEAREST;
-            case 9729: return SamplerDesc::Filter::LINEAR;
-            case 9984: return SamplerDesc::Filter::NEAREST_MIPMAP_NEAREST;
-            case 9985: return SamplerDesc::Filter::LINEAR_MIPMAP_NEAREST;
-            case 9986: return SamplerDesc::Filter::NEAREST_MIPMAP_LINEAR;
-            case 9987: return SamplerDesc::Filter::LINEAR_MIPMAP_LINEAR;
+            case 9728: return PrismModelSerialize::PrismModelSamplerDesc::Filter::NEAREST;
+            case 9729: return PrismModelSerialize::PrismModelSamplerDesc::Filter::LINEAR;
+            case 9984: return PrismModelSerialize::PrismModelSamplerDesc::Filter::NEAREST_MIPMAP_NEAREST;
+            case 9985: return PrismModelSerialize::PrismModelSamplerDesc::Filter::LINEAR_MIPMAP_NEAREST;
+            case 9986: return PrismModelSerialize::PrismModelSamplerDesc::Filter::NEAREST_MIPMAP_LINEAR;
+            case 9987: return PrismModelSerialize::PrismModelSamplerDesc::Filter::LINEAR_MIPMAP_LINEAR;
             default: LFATAL("Unrecognized Sampler Filter: {}", filter);
         }
-        return SamplerDesc::Filter::FILTER_SIZE;
+        return PrismModelSerialize::PrismModelSamplerDesc::Filter::FILTER_SIZE;
     }
 
-    static SamplerDesc::Wrap ParseWrap(uint32_t wrap) {
+    static PrismModelSerialize::PrismModelSamplerDesc::Wrap ParseWrap(uint32_t wrap) {
         switch (wrap) {
-            case 33071: return SamplerDesc::Wrap::CLAMP_TO_EDGE;
-            case 33648: return SamplerDesc::Wrap::MIRRORED_REPEAT;
-            case 10497: return SamplerDesc::Wrap::REPEAT;
+            case 33071: return PrismModelSerialize::PrismModelSamplerDesc::Wrap::CLAMP_TO_EDGE;
+            case 33648: return PrismModelSerialize::PrismModelSamplerDesc::Wrap::MIRRORED_REPEAT;
+            case 10497: return PrismModelSerialize::PrismModelSamplerDesc::Wrap::REPEAT;
             default: LFATAL("Unrecognized Sampler Wrap: {}", wrap);
         }
-        return SamplerDesc::Wrap::WRAP_SIZE;
+        return PrismModelSerialize::PrismModelSamplerDesc::Wrap::WRAP_SIZE;
     }
-
 
     uint32_t image { 0 };
     uint32_t sampler { 0 };
@@ -155,16 +166,19 @@ struct GLBMesh {
 
         Topology topology { Topology::TRIANGLES };
         int32_t material { -1 };
-        lazy<ByteBuffer> position;
-        lazy<ByteBuffer> normal;
-        lazy<ByteBuffer> tangent;
-        lazy<ByteBuffer> uv0;
-        lazy<ByteBuffer> uv1;
-        lazy<ByteBuffer> color0;
-        lazy<ByteBuffer> index;
-        lazy<ByteBuffer> color1;
-        lazy<ByteBuffer> uv2;
-        lazy<ByteBuffer> uv3;
+        lazy<FixedByteBuffer> position;
+        lazy<FixedByteBuffer> normal;
+        lazy<FixedByteBuffer> tangent;
+        lazy<FixedByteBuffer> uv0;
+        lazy<FixedByteBuffer> uv1;
+        lazy<FixedByteBuffer> color0;
+        lazy<FixedByteBuffer> index;
+        lazy<FixedByteBuffer> color1;
+        lazy<FixedByteBuffer> uv2;
+        lazy<FixedByteBuffer> uv3;
+        PrimitiveDesc desc {};
+        uint32_t indices_offset {};
+        uint32_t indices_count {};
     };
 
     std::vector<GLBPrimitive> primitives;
@@ -182,12 +196,14 @@ struct GLBInstance {
         GLBMesh* mesh;
     };
     std::vector<Mesh> meshes;
+    std::string name;
 };
 
 struct GLBContext {
     std::string path;
-    TLSFAllocator<HeapAllocator>& allocator;
-    ByteBufferArrayView<uint8_t> bin_view;
+    std::string export_name;
+    BufferAllocator& allocator;
+    ByteBufferArrayView<const uint8_t> bin_view;
     std::vector<GLBBufferView> buffer_views;
     std::vector<GLBAccessor> accessors;
     std::vector<GLBNode> nodes;
@@ -195,28 +211,8 @@ struct GLBContext {
     std::vector<GLBMesh> meshes;
     std::vector<GLBImage> images;
     std::vector<GLBTexture> textures;
-    std::vector<SamplerDesc> sampler_descs;
+    std::vector<PrismModelSerialize::PrismModelSamplerDesc> sampler_descs;
     std::vector<MaterialDesc> material_descs;
-};
-
-struct PMContext {
-    TLSFAllocator<HeapAllocator>& allocator;
-    struct Mesh {
-        std::vector<ByteBuffer> position;
-        std::vector<ByteBuffer> indices;
-        std::vector<ByteBuffer> uv0;
-        std::vector<ByteBuffer> uv1;
-        std::vector<ByteBuffer> normal;
-        std::vector<ByteBuffer> tangent;
-        std::vector<ByteBuffer> color0;
-        std::vector<ByteBuffer> uv2;
-        std::vector<ByteBuffer> uv3;
-        std::vector<ByteBuffer> color1;
-    } mesh;
-    std::vector<EncodedPixels> textures;
-    std::vector<PrimitiveDesc> primitive_desc;
-    std::vector<SamplerDesc> sampler_desc;
-    std::vector<MaterialDesc> material_desc;
 };
 
 std::string ParseName(const json& obj, const std::string& name_key) {
@@ -234,6 +230,7 @@ void ParseAccessors(const json& accessors, GLBContext& context);
 void ParseTextures(const json& root, GLBContext& context);
 void ParseMeshes(const json& meshes, GLBContext& context);
 void ParseMaterials(const json& materials, GLBContext& context);
+void BuildPM(GLBContext& context, const std::string& output_path);
 
 int main(int argc, char** argv) {
     microtrace::common_output_trait_with_console_and_file::configure(-1, _fileno(stdout));
@@ -241,46 +238,50 @@ int main(int argc, char** argv) {
     const char* input_path;
     const char* output_path;
     std::string default_texture_path;
+    std::string model_name;
     param_resolver.BindResolveTarget(input_path, "--input", true, "Usage: --input /path/to/input/file.glb");
     param_resolver.BindResolveTarget(output_path, "--output", true, "Usage: --output /path/to/output/file.pm");
     param_resolver.BindResolveTarget(default_texture_path, "--default-texture", true, "Usage: --default-texture /path/to/default/texture.jpg or .png");
+    param_resolver.BindResolveTarget(model_name, "--export-name", true, "Usage: --export-name model_name (max 32 bytes)");
     param_resolver.Resolve();
+    RUNTIME_ASSERT(model_name.size() <= 32);
     std::ifstream input(input_path, std::ios::in | std::ios::binary);
     std::ofstream output(output_path, std::ios::out | std::ios::binary);
     std::ifstream default_tex(default_texture_path, std::ios::in | std::ios::binary);
     RUNTIME_ASSERT(input.good());
     RUNTIME_ASSERT(output.good());
     RUNTIME_ASSERT(default_tex.good());
-    TLSFAllocator<HeapAllocator> allocator(TLSFAllocatorProfile{ .Total = 128 * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
+    TLSFAllocator<HeapAllocator> tlsf_allocator(TLSFAllocatorProfile{ .Total = 128 * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
+    BufferAllocatorAdapter allocator(tlsf_allocator);
     auto opbuffer = ReadFileIntoBuffer(allocator, input_path);
     RUNTIME_ASSERT(opbuffer.has_value());
-    ByteBuffer& buffer = opbuffer.value();
-    ByteBufferInputStreamView buffer_istream(buffer);
+    FixedByteBuffer& buffer = opbuffer.value();
+    ByteBufferInputStream buffer_istream(buffer, 0, input_path);
     GLBHeader header;
-    if (!buffer_istream.Fetch(header) || header.magic != 0x46546C67 || header.version != 0x02 || header.length > buffer.GetLimit()) {
+    if (!buffer_istream.TryFetch(header) || header.magic != 0x46546C67 || header.version != 0x02 || header.length > buffer.GetReadLimit()) {
         LFATAL("Cannot parse GLB model {}: file is illegal", input_path);
     }
     ChunkHeader json_header;
-    if (!buffer_istream.Fetch(json_header) || json_header.magic != 0x4E4F534A || json_header.length > header.length - buffer_istream.ReadPosition()) {
+    if (!buffer_istream.TryFetch(json_header) || json_header.magic != 0x4E4F534A || json_header.length > header.length - buffer_istream.ReadPosition()) {
         LFATAL("Cannot parse GLB model {}: first chunk must be json chunk", input_path);
     }
-    std::string_view json_view(reinterpret_cast<const char *>(&buffer_istream.AtRead()), json_header.length);
-    buffer_istream.ReadPosition() += json_header.length;
+    std::string_view json_view(reinterpret_cast<const char*>(buffer_istream.CurrentData()), json_header.length);
+    buffer_istream.Skip(json_header.length);
     uint64_t bin_offset = buffer_istream.ReadPosition();
-    uint64_t bin_limit = bin_offset;
+    uint64_t bin_length = 0;
     if (buffer_istream.ReadPosition() < header.length) {
         ChunkHeader bin_header;
-        if (!buffer_istream.Fetch(bin_header) || bin_header.magic != 0x004E4942 || bin_header.length > header.length - buffer_istream.ReadPosition()) {
+        if (!buffer_istream.TryFetch(bin_header) || bin_header.magic != 0x004E4942 || bin_header.length > header.length - buffer_istream.ReadPosition()) {
             LFATAL("Cannot parse GLB model {}: second chunk must be bin chunk", input_path);
         }
         bin_offset = buffer_istream.ReadPosition();
-        bin_limit = bin_offset + bin_header.length;
+        bin_length = bin_header.length;
     }
-    GLBContext context { .path = input_path, .allocator = allocator, .bin_view = ByteBufferArrayView<uint8_t> { buffer, bin_offset, bin_limit } };
+    GLBContext context { .path = input_path, .export_name = model_name, .allocator = allocator, .bin_view = ByteBufferArrayView<const uint8_t> { buffer, bin_offset, bin_length } };
     auto default_tex_opt = ReadFileIntoBuffer(allocator, default_texture_path);
     RUNTIME_ASSERT(default_tex_opt.has_value());
     auto default_tex_img = std::move(default_tex_opt.value());
-    auto default_tex_mime = GLBImage::MimeType::ILLGAL_TYPE;
+    auto default_tex_mime = GLBImage::MimeType::ILLEGAL_TYPE;
     if (default_texture_path.ends_with(".jpg") || default_texture_path.ends_with(".jpeg")) {
         default_tex_mime = GLBImage::MimeType::JPEG;
     } else if (default_texture_path.ends_with(".png")) {
@@ -288,7 +289,7 @@ int main(int argc, char** argv) {
     } else {
         LFATAL("Unsupported default texture file format: {}", default_texture_path);
     }
-    context.images.emplace_back(std::move(default_tex_img), default_tex_mime);
+    context.images.emplace_back(std::move(default_tex_img), default_tex_mime, GLBImage::USAGE_BASE_COLOR);
     const json json = json::parse(json_view);
     RUNTIME_ASSERT(json.is_object());
     ParseBufferViews(json, context);
@@ -313,7 +314,207 @@ int main(int argc, char** argv) {
         RUNTIME_ASSERT(json["scenes"].is_array());
         ParseScenes(json["scenes"], context);
     }
-    
+    BuildPM(context, output_path);
+}
+
+std::tuple<FixedByteBuffer, std::vector<PrismModelSerialize::PrismModelImageDesc>> BuildPMImages(GLBContext& context, PrismModelSerialize::PrismModelDesc& desc) {
+    lazy<FixedByteBuffer> image_buffer;
+    std::vector<PrismModelSerialize::PrismModelImageDesc> image_descs;
+    {
+        std::vector<FixedByteBuffer> image_buffers;
+        uint32_t image_offset {};
+        auto save_encoded = [&](EncodedPixels&& pixels_rref) {
+            auto pixels = std::move(pixels_rref);
+            PrismModelSerialize::PrismModelImageDesc desc {
+                .format = pixels.format,
+                .mip_count = pixels.mip_count,
+                .width = pixels.width,
+                .height = pixels.height,
+                .length = static_cast<uint32_t>(pixels.pixels.GetWriteLimit()),
+                .offset = image_offset
+            };
+            image_descs.push_back(desc);
+            image_offset += static_cast<uint32_t>(pixels.pixels.GetReadLimit());
+            image_buffers.emplace_back(std::move(pixels.pixels));
+        };
+        for (uint64_t i = 0; i < context.images.size(); ++i) {
+            auto& img = context.images[i];
+            const bool has_srgb = (img.usage & GLBImage::USAGE_SRGB_MASK) != 0;
+            const bool has_linear = (img.usage & GLBImage::USAGE_LINEAR_MASK) != 0;
+            if (has_srgb && has_linear) {
+                LFATAL("Image #{} in model {} is shared between sRGB and linear material slots (usage=0x{:02X})", i, context.path, img.usage);
+            }
+            const GammaCurve gamma = has_linear ? GammaCurve::LINEAR : GammaCurve::sRGB;
+            if (img.type != GLBImage::MimeType::JPEG && img.type != GLBImage::MimeType::PNG) {
+                LFATAL("Unsupported image mime type {}", static_cast<uint32_t>(img.type));
+            }
+            LDEBUG("Processing image {} / {}", i, context.images.size() - 1);
+            RawPixels pixels = (img.type == GLBImage::MimeType::JPEG)
+                ? DecompressJPG(std::move(img.raw_buffer), gamma)
+                : DecompressPNG(std::move(img.raw_buffer), gamma);
+            LDEBUG("\tFinished decompressing image {}", i);
+            if (img.usage == GLBImage::USAGE_OCCLUSION) {
+                save_encoded(EncodeBC4(std::move(pixels)));
+                LDEBUG("\tFinished encode BC4 image {}", i);
+            }
+            else if (img.usage == GLBImage::USAGE_NORMAL) {
+                save_encoded(EncodeBC5(std::move(pixels)));
+                LDEBUG("\tFinished encode BC5 image {}", i);
+            }
+            else {
+                save_encoded(EncodeBC7(std::move(pixels)));
+                LDEBUG("\tFinished encode BC7 image {}", i);
+            }
+        }
+        image_buffer.construct(context.allocator, image_offset, 0);
+        ByteBufferOutputStream image_write_view(image_buffer.get());
+        for (auto& b : image_buffers) {
+            image_write_view.Append(b.Data(), b.GetReadLimit());
+        }
+    }
+    desc.image_desc_count = context.images.size();
+    return { std::move(image_buffer.take()), std::move(image_descs) };
+}
+
+std::tuple<FixedByteBuffer, FixedByteBuffer, std::vector<PrismModelSerialize::PrismModelPrimitiveDesc>, std::vector<PrismModelSerialize::PrismModelInstanceDesc>> BuildPMVertexAndIndex(GLBContext& context, PrismModelSerialize::PrismModelDesc& desc) {
+    lazy<FixedByteBuffer> index_buffer;
+    lazy<FixedByteBuffer> vertex_buffer;
+    std::vector<PrismModelSerialize::PrismModelPrimitiveDesc> primitives;
+    std::vector<PrismModelSerialize::PrismModelInstanceDesc> instances;
+    {
+        std::vector<FixedByteBuffer> index_buffers; uint32_t index_offset {};
+        std::vector<FixedByteBuffer> position_buffers; uint32_t position_offset {};
+        std::vector<FixedByteBuffer> normal_buffers; uint32_t normal_offset {};
+        std::vector<FixedByteBuffer> tangent_buffers; uint32_t tangent_offset {};
+        std::vector<FixedByteBuffer> uv0_buffers; uint32_t uv0_offset {};
+        std::vector<FixedByteBuffer> uv1_buffers; uint32_t uv1_offset {};
+        std::vector<FixedByteBuffer> color0_buffers; uint32_t color0_offset {};
+        std::vector<FixedByteBuffer> color1_buffers; uint32_t color1_offset {};
+        std::vector<FixedByteBuffer> uv2_buffers; uint32_t uv2_offset {};
+        std::vector<FixedByteBuffer> uv3_buffers; uint32_t uv3_offset {};
+        auto append = [](lazy<FixedByteBuffer>& attr, std::vector<FixedByteBuffer>& buffers, uint32_t& group_offset, uint32_t& desc_offset) {
+            if (!attr.available()) { desc_offset = kInvalidOffset; return; }
+            desc_offset = group_offset;
+            group_offset += static_cast<uint32_t>(attr->GetReadLimit());
+            buffers.push_back(attr.take());
+        };
+        for (uint64_t i = 0; i < context.meshes.size(); ++i) {
+            for (uint64_t j = 0; j < context.meshes[i].primitives.size(); ++j) {
+                auto& primitive = context.meshes[i].primitives[j];
+                append(primitive.position, position_buffers, position_offset, primitive.desc.pos_offset);
+                append(primitive.normal, normal_buffers, normal_offset, primitive.desc.normal_offset);
+                append(primitive.tangent, tangent_buffers, tangent_offset, primitive.desc.tangent_offset);
+                append(primitive.uv0, uv0_buffers, uv0_offset, primitive.desc.uv0_offset);
+                append(primitive.uv1, uv1_buffers, uv1_offset, primitive.desc.uv1_offset);
+                append(primitive.color0, color0_buffers, color0_offset, primitive.desc.color0_offset);
+                append(primitive.color1, color1_buffers, color1_offset, primitive.desc.color1_offset);
+                append(primitive.uv2, uv2_buffers, uv2_offset, primitive.desc.uv2_offset);
+                append(primitive.uv3, uv3_buffers, uv3_offset, primitive.desc.uv3_offset);
+                primitive.indices_count = primitive.index.get().GetReadLimit() / sizeof(uint32_t);
+                append(primitive.index, index_buffers, index_offset, primitive.indices_offset);
+            }
+        }
+        const uint64_t normal_base = position_offset;
+        const uint64_t tangent_base = normal_base + normal_offset;
+        const uint64_t uv0_base = tangent_base + tangent_offset;
+        const uint64_t uv1_base = uv0_base + uv0_offset;
+        const uint64_t color0_base = uv1_base + uv1_offset;
+        const uint64_t color1_base = color0_base + color0_offset;
+        const uint64_t uv2_base = color1_base + color1_offset;
+        const uint64_t uv3_base = uv2_base + uv2_offset;
+        const uint64_t total = uv3_base + uv3_offset;
+        RUNTIME_ASSERT(total < kInvalidOffset);
+        vertex_buffer.construct(context.allocator, total, 0);
+        ByteBufferOutputStream stream(vertex_buffer.get());
+        for (auto* group : { &position_buffers, &normal_buffers, &tangent_buffers, &uv0_buffers, &uv1_buffers, &color0_buffers, &color1_buffers, &uv2_buffers, &uv3_buffers }) {
+            for (auto& buffer : *group) stream.Append(buffer.Data(), buffer.GetReadLimit());
+        }
+        RUNTIME_ASSERT(index_offset < kInvalidOffset);
+        index_buffer.construct(context.allocator, index_offset, 0);
+        ByteBufferOutputStream index_stream(index_buffer.get());
+        for (auto& buffer : index_buffers) index_stream.Append(buffer.Data(), buffer.GetReadLimit());
+        auto rebase = [](uint32_t& desc_offset, uint64_t base) {
+            if (desc_offset != kInvalidOffset) desc_offset = static_cast<uint32_t>(desc_offset + base);
+        };
+        for (uint64_t i = 0; i < context.meshes.size(); ++i) {
+            for (uint64_t j = 0; j < context.meshes[i].primitives.size(); ++j) {
+                auto& desc = context.meshes[i].primitives[j].desc;
+                rebase(desc.normal_offset, normal_base);
+                rebase(desc.tangent_offset, tangent_base);
+                rebase(desc.uv0_offset, uv0_base);
+                rebase(desc.uv1_offset, uv1_base);
+                rebase(desc.color0_offset, color0_base);
+                rebase(desc.color1_offset, color1_base);
+                rebase(desc.uv2_offset, uv2_base);
+                rebase(desc.uv3_offset, uv3_base);
+            }
+        }
+        for (uint64_t i = 0; i < context.instances.size(); ++i) {
+            for (uint64_t j = 0; j < context.instances[i].meshes.size(); ++j) {
+                for (uint64_t k = 0; k < context.instances[i].meshes[j].mesh->primitives.size(); ++k) {
+                    primitives.push_back({
+                        .primitive_desc = context.instances[i].meshes[j].mesh->primitives[k].desc,
+                        .indices_offset = context.instances[i].meshes[j].mesh->primitives[k].indices_offset,
+                        .indices_count = context.instances[i].meshes[j].mesh->primitives[k].indices_count,
+                        .transform = context.instances[i].meshes[j].trs
+                    });
+                }
+            }
+            instances.emplace_back(GenerateUID(), static_cast<uint32_t>(context.instances[i].meshes.size()));
+        }
+    }
+    desc.drawable_primitive_count = primitives.size();
+    desc.drawable_instance_count = instances.size();
+    return { std::move(vertex_buffer.take()), std::move(index_buffer.take()), std::move(primitives), std::move(instances) };
+}
+
+std::vector<PrismModelSerialize::PrismModelSamplerDesc> BuildPMSamplers(GLBContext& context, PrismModelSerialize::PrismModelDesc& desc) {
+    desc.sampler_desc_count = context.sampler_descs.size();
+    return std::move(context.sampler_descs);
+}
+
+std::vector<MaterialDesc> BuildPMMaterials(GLBContext& context, PrismModelSerialize::PrismModelDesc& desc) {
+    desc.material_desc_count = context.material_descs.size();
+    return std::move(context.material_descs);
+}
+
+void BuildPM(GLBContext& context, const std::string& output_path) {
+    LDEBUG("Begin to build Prism Model '{}'", output_path);
+    PrismModelSerialize::PrismModelDesc desc {};
+    desc.version = 1;
+    memcpy(desc.name, &context.export_name[0], context.export_name.size());
+    auto [vertex_buffer, index_buffer, primitives, instances] = BuildPMVertexAndIndex(context, desc);
+    auto [image_buffer, image_desc] = BuildPMImages(context, desc);
+    auto samplers = BuildPMSamplers(context, desc);
+    auto materials = BuildPMMaterials(context, desc);
+    FlexibleByteBuffer model_buffer(context.allocator, 32 * 1024 * 1024);
+    ByteBufferOutputStream model_view(model_buffer, 0, output_path);
+    model_view.Append(desc);
+    for (auto& image : image_desc) model_view.Append(image);
+    for (auto& sampler : samplers) model_view.Append(sampler);
+    for (auto& material : materials) model_view.Append(material);
+    for (auto& primitive : primitives) model_view.Append(primitive);
+    for (auto& instance : instances) model_view.Append(instance);
+    LDEBUG("Finished Prism Model Description building");
+    auto aggregation = [](FixedByteBuffer&& src, ByteBufferOutputStream& dst) -> std::tuple<uint32_t, uint32_t> {
+        auto moved = std::move(src);
+        auto off = static_cast<uint32_t>(dst.WritePosition());
+        auto len = static_cast<uint32_t>(moved.GetReadLimit());
+        dst.Append(moved.Data(), moved.GetReadLimit());
+        return { off, len };
+    };
+    auto [image_off, image_len] = aggregation(std::move(image_buffer), model_view);
+    auto [vb_off, vb_len] = aggregation(std::move(vertex_buffer), model_view);
+    auto [ib_off, ib_len] = aggregation(std::move(index_buffer), model_view);
+    FixedByteBuffer frozen_model = std::move(model_buffer).Freeze();
+    ByteBufferStructuredView<PrismModelSerialize::PrismModelDesc> p_desc(frozen_model, 0);
+    p_desc->image_buffer_offset = image_off;
+    p_desc->image_buffer_length = image_len;
+    p_desc->vertex_buffer_offset = vb_off;
+    p_desc->vertex_buffer_length = vb_len;
+    p_desc->index_buffer_offset = ib_off;
+    p_desc->index_buffer_length = ib_len;
+    WriteBufferIntoFile(frozen_model, output_path);
 }
 
 void ParseBufferViews(const json& root, GLBContext& context) {
@@ -369,9 +570,9 @@ void ParseAccessors(const json& accessors, GLBContext& context) {
             RUNTIME_ASSERT(accessor["byteOffset"].is_number_unsigned());
             byte_offset = accessor["byteOffset"];
         }
-        ByteBuffer buffer(context.allocator, static_cast<uint64_t>(count) * elem_size);
-        memset(buffer.Data(), 0, buffer.GetLimit());
-        ByteBufferArrayView<uint8_t> view(buffer, 0, buffer.GetLimit());
+        FixedByteBuffer buffer(context.allocator, static_cast<uint64_t>(count) * elem_size);
+        buffer.Zero();
+        ByteBufferArrayView<uint8_t> view(buffer);
         if (accessor.contains("bufferView")) {
             RUNTIME_ASSERT(accessor["bufferView"].is_number_unsigned() && accessor["bufferView"].get<uint64_t>() < context.buffer_views.size());
             const auto& buffer_view = context.buffer_views[accessor["bufferView"].get<uint64_t>()];
@@ -553,10 +754,10 @@ void ParseScenes(const json& scenes, GLBContext& context) {
 }
 
 template<typename T>
-ByteBuffer NormalizeUV(ByteBuffer& origin) {
-    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
-    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
-    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+FixedByteBuffer NormalizeUV(const FixedByteBuffer& origin) {
+    ByteBufferArrayView<const T> acc_view(origin);
+    FixedByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
+    ByteBufferArrayView<float> fp_view(fpbuffer);
     for (uint64_t e = 0; e < acc_view.GetLength(); ++e) {
         fp_view[e] = static_cast<float>(acc_view[e]) / static_cast<float>(std::numeric_limits<T>::max());
     }
@@ -569,10 +770,10 @@ ByteBuffer NormalizeUV(ByteBuffer& origin) {
 }
 
 template<typename T>
-ByteBuffer NormalizeColor3(ByteBuffer& origin) {
-    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
-    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * 4 * (acc_view.GetLength() / 3));
-    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+FixedByteBuffer NormalizeColor3(const FixedByteBuffer& origin) {
+    ByteBufferArrayView<const T> acc_view(origin);
+    FixedByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * 4 * (acc_view.GetLength() / 3));
+    ByteBufferArrayView<float> fp_view(fpbuffer);
     constexpr float scale = std::is_floating_point_v<T> ? 1.0f : (1.0f / static_cast<float>(std::numeric_limits<T>::max()));
     for (uint64_t e = 0; e < acc_view.GetLength() / 3; ++e) {
         fp_view[e * 4 + 0] = static_cast<float>(acc_view[e * 3 + 0]) * scale;
@@ -591,10 +792,10 @@ ByteBuffer NormalizeColor3(ByteBuffer& origin) {
 }
 
 template<typename T>
-ByteBuffer NormalizeColor4(ByteBuffer& origin) {
-    ByteBufferArrayView<T> acc_view(origin, 0, origin.GetLimit());
-    ByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
-    ByteBufferArrayView<float> fp_view(fpbuffer, 0, fpbuffer.GetLimit());
+FixedByteBuffer NormalizeColor4(const FixedByteBuffer& origin) {
+    ByteBufferArrayView<const T> acc_view(origin);
+    FixedByteBuffer fpbuffer(origin.GetAllocator(), sizeof(float) * acc_view.GetLength());
+    ByteBufferArrayView<float> fp_view(fpbuffer);
     for (uint64_t e = 0; e < acc_view.GetLength() / 4; ++e) {
         fp_view[e * 4 + 0] = static_cast<float>(acc_view[e * 4 + 0]) / static_cast<float>(std::numeric_limits<T>::max());
         fp_view[e * 4 + 1] = static_cast<float>(acc_view[e * 4 + 1]) / static_cast<float>(std::numeric_limits<T>::max());
@@ -611,13 +812,13 @@ ByteBuffer NormalizeColor4(ByteBuffer& origin) {
 
 void ParseMeshes(const json& meshes, GLBContext& context) {
     context.meshes.resize(meshes.size());
-    auto place_normalized_uv = [&](GLBAccessor& accessor, lazy<ByteBuffer>& target) {
+    auto place_normalized_uv = [&](GLBAccessor& accessor, lazy<FixedByteBuffer>& target) {
         RUNTIME_ASSERT(!target.available());
         RUNTIME_ASSERT(accessor.type == "VEC2");
         RUNTIME_ASSERT(accessor.component == GLBAccessor::ComponentType::FLOAT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE);
         if (accessor.component == GLBAccessor::ComponentType::FLOAT) {
             RUNTIME_ASSERT(!accessor.normalized);
-            target.construct(accessor.buffer);
+            target.construct(accessor.buffer.Clone());
         } else {
             RUNTIME_ASSERT(accessor.normalized);
             if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
@@ -627,14 +828,14 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
             }
         }
     };
-    auto place_normalized_color = [&](GLBAccessor& accessor, lazy<ByteBuffer>& target) {
+    auto place_normalized_color = [&](GLBAccessor& accessor, lazy<FixedByteBuffer>& target) {
         RUNTIME_ASSERT(!target.available());
         RUNTIME_ASSERT(accessor.type == "VEC3" || accessor.type == "VEC4");
         RUNTIME_ASSERT(accessor.component == GLBAccessor::ComponentType::FLOAT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE);
         if (accessor.component == GLBAccessor::ComponentType::FLOAT) {
             RUNTIME_ASSERT(!accessor.normalized);
             if (accessor.type == "VEC3") target.construct(NormalizeColor3<float>(accessor.buffer));
-            else target.construct(accessor.buffer);
+            else target.construct(accessor.buffer.Clone());
         } else {
             RUNTIME_ASSERT(accessor.normalized);
             if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
@@ -661,19 +862,19 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                 auto& accessor = context.accessors[primitive["indices"].get<uint64_t>()];
                 RUNTIME_ASSERT(!accessor.normalized && accessor.type == "SCALAR" && (accessor.component == GLBAccessor::ComponentType::UNSIGNED_INT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT || accessor.component == GLBAccessor::ComponentType::UNSIGNED_BYTE));
                 if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_INT) {
-                    context.meshes[i].primitives[p].index.construct(accessor.buffer);
+                    context.meshes[i].primitives[p].index.construct(accessor.buffer.Clone());
                 } else if (accessor.component == GLBAccessor::ComponentType::UNSIGNED_SHORT) {
-                    ByteBufferArrayView<uint16_t> u16_view(accessor.buffer, 0, accessor.buffer.GetLimit());
-                    ByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u16_view.GetLength());
-                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer, 0, u32_buffer.GetLimit());
+                    ByteBufferArrayView<const uint16_t> u16_view(accessor.buffer);
+                    FixedByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u16_view.GetLength());
+                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer);
                     for (uint64_t e = 0; e < u16_view.GetLength(); ++e) {
                         u32_view[e] = u16_view[e];
                     }
                     context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
                 } else {
-                    ByteBufferArrayView<uint8_t> u8_view(accessor.buffer, 0, accessor.buffer.GetLimit());
-                    ByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u8_view.GetLength());
-                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer, 0, u32_buffer.GetLimit());
+                    ByteBufferArrayView<const uint8_t> u8_view(accessor.buffer);
+                    FixedByteBuffer u32_buffer(accessor.buffer.GetAllocator(), sizeof(uint32_t) * u8_view.GetLength());
+                    ByteBufferArrayView<uint32_t> u32_view(u32_buffer);
                     for (uint64_t e = 0; e < u8_view.GetLength(); ++e) {
                         u32_view[e] = u8_view[e];
                     }
@@ -698,15 +899,15 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                 if (key == "POSITION") {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].position.available());
                     RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
-                    context.meshes[i].primitives[p].position.construct(accessor.buffer);
+                    context.meshes[i].primitives[p].position.construct(accessor.buffer.Clone());
                 } else if (key == "NORMAL") {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].normal.available());
                     RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
-                    context.meshes[i].primitives[p].normal.construct(accessor.buffer);
+                    context.meshes[i].primitives[p].normal.construct(accessor.buffer.Clone());
                 } else if (key == "TANGENT") {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].tangent.available());
                     RUNTIME_ASSERT(accessor.type == "VEC4" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
-                    context.meshes[i].primitives[p].tangent.construct(accessor.buffer);
+                    context.meshes[i].primitives[p].tangent.construct(accessor.buffer.Clone());
                 } else if (key == "TEXCOORD_0") {
                     place_normalized_uv(accessor, context.meshes[i].primitives[p].uv0);
                 } else if (key == "TEXCOORD_1") {
@@ -728,6 +929,13 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                 LDEBUG("\t\tType: {} | Component: {}", accessor.type, GLBAccessor::ParseComponentTypeToString(accessor.component));
             }
             RUNTIME_ASSERT(context.meshes[i].primitives[p].position.available());
+            if (!context.meshes[i].primitives[p].index.available()) {
+                LDEBUG("\tGenerating sequential indices ({} vertices)", expected_vertex_count);
+                FixedByteBuffer u32_buffer(context.allocator, sizeof(uint32_t) * expected_vertex_count);
+                ByteBufferArrayView<uint32_t> u32_view(u32_buffer);
+                for (uint32_t e = 0; e < expected_vertex_count; ++e) u32_view[e] = e;
+                context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
+            }
         }
     }
 }
@@ -740,11 +948,11 @@ void ParseTextures(const json& root, GLBContext& context) {
         }
         return std::nullopt;
     };
-    SamplerDesc default_sampler {
-        .mag = SamplerDesc::Filter::LINEAR,
-        .min = SamplerDesc::Filter::LINEAR,
-        .wrap_s = SamplerDesc::Wrap::REPEAT,
-        .wrap_t = SamplerDesc::Wrap::REPEAT
+    PrismModelSerialize::PrismModelSamplerDesc default_sampler {
+        .mag = PrismModelSerialize::PrismModelSamplerDesc::Filter::LINEAR,
+        .min = PrismModelSerialize::PrismModelSamplerDesc::Filter::LINEAR,
+        .wrap_s = PrismModelSerialize::PrismModelSamplerDesc::Wrap::REPEAT,
+        .wrap_t = PrismModelSerialize::PrismModelSamplerDesc::Wrap::REPEAT
     };
     context.sampler_descs.push_back(default_sampler);
     if (root.contains("images")) {
@@ -759,7 +967,7 @@ void ParseTextures(const json& root, GLBContext& context) {
             const auto& view = context.buffer_views[image["bufferView"].get<uint64_t>()];
             RUNTIME_ASSERT(view.stride == 0);
             auto mime = GLBImage::ParseMimeType(image["mimeType"]);
-            ByteBuffer raw_buffer(context.allocator, view.length);
+            FixedByteBuffer raw_buffer(context.allocator, view.length);
             memcpy(raw_buffer.Data(), &context.bin_view[view.offset], view.length);
             context.images.emplace_back(std::move(raw_buffer), mime);
         }
@@ -770,12 +978,12 @@ void ParseTextures(const json& root, GLBContext& context) {
         for (uint64_t i = 0; i < samplers.size(); ++i) {
             const auto& sampler = samplers[i];
             RUNTIME_ASSERT(sampler.is_object());
-            SamplerDesc desc = default_sampler;
-            auto parse_filter = [&](const std::string& field, SamplerDesc::Filter& ft) {
+            PrismModelSerialize::PrismModelSamplerDesc desc = default_sampler;
+            auto parse_filter = [&](const std::string& field, PrismModelSerialize::PrismModelSamplerDesc::Filter& ft) {
                 auto opt = verify_sampler_field(sampler, field);
                 if (opt) ft = GLBTexture::ParseFilter(opt.value());
             };
-            auto parse_wrap = [&](const std::string& field, SamplerDesc::Wrap& wr) {
+            auto parse_wrap = [&](const std::string& field, PrismModelSerialize::PrismModelSamplerDesc::Wrap& wr) {
                 auto opt = verify_sampler_field(sampler, field);
                 if (opt) wr = GLBTexture::ParseWrap(opt.value());
             };
@@ -808,15 +1016,16 @@ void ParseTextures(const json& root, GLBContext& context) {
 void ParseMaterials(const json& materials, GLBContext& context) {
     context.material_descs.resize(materials.size());
     auto parse_tex_info = [](const json& upper, const std::string& key, GLBContext& context,
-                auto& dst_index, auto& dst_texcoord_index, auto& dst_sampler_index) {
+                auto& dst_index, auto& dst_texcoord_index, auto& dst_sampler_index, uint8_t usage) {
         if (upper.contains(key)) {
             RUNTIME_ASSERT(upper[key].is_object());
             const auto& tex_info = upper[key];
             RUNTIME_ASSERT(tex_info.contains("index") && tex_info["index"].is_number_unsigned() && tex_info["index"].get<uint64_t>() < context.textures.size());
             const auto& glb_tex = context.textures[tex_info["index"].get<uint64_t>()];
             RUNTIME_ASSERT(glb_tex.image < context.images.size() && glb_tex.sampler < context.sampler_descs.size());
-            dst_index = static_cast<int32_t>(glb_tex.image);
-            dst_sampler_index = static_cast<int32_t>(glb_tex.sampler);
+            dst_index = glb_tex.image;
+            dst_sampler_index = glb_tex.sampler;
+            if (dst_index != 0) context.images[dst_index].usage |= usage;
             if (tex_info.contains("texCoord")) {
                 RUNTIME_ASSERT(tex_info["texCoord"].is_number_unsigned());
                 dst_texcoord_index = tex_info["texCoord"].get<uint32_t>();
@@ -839,14 +1048,16 @@ void ParseMaterials(const json& materials, GLBContext& context) {
                 }
             }
             parse_tex_info(pbr, "baseColorTexture", context,
-                material_desc.base_color_texture_index,
+                material_desc.base_color_image_index,
                 material_desc.base_color_texcoord_index,
-                material_desc.base_color_texture_sampler_index
+                material_desc.base_color_image_sampler_index,
+                GLBImage::USAGE_BASE_COLOR
             );
             parse_tex_info(pbr, "metallicRoughnessTexture", context,
-                material_desc.metallic_roughness_texture_index,
+                material_desc.metallic_roughness_image_index,
                 material_desc.metallic_roughness_texcoord_index,
-                material_desc.metallic_roughness_texture_sampler_index
+                material_desc.metallic_roughness_image_sampler_index,
+                GLBImage::USAGE_METALLIC_ROUGHNESS
             );
             if (pbr.contains("metallicFactor")) {
                 RUNTIME_ASSERT(pbr["metallicFactor"].is_number());
@@ -858,27 +1069,30 @@ void ParseMaterials(const json& materials, GLBContext& context) {
             }
         }
         parse_tex_info(material, "normalTexture", context,
-            material_desc.normal_texture_index,
+            material_desc.normal_image_index,
             material_desc.normal_texcoord_index,
-            material_desc.normal_texture_sampler_index
+            material_desc.normal_image_sampler_index,
+            GLBImage::USAGE_NORMAL
         );
         if (material.contains("normalTexture") && material["normalTexture"].contains("scale")) {
             RUNTIME_ASSERT(material["normalTexture"]["scale"].is_number());
             material_desc.normal_scale = material["normalTexture"]["scale"].get<float>();
         }
         parse_tex_info(material, "occlusionTexture", context,
-            material_desc.occlusion_texture_index,
+            material_desc.occlusion_image_index,
             material_desc.occlusion_texcoord_index,
-            material_desc.occlusion_texture_sampler_index
+            material_desc.occlusion_image_sampler_index,
+            GLBImage::USAGE_OCCLUSION
         );
         if (material.contains("occlusionTexture") && material["occlusionTexture"].contains("strength")) {
             RUNTIME_ASSERT(material["occlusionTexture"]["strength"].is_number());
             material_desc.occlusion_strength = material["occlusionTexture"]["strength"].get<float>();
         }
         parse_tex_info(material, "emissiveTexture", context,
-            material_desc.emissive_texture_index,
+            material_desc.emissive_image_index,
             material_desc.emissive_texcoord_index,
-            material_desc.emissive_texture_sampler_index
+            material_desc.emissive_image_sampler_index,
+            GLBImage::USAGE_EMISSIVE
         );
         if (material.contains("emissiveFactor")) {
             RUNTIME_ASSERT(material["emissiveFactor"].is_array() && material["emissiveFactor"].size() == 3);

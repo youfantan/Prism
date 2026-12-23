@@ -61,8 +61,8 @@ namespace Prism {
         CopyPass(CopyPass&& other) noexcept : graph_(other.graph_) {}
         NO_COPY_MOVE_ASSIGNOP(CopyPass);
 
-        CopyPass& UploadBuffer(std::vector<ByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask);
-        CopyPass& UploadTexture(std::vector<ByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource = 0, uint64_t dst_subresource = 0);
+        CopyPass& UploadBuffer(std::vector<FixedByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask);
+        CopyPass& UploadTexture(std::vector<FixedByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource = 0, uint64_t dst_subresource = 0);
     };
 
     template<typename T>
@@ -88,7 +88,8 @@ namespace Prism {
     };
 
     class RenderGraph {
-        TLSFAllocator<HeapAllocator> allocator_;
+        TLSFAllocator<HeapAllocator> tlsf_allocator_;
+        BufferAllocatorAdapter<TLSFAllocator<HeapAllocator>> allocator_ { tlsf_allocator_ };
         RenderContext& render_ctx_;
         ResourceManager& res_mgr_;
         CommandQueue<UniGraphicsCommandList>& graphics_queue_;
@@ -128,7 +129,7 @@ namespace Prism {
 
         RenderGraph(TLSFAllocatorProfile profile, RenderContext& rc, ResourceManager& res_mgr,
         CommandQueue<UniGraphicsCommandList>& gqueue, CommandQueue<UniCopyCommandList>& cpqueue)
-            : allocator_(profile), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue) {
+            : tlsf_allocator_(profile), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue) {
             for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
                 frame_resources_.emplace_back(graphics_queue_.CreateSynchronizer(), copy_queue_.CreateSynchronizer());
             }
@@ -302,15 +303,15 @@ namespace Prism {
         return *this;
     }
 
-    inline CopyPass& CopyPass::UploadBuffer(std::vector<ByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask) {
+    inline CopyPass& CopyPass::UploadBuffer(std::vector<FixedByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask) {
         const auto total = CopyMaskTotal(copy_mask);
         if (total == 0 || total > dst->layers || buffer.size() != total) {
             LFATAL("Cannot execute CopyPass::UploadBuffer: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
         }
-        uint64_t limit = buffer[0].GetLimit();
+        uint64_t limit = buffer[0].GetReadLimit();
         for (uint64_t i = 1; i < total; ++i) {
-            if (limit != buffer[i].GetLimit()) {
-                LFATAL("Cannot execute CopyPass::UploadBuffer: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, buffer[i].GetLimit());
+            if (limit != buffer[i].GetReadLimit()) {
+                LFATAL("Cannot execute CopyPass::UploadBuffer: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, buffer[i].GetReadLimit());
             }
         }
         auto src = graph_.AllocateTransientResource(ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
@@ -335,15 +336,15 @@ namespace Prism {
         return *this;
     }
 
-    inline CopyPass& CopyPass::UploadTexture(std::vector<ByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource, uint64_t dst_subresource) {
+    inline CopyPass& CopyPass::UploadTexture(std::vector<FixedByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource, uint64_t dst_subresource) {
         const auto total = CopyMaskTotal(copy_mask);
         if (total == 0 || total > dst->layers || tex_buffer.size() != total) {
             LFATAL("Cannot execute CopyPass::UploadTexture: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
         }
-        uint64_t limit = tex_buffer[0].GetLimit();
+        uint64_t limit = tex_buffer[0].GetReadLimit();
         for (uint64_t i = 1; i < total; ++i) {
-            if (limit != tex_buffer[i].GetLimit()) {
-                LFATAL("Cannot execute CopyPass::UploadTexture: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, tex_buffer[i].GetLimit());
+            if (limit != tex_buffer[i].GetReadLimit()) {
+                LFATAL("Cannot execute CopyPass::UploadTexture: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, tex_buffer[i].GetReadLimit());
             }
         }
         auto src = graph_.AllocateTransientResource(ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
