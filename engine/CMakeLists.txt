@@ -10,7 +10,7 @@ find_package(directxtex CONFIG REQUIRED)
 
 add_executable(engine-demo demo/engine_demo.cpp
         include/render/framework.h
-        include/render/command.h
+        include/render/queue.h
         include/render/resource.h
         include/base.h
         include/utils.h
@@ -36,6 +36,8 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
         include/io/model.h
         include/render/camera.h
+        src/render/resource.cpp
+        include/render/residency.h
 )
 
 add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp)

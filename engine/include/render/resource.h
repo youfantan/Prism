@@ -10,174 +10,83 @@
 #include <vector>
 
 #include "context.h"
-#include "framework.h"
 #include "sync.h"
 #include "../types.h"
 #include "../base.h"
 #include "../microtrace.h"
 #include "../utils.h"
 #include "../io/alloc.h"
+#include "../unicmd/unicmds.h"
 
 namespace Prism
 {
-    class Resource {
-        D3D12_RESOURCE_DESC create_desc;
-        ResourceMemoryType mem_type;
-        std::vector<ID3D12Resource*> resource_handles;
-        uint32_t layers;
-        std::vector<std::atomic<uint64_t>> render_fence_value {};
-        std::vector<std::atomic<uint64_t>> compute_fence_value {};
-        std::vector<std::atomic<uint64_t>> copy_fence_value {};
-        std::string alias;
-        D3D12_RESOURCE_STATES state { D3D12_RESOURCE_STATE_COMMON };
-        std::vector<void*> mapped {};
+    enum class ResourceMemoryType {
+        UPLOAD,
+        REMOTE,
+        READBACK,
+        HOSTED_UPLOAD,
+        HOSTED_REMOTE,
+        HOSTED_READBACK,
+    };
 
-        Resource(std::string&& alias) : alias(std::move(alias)), create_desc(), mem_type(), layers(),
-        render_fence_value(layers), compute_fence_value(layers), copy_fence_value(layers) {}
+    constexpr bool IsRemoteMemory(ResourceMemoryType mt) noexcept {
+        return mt == ResourceMemoryType::REMOTE || mt == ResourceMemoryType::HOSTED_REMOTE;
+    }
 
-        void SetD3D12Alias() {
-            for (uint64_t i = 0; i < resource_handles.size(); ++i) {
-                std::wstring name = std::format(L"{} #{}", StringToWString(alias), i);
-                DXASSERT(resource_handles[i]->SetName(name.c_str()));
-            }
-        }
-    public:
-        Resource(const D3D12_RESOURCE_DESC& desc, ResourceMemoryType mem_type,
-            const std::vector<ID3D12Resource*>& handles, std::string&& alias) :
-        create_desc(desc), mem_type(mem_type), resource_handles(std::move(handles)),
-        layers(static_cast<uint32_t>(resource_handles.size())),
-        render_fence_value(layers), compute_fence_value(layers), copy_fence_value(layers),
-        alias(std::move(alias)), mapped(layers) {
-            SetD3D12Alias();
-            if (mem_type == ResourceMemoryType::UPLOAD || mem_type == ResourceMemoryType::READBACK) {
-                for (uint64_t i = 0; i < layers; ++i) {
-                    DXASSERT(resource_handles[i]->Map(0, nullptr, &mapped[i]));
-                }
-            }
-        }
+    enum class ResourceLifetimeType : uint8_t {
+        PERSIST,
+        TRANSIENT,
+    };
 
-        Resource(const std::string& alias, const std::vector<ID3D12Resource*>& handles, ResourceMemoryType mem_type)
-        : mem_type(mem_type), resource_handles(handles), layers(static_cast<uint32_t>(resource_handles.size())),
-        render_fence_value(layers), compute_fence_value(layers), copy_fence_value(layers), alias(alias) {
-            SetD3D12Alias();
-            create_desc = resource_handles[0]->GetDesc();
-        }
+    enum class UniResourceAccess : uint8_t {
+        NONE,
+        READ,
+        WRITE,
+        READWRITE
+    };
 
-        Resource(const Resource& other) = delete;
-        Resource(Resource&& other) noexcept : create_desc(other.create_desc), mem_type(other.mem_type),
-        resource_handles(std::move(other.resource_handles)), layers(other.layers),
-        render_fence_value(other.layers), compute_fence_value(other.layers), copy_fence_value(other.layers),
-        alias(std::move(other.alias)), mapped(std::move(other.mapped)) {
-            for (size_t i = 0; i < render_fence_value.size(); ++i) {
-                render_fence_value[i].store(other.render_fence_value[i].load());
-                compute_fence_value[i].store(other.compute_fence_value[i].load());
-                copy_fence_value[i].store(other.copy_fence_value[i].load());
-            }
-        }
-        Resource& operator=(const Resource&) = delete;
-        Resource& operator=(Resource&& other) noexcept {
-            if (this == &other) return *this;
-            create_desc = other.create_desc;
-            mem_type = other.mem_type;
-            resource_handles = std::move(other.resource_handles);
-            layers = other.layers;
-            render_fence_value = std::vector<std::atomic<uint64_t>>(layers);
-            compute_fence_value = std::vector<std::atomic<uint64_t>>(layers);
-            copy_fence_value = std::vector<std::atomic<uint64_t>>(layers);
-            for (size_t i = 0; i < render_fence_value.size(); ++i) {
-                render_fence_value[i].store(other.render_fence_value[i].load());
-                compute_fence_value[i].store(other.compute_fence_value[i].load());
-                copy_fence_value[i].store(other.copy_fence_value[i].load());
-            }
-            alias = std::move(other.alias);
-            mapped = std::move(other.mapped);
-            return *this;
-        }
+    enum class CopyType : uint8_t {
+        UPLOAD,
+        COPY,
+        READBACK
+    };
 
-        const std::string& GetAlias() const {
-            return alias;
-        }
+    struct VirtualResource {
+        const std::string alias;
+        const D3D12_RESOURCE_DESC desc;
+        const ResourceLifetimeType lifetime_type;
+        const ResourceMemoryType mem_type;
+        const std::optional<D3D12_CLEAR_VALUE> clear_value;
+        const uint32_t layers;
+        std::array<UniResourceStates, kMaxLayers> track_states;
+        std::array<ID3D12Resource*, kMaxLayers> d3d12_resources;
 
-        ResourceMemoryType GetMemoryType() const {
-            return mem_type;
-        }
+        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lifetime_type, ResourceMemoryType mem_type, uint32_t layers, UniResourceStates initial_states = UniResourceStates::COMMON, std::optional<D3D12_CLEAR_VALUE>&& clear_value = std::nullopt);
+        VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lifetime_type, ResourceMemoryType mem_type, uint32_t layers, UniResourceStates initial_states, const std::vector<ID3D12Resource*>& resources);
+        VirtualResource(const std::string& alias);
 
-        bool Invalid() const {
-            return resource_handles.empty();
-        }
-
-        uint64_t GetLayers() const {
-            return layers;
-        }
-
-        D3D12_RESOURCE_DESC GetDesc() const {
-            return create_desc;
-        }
-
-        ID3D12Resource* operator[](uint64_t i) {
-            if (i >= resource_handles.size()) {
-                LFATAL("cannot get the resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            return resource_handles[i];
-        }
-
-        void* GetMapped(uint64_t i) {
-            if (IsRemoteMemory(mem_type)) {
-                LFATAL("cannot get the mapping of resource (alias '{}'): REMOTE resource couldn't mapped", alias);
-            }
-            if (i >= resource_handles.size()) {
-                LFATAL("cannot get the mapping of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            return mapped[i];
-        }
-
-        uint64_t GetRenderFenceValue(uint64_t i) {
-            if (i >= render_fence_value.size()) {
-                LFATAL("cannot get the render fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            return render_fence_value[i].load();
-        }
-
-        uint64_t GetCopyFenceValue(uint64_t i) {
-            if (i >= copy_fence_value.size()) {
-                LFATAL("cannot get the copy fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            return copy_fence_value[i].load();
-        }
-
-        uint64_t GetComputeFenceValue(uint64_t i) {
-            if (i >= compute_fence_value.size()) {
-                LFATAL("cannot get the compute fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            return compute_fence_value[i].load();
-        }
-
-        void SetRenderFenceValue(uint64_t v, uint64_t i) {
-            if (i >= render_fence_value.size()) {
-                LFATAL("cannot set the render fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            render_fence_value[i].store(v);
-        }
-
-        void SetCopyFenceValue(uint64_t v, uint64_t i) {
-            if (i >= copy_fence_value.size()) {
-                LFATAL("cannot set the copy fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            copy_fence_value[i].store(v);
-        }
-
-        void SetComputeFenceValue(uint64_t v, uint64_t i) {
-            if (i >= compute_fence_value.size()) {
-                LFATAL("cannot set the compute fence value of resource (alias '{}') at index {}: out of bounds", alias, i);
-            }
-            compute_fence_value[i].store(v);
-        }
-
-        bool operator==(const Resource& other) const {
-            return alias == other.alias;
-        }
-
-        ~Resource() = default;
+        NO_COPY_MOVE(VirtualResource);
+        UniResourceStates& GetTrackStates(uint32_t i);
+        const UniResourceStates& GetTrackStates(uint32_t i) const;
+        uint64_t GetGraphicsFenceValue(uint32_t i) const;
+        uint64_t GetCopyFenceValue(uint32_t i) const;
+        uint64_t GetComputeFenceValue(uint32_t i) const;
+        void SetGraphicsFenceValue(uint64_t val, uint32_t i);
+        void SetCopyFenceValue(uint64_t val, uint32_t i);
+        void SetComputeFenceValue(uint64_t val, uint32_t i);
+        ID3D12Resource* GetResourcePtr(uint32_t layer);
+        const ID3D12Resource* GetResourcePtr(uint32_t layer) const;
+        void* GetMapped(uint32_t layer) const;
+        bool Instanced() const;
+        operator bool() const;
+        bool operator==(const VirtualResource& other) const;
+    private:
+        bool instanced;
+        std::array<void*, kMaxLayers> mapped {};
+        std::array<std::atomic<uint64_t>, kMaxLayers> graphics_fence_values;
+        std::array<std::atomic<uint64_t>, kMaxLayers> copy_fence_values;
+        std::array<std::atomic<uint64_t>, kMaxLayers> compute_fence_values;
+        friend class ResourceManager;
     };
 
     class CommonDXAllocator {
@@ -236,36 +145,37 @@ namespace Prism
     constexpr static uint64_t ResourcesCountHint = 128;
 
     class ResourceManager {
-        using RAMAllocator = FixedPoolAllocator<HeapAllocator, Resource, ResourcesCountHint>;
+    public:
+        using RAMAllocator = FixedPoolAllocator<HeapAllocator, VirtualResource, ResourcesCountHint>;
         using ResAllocator = CommonDXAllocator;
-
+    private:
         FenceSet& fences_;
         RenderContext& rctx_;
         RAMAllocator ram_allocator_;
         ResAllocator res_allocator_;
-        std::deque<ResourceHandle> resource_handles_;
-        std::deque<ResourceHandle> dying_resources_;
+        std::deque<VirtualResourceHandle> resource_handles_;
+        std::deque<VirtualResourceHandle> dying_resources_;
         std::mutex mtx_;
 
         void CleanResourceUnlocked() {
-            std::erase_if(dying_resources_, [this](ResourceHandle handle) {
-                for (uint64_t i = 0; i < handle->GetLayers(); ++i) {
-                    if (!fences_.GetRenderFence().IsCompleted(handle->GetRenderFenceValue(i)) ||
-                        !fences_.GetCopyFence().IsCompleted(handle->GetCopyFenceValue(i)) ||
-                        !fences_.GetComputeFence().IsCompleted(handle->GetComputeFenceValue(i))) {
+            std::erase_if(dying_resources_, [this](VirtualResourceHandle handle) {
+                for (uint64_t i = 0; i < handle->layers; ++i) {
+                    if (!fences_.GetRenderFence().IsCompleted(handle->graphics_fence_values[i]) ||
+                        !fences_.GetCopyFence().IsCompleted(handle->copy_fence_values[i]) ||
+                        !fences_.GetComputeFence().IsCompleted(handle->compute_fence_values[i])) {
                         return false;
                     }
                 }
-                if (handle->GetMemoryType() == ResourceMemoryType::UPLOAD) {
-                    for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimUpload((*handle)[i]);
-                } else if (handle->GetMemoryType() == ResourceMemoryType::REMOTE) {
-                    for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimRemote((*handle)[i]);
-                } else if (handle->GetMemoryType() == ResourceMemoryType::READBACK) {
-                    for (uint64_t i = 0; i < handle->GetLayers(); ++i) res_allocator_.ReclaimReadback((*handle)[i]);
-                } else if (handle->GetMemoryType() == ResourceMemoryType::HOSTED_REMOTE) {
+                if (handle->mem_type == ResourceMemoryType::UPLOAD) {
+                    for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimUpload(handle->GetResourcePtr(i));
+                } else if (handle->mem_type == ResourceMemoryType::REMOTE) {
+                    for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimRemote(handle->GetResourcePtr(i));
+                } else if (handle->mem_type == ResourceMemoryType::READBACK) {
+                    for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimReadback(handle->GetResourcePtr(i));
+                } else if (handle->mem_type == ResourceMemoryType::HOSTED_REMOTE) {
                     
                 }
-                LDEBUG("Destroyed a virtual resource: alias '{}' with {} layers", handle->GetAlias(), handle->GetLayers());
+                LDEBUG("Destroyed a virtual resource: alias '{}' with {} layers", handle->alias, handle->layers);
                 ram_allocator_.Deconstruct(handle);
                 return true;
             });
@@ -315,19 +225,43 @@ namespace Prism
             return desc;
         }
 
-        ResourceHandle CreateExistedResource(const std::string& alias, const std::vector<ID3D12Resource*>& res, ResourceMemoryType mem_type) {
+        VirtualResourceHandle HostResource(const std::string& alias,
+            const std::vector<ID3D12Resource*>& resources, UniResourceStates initial_states,
+            ResourceMemoryType mem_type, ResourceLifetimeType lifetime_type = ResourceLifetimeType::PERSIST) {
             std::lock_guard lock(mtx_);
-            auto* t = ram_allocator_.Construct(alias, res, mem_type);
-            LDEBUG("Instanced a existed resource: alias '{}' with {} layers", t->GetAlias(), t->GetLayers());
+            RUNTIME_ASSERT(!resources.empty());
+            auto* t = ram_allocator_.Construct(alias, resources.back()->GetDesc(), lifetime_type, mem_type, static_cast<uint32_t>(resources.size()), initial_states, resources);
+            if (mem_type == ResourceMemoryType::HOSTED_UPLOAD || mem_type == ResourceMemoryType::HOSTED_READBACK) {
+                for (uint32_t i = 0; i < t->layers; ++i) DXASSERT(t->d3d12_resources[i]->Map(0, nullptr, &t->mapped[i]));
+            }
+            LDEBUG("Instanced a existed resource: alias '{}' with {} layers", t->alias, t->layers);
             resource_handles_.push_back(t);
             return t;
         }
 
-        ResourceHandle InstancingResource(VirtualResourceHandle res) {
+        VirtualResourceHandle DeclareResource(const std::string& alias,
+            const D3D12_RESOURCE_DESC& desc, ResourceLifetimeType lifetime_type, ResourceMemoryType mem_type,
+            uint32_t layers, UniResourceStates initial_states = UniResourceStates::COMMON,
+            std::optional<D3D12_CLEAR_VALUE>&& clear_value = std::nullopt) {
+            std::lock_guard lock(mtx_);
+            auto* t = ram_allocator_.Construct(alias, desc, lifetime_type, mem_type, layers, initial_states, std::move(clear_value));
+            resource_handles_.push_back(t);
+            return t;
+        }
+
+        std::optional<VirtualResourceHandle> FindResourceByAlias(const std::string& alias) {
+            std::lock_guard lock(mtx_);
+            auto found = std::ranges::find_if(resource_handles_, [&](const VirtualResourceHandle h) { return h->alias == alias; });
+            if (found != resource_handles_.end()) return *found;
+            return std::nullopt;
+        }
+
+        VirtualResourceHandle InstancingResource(VirtualResourceHandle res) {
             if (res->layers != 1 && res->layers != rctx_.GetBufferCount()) {
                 LFATAL("invalid resource(alias '{}', layers {}) layers count, layers must equals to 1 or buffer count", res->alias, res->layers);
             }
             std::lock_guard lock(mtx_);
+            if (res->instanced) return res;
             std::vector<ID3D12Resource*> res_ptrs(res->layers);
             if (res->mem_type == ResourceMemoryType::UPLOAD) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateUpload(res->desc);
@@ -337,20 +271,38 @@ namespace Prism
             } else if (res->mem_type == ResourceMemoryType::READBACK) {
                 for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateReadback(res->desc);
             } else {
-                LFATAL("Cannot instance HOSTED_REMOTE resource (alias '{}'): hosted resources must be created via CreateExistedResource", res->alias);
+                LFATAL("Cannot instance HOSTED resource (alias '{}'): hosted resources must be created via HostResource", res->alias);
             }
-            auto* t = ram_allocator_.Construct(res->desc, res->mem_type, std::move(res_ptrs), std::string(res->alias));
+            res->instanced = true;
+            for (uint32_t i = 0; i < res->layers; ++i) {
+                res->d3d12_resources[i] = res_ptrs[i];
+                if (res->mem_type == ResourceMemoryType::UPLOAD || res->mem_type == ResourceMemoryType::READBACK) {
+                    DXASSERT(res_ptrs[i]->Map(0, nullptr, &res->mapped[i]));
+                }
+            }
             LDEBUG("Instanced a virtual resource: alias '{}' with {} layers", res->alias, res->layers);
-            res->real_handle = t;
-            resource_handles_.push_back(t);
-            return t;
+            return res;
         }
 
-        void DestroyResource(ResourceHandle res) {
+        bool IsResourceIdle(VirtualResourceHandle handle) const {
+            for (uint32_t i = 0; i < handle->layers; ++i) {
+                if (!fences_.GetRenderFence().IsCompleted(handle->graphics_fence_values[i]) ||
+                    !fences_.GetCopyFence().IsCompleted(handle->copy_fence_values[i]) ||
+                    !fences_.GetComputeFence().IsCompleted(handle->compute_fence_values[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        uint64_t CalcResourceSize(const D3D12_RESOURCE_DESC& desc, uint32_t layers = 1) const {
+            return rctx_.GetDevice()->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes * layers;
+        }
+
+        void DestroyResource(VirtualResourceHandle res) {
             std::lock_guard lock(mtx_);
-            auto n = std::erase_if(resource_handles_, [handle = res](const auto h) { return h == handle; });
-            if (n != 1) {
-                LFATAL("invalid erase count {} while destroy resource", n);
+            if (auto n = std::erase_if(resource_handles_, [handle = res](const auto h) { return h == handle; }); n != 1) {
+                LFATAL("Invalid erase count {} while destroy resource", n);
             }
             dying_resources_.push_back(res);
         }
@@ -358,6 +310,14 @@ namespace Prism
         void CleanResource() {
             std::lock_guard lock(mtx_);
             CleanResourceUnlocked();
+        }
+
+        RAMAllocator& GetRAMAllocator() {
+            return ram_allocator_;
+        }
+
+        ResAllocator& GetGRAMAllocator() {
+            return res_allocator_;
         }
 
         ~ResourceManager() {
@@ -372,6 +332,146 @@ namespace Prism
                 if (dying_resources_.empty()) break;
             }
         }
+
+        friend UploadRingBuffer;
+        friend ResidencyManager;
+    };
+
+    class BindlessHeap {
+        DXDevice& device_;
+        ComPtr<ID3D12DescriptorHeap> heap_;
+        uint32_t total_;
+        uint32_t increment_;
+        uint32_t alloc_index_ {};
+        mutable std::mutex mtx_;
+
+        enum class HandleState {
+            Unbound,
+            Bound,
+        };
+
+        struct PlacedHandle {
+            HandleState state { HandleState::Unbound };
+            VirtualResourceHandle res {};
+            uint64_t heap_offset_ { kInvalidU64 };
+        };
+
+        std::vector<PlacedHandle> handles_;
+
+    public:
+        BindlessHeap(DXDevice& device, uint32_t size) : device_(device), total_(size), handles_(size) {
+            increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            D3D12_DESCRIPTOR_HEAP_DESC desc {
+                .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                .NumDescriptors = total_,
+                .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                .NodeMask = 0
+            };
+            DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
+        }
+
+        using Handle = uint64_t;
+
+        Handle AllocateHandle(VirtualResourceHandle res) {
+            std::lock_guard lock(mtx_);
+            if (alloc_index_ + res->layers > total_) {
+                LFATAL("Cannot allocate handle in bindless heap, there is no slot available. Total {}", total_);
+            }
+            const Handle h = alloc_index_;
+            handles_[h] = {
+                .state = HandleState::Unbound,
+                .res = res,
+                .heap_offset_ = h
+            };
+            alloc_index_ += res->layers;
+            return h;
+        }
+
+        Handle AllocateRange(uint32_t count) {
+            std::lock_guard lock(mtx_);
+            if (alloc_index_ + count > total_) {
+                LFATAL("Cannot allocate range ({}) in bindless heap, there is no slot available. Total {}", count, total_);
+            }
+            const Handle base = alloc_index_;
+            for (uint32_t i = 0; i < count; ++i) {
+                handles_[base + i] = {
+                    .state = HandleState::Unbound,
+                    .res = nullptr,
+                    .heap_offset_ = base + i
+                };
+            }
+            alloc_index_ += count;
+            return base;
+        }
+
+        Handle BindHandle(Handle h, VirtualResourceHandle res) {
+            std::lock_guard lock(mtx_);
+            if (handles_[h].state == HandleState::Bound) {
+                LWARN("Bindless Heap slot {} is already placed", h);
+            }
+            auto& handle = handles_[h];
+            handle.state = HandleState::Bound;
+            handle.res = res;
+            auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
+            desc_handle.ptr += increment_ * handle.heap_offset_;
+            FORI(handle.res->layers) {
+                device_->CreateShaderResourceView(handle.res->GetResourcePtr(i), nullptr, desc_handle);
+                desc_handle.ptr += increment_;
+            }
+            return h;
+        }
+
+        void EvictHandle(Handle h) {
+            std::lock_guard lock(mtx_);
+            if (handles_[h].state == HandleState::Unbound) {
+                LFATAL("Cannot evict a handle in bindless heap because it is unbound");
+            }
+            handles_[h].state = HandleState::Unbound;
+            handles_[h].res = nullptr;
+        }
+
+        VirtualResourceHandle GetResourceHandle(Handle h) const {
+            std::lock_guard lock(mtx_);
+            return handles_[h].state == HandleState::Bound ? handles_[h].res : nullptr;
+        }
+
+        uint32_t GetDescriptorIndex(Handle h, uint32_t layer = 0) const {
+            std::lock_guard lock(mtx_);
+            return static_cast<uint32_t>(handles_[h].heap_offset_ + layer);
+        }
+
+        ID3D12DescriptorHeap* operator->() const { return heap_.Get(); }
+        operator ID3D12DescriptorHeap*() const { return heap_.Get(); }
+
+        std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> GetCPUHandle(Handle h, uint64_t i) {
+            std::lock_guard lock(mtx_);
+            const auto& handle = handles_[h];
+            if (handle.state == HandleState::Unbound) {
+                return std::nullopt;
+            }
+            if (i >= handle.res->layers) {
+                LFATAL("Cannot get resource layer {} for resource (alias '{}', layers {}): out of bounds", i, handle.res->alias, handle.res->layers);
+            }
+            auto chandle = heap_->GetCPUDescriptorHandleForHeapStart();
+            chandle.ptr += increment_ * (handle.heap_offset_ + i);
+            return chandle;
+        }
+
+        std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> GetGPUHandle(Handle h, uint64_t i) const {
+            std::lock_guard lock(mtx_);
+            const auto& handle = handles_[h];
+            if (handle.state == HandleState::Unbound) {
+                return std::nullopt;
+            }
+            if (i >= handle.res->layers) {
+                LFATAL("Cannot get resource layer {} for resource (alias '{}', layers {}): out of bounds", i, handle.res->alias, handle.res->layers);
+            }
+            auto ghandle = heap_->GetGPUDescriptorHandleForHeapStart();
+            ghandle.ptr += increment_ * (handle.heap_offset_ + i);
+            return ghandle;
+        }
+
+        ~BindlessHeap() = default;
     };
 
     template<D3D12_DESCRIPTOR_HEAP_TYPE Type>
@@ -385,7 +485,7 @@ namespace Prism
         struct InternalHandle {
             VirtualResourceHandle vrs;
             uint64_t real_offset;
-            ResourceHandle instanced_real { nullptr };
+            ID3D12Resource* instanced_ptr { nullptr };
         };
         std::vector<InternalHandle> handles_;
     public:
@@ -417,19 +517,19 @@ namespace Prism
                 if (ih.vrs == nullptr) {
                     LFATAL("cannot instancing descriptor because its virtual resource handle is null");
                 }
-                if (ih.vrs->real_handle == nullptr) {
+                if (!ih.vrs->Instanced()) {
                     LFATAL("cannot instancing descriptor(resource aliasing '{}') because its real handle not instanced yet", ih.vrs->alias);
                 }
-                if (ih.instanced_real == ih.vrs->real_handle) continue;
+                if (ih.instanced_ptr == ih.vrs->GetResourcePtr(0)) continue;
                 D3D12_CPU_DESCRIPTOR_HANDLE ch = heap_->GetCPUDescriptorHandleForHeapStart();
                 ch.ptr += ih.real_offset * increment_;
-                for (uint64_t i = 0; i < ih.vrs->layers; ++i, ch.ptr += increment_) {
+                for (uint32_t i = 0; i < ih.vrs->layers; ++i, ch.ptr += increment_) {
                     if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                        device_->CreateShaderResourceView((*ih.vrs->real_handle)[i], nullptr, ch);
+                        device_->CreateShaderResourceView(ih.vrs->GetResourcePtr(i), nullptr, ch);
                     } else if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
-                        device_->CreateRenderTargetView((*ih.vrs->real_handle)[i], nullptr, ch);
+                        device_->CreateRenderTargetView(ih.vrs->GetResourcePtr(i), nullptr, ch);
                     } else if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
-                        device_->CreateDepthStencilView((*ih.vrs->real_handle)[i], nullptr, ch);
+                        device_->CreateDepthStencilView(ih.vrs->GetResourcePtr(i), nullptr, ch);
                     } else {
                         static_assert(Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
                             || Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV
@@ -437,41 +537,28 @@ namespace Prism
                             "unsupported descriptor heap type for InstancingHandle");
                     }
                 }
-                ih.instanced_real = ih.vrs->real_handle;
+                ih.instanced_ptr = ih.vrs->GetResourcePtr(0);
             }
         }
 
-        D3D12_CPU_DESCRIPTOR_HANDLE GetCPUHandle(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
-            InternalHandle ih = handles_[handle];
-            auto real_offset = ih.real_offset;
-            if (n == std::numeric_limits<uint64_t>::max()) {
-                if (ih.vrs->layers > 1) {
-                    real_offset += ctx_.GetBufferIndex();
-                }
-            } else {
-                if (ih.vrs->layers > 1) {
-                    real_offset += n;
-                }
+        uint32_t GetDescriptorIndex(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
+            const InternalHandle& ih = handles_[handle];
+            uint64_t real_offset = ih.real_offset;
+            if (ih.vrs->layers > 1) {
+                real_offset += (n == std::numeric_limits<uint64_t>::max()) ? ctx_.GetBufferIndex() : n;
             }
+            return static_cast<uint32_t>(real_offset);
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE GetCPUHandle(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
             auto h = heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += increment_ * real_offset;
+            h.ptr += increment_ * GetDescriptorIndex(handle, n);
             return h;
         }
 
         D3D12_GPU_DESCRIPTOR_HANDLE GetGPUHandle(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
-            InternalHandle ih = handles_[handle];
-            auto real_offset = ih.real_offset;
-            if (n == std::numeric_limits<uint64_t>::max()) {
-                if (ih.vrs->layers > 1) {
-                    real_offset += ctx_.GetBufferIndex();
-                }
-            } else {
-                if (ih.vrs->layers > 1) {
-                    real_offset += n;
-                }
-            }
             auto h = heap_->GetGPUDescriptorHandleForHeapStart();
-            h.ptr += increment_ * real_offset;
+            h.ptr += increment_ * GetDescriptorIndex(handle, n);
             return h;
         }
 

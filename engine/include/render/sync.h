@@ -10,7 +10,7 @@ namespace Prism
     class Fence {
         DXDevice& device_;
         ComPtr<ID3D12Fence> fence_;
-        uint64_t alloc_fence_value_;
+        std::atomic<uint64_t> alloc_fence_value_;
     public:
         explicit Fence(DXDevice& device) : device_(device), alloc_fence_value_(0) {
             DXASSERT(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)));

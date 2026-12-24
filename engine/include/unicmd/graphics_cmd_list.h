@@ -30,7 +30,7 @@ namespace Prism {
         void BindPushConstants(uint32_t index, const T& value, uint32_t dest_offset_in_32bit_values = 0) {
             BindPushConstants(index, &value, static_cast<uint32_t>(sizeof(T) / 4), dest_offset_in_32bit_values);
         }
-        void BindDescriptorSet(uint32_t index, TextureHeap* heap, uint64_t handle = 0, bool use_heap_start = true, const std::vector<uint64_t>& ref_handles = {}, UniResourceStates states = UniResourceStates::PIXEL_SHADER_RESOURCES);
+        void BindBindlessHeap(BindlessHeap* heap, const std::vector<BindlessHeap::Handle>& ref_handles = {}, UniResourceStates states = UniResourceStates::PIXEL_SHADER_RESOURCES);
         void BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, UniResourceStates states = UniResourceStates::CONSTANT_BUFFER);
         void BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);
         void BindReadWriteSSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);

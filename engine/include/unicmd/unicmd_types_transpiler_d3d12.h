@@ -30,11 +30,13 @@ namespace Prism {
     template<>
     struct UniCommandListTrait<UniGraphicsCommandList> {
         constexpr static D3D12_COMMAND_LIST_TYPE ListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        using TranspilerType = UniGraphicsCommandTranspilerD3D12;
     };
 
     template<>
     struct UniCommandListTrait<UniCopyCommandList> {
         constexpr static D3D12_COMMAND_LIST_TYPE ListType = D3D12_COMMAND_LIST_TYPE_COPY;
+        using TranspilerType = UniCopyCommandTranspilerD3D12;
     };
 
     template<>

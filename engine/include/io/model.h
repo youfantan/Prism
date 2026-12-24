@@ -1,11 +1,10 @@
 #pragma once
 
 #include "../base.h"
+#include "../types.h"
 
 namespace Prism {
-    constexpr static uint32_t kInvalidOffset = std::numeric_limits<uint32_t>::max();
-    constexpr static int32_t kInvalidIndex = -1;
-    constexpr static int32_t kDefaultIndex = 0;
+    constexpr static uint32_t kInvalidU32 = std::numeric_limits<uint32_t>::max();
 
     enum class AlphaMode : uint16_t {
         A_OPAQUE = 0, // Fuck microsoft
@@ -17,47 +16,47 @@ namespace Prism {
 
     struct PrimitiveDesc {
         /* Basic Attributes */
-        uint32_t pos_offset;
-        uint32_t normal_offset;
-        uint32_t tangent_offset;
-        uint32_t uv0_offset;
-        uint32_t uv1_offset;
-        uint32_t color0_offset;
-        uint32_t material_index;
+        uint32_t pos_offset { kInvalidU32 };
+        uint32_t normal_offset { kInvalidU32 };
+        uint32_t tangent_offset { kInvalidU32 };
+        uint32_t uv0_offset { kInvalidU32 };
+        uint32_t uv1_offset { kInvalidU32 };
+        uint32_t color0_offset { kInvalidU32 };
+        uint32_t material_index { kInvalidU32 };
         /* Optional Attributes */
-        uint32_t color1_offset { kInvalidOffset };
-        uint32_t uv2_offset { kInvalidOffset };
-        uint32_t uv3_offset { kInvalidOffset };
+        uint32_t color1_offset { kInvalidU32 };
+        uint32_t uv2_offset { kInvalidU32 };
+        uint32_t uv3_offset { kInvalidU32 };
         float _padding[2];
     };
 
     struct MaterialDesc {
-        uint32_t base_color_image_index;
-        uint32_t base_color_image_sampler_index;
-        uint32_t base_color_texcoord_index;
-        uint32_t metallic_roughness_image_index;
-        uint32_t metallic_roughness_image_sampler_index;
-        uint32_t metallic_roughness_texcoord_index;
-        uint32_t normal_image_index;
-        uint32_t normal_image_sampler_index;
-        uint32_t normal_texcoord_index;
-        uint32_t occlusion_image_index;
-        uint32_t occlusion_image_sampler_index;
-        uint32_t occlusion_texcoord_index;
-        uint32_t emissive_image_index;
-        uint32_t emissive_image_sampler_index;
-        uint32_t emissive_texcoord_index ;
-        uint32_t alpha_mode;
-        uint32_t double_sided;
-        Vec4DFP32 base_color_factor;
-        Vec3DFP32 emissive_factor;
-        float emissive_strength;
-        float metallic_factor;
-        float roughness_factor;
-        float normal_scale;
-        float occlusion_strength;
-        float alpha_cutoff;
-        float _padding[2];
+        uint32_t base_color_image_index { kInvalidU32 };
+        uint32_t base_color_image_sampler_index { 0 };
+        uint32_t base_color_texcoord_index { 0 };
+        uint32_t metallic_roughness_image_index { kInvalidU32 };
+        uint32_t metallic_roughness_image_sampler_index { 0 };
+        uint32_t metallic_roughness_texcoord_index { 0 };
+        uint32_t normal_image_index { kInvalidU32 };
+        uint32_t normal_image_sampler_index { 0 };
+        uint32_t normal_texcoord_index { 0 };
+        uint32_t occlusion_image_index { kInvalidU32 };
+        uint32_t occlusion_image_sampler_index { 0 };
+        uint32_t occlusion_texcoord_index { 0 };
+        uint32_t emissive_image_index { kInvalidU32 };
+        uint32_t emissive_image_sampler_index { 0 };
+        uint32_t emissive_texcoord_index { 0 };
+        uint32_t alpha_mode { static_cast<uint32_t>(AlphaMode::A_OPAQUE) };
+        uint32_t double_sided { 0 };
+        Vec4DFP32 base_color_factor { 1.0f, 1.0f, 1.0f, 1.0f };
+        Vec3DFP32 emissive_factor { 0.0f, 0.0f, 0.0f };
+        float emissive_strength { 1.0f };
+        float metallic_factor { 1.0f };
+        float roughness_factor { 1.0f };
+        float normal_scale { 1.0f };
+        float occlusion_strength { 1.0f };
+        float alpha_cutoff { 0.5f };
+        float _padding[2] {};
     };
 
     /* CPU side constant bindings */
@@ -209,7 +208,7 @@ namespace Prism {
                     instances[i].primitives[j] = {
                         .primitive_desc = primitive_desc[current_instance_idx + j].primitive_desc,
                         .indices_offset = primitive_desc[current_instance_idx + j].indices_offset,
-                        .indices_count = primitive_desc[current_instance_idx + j].indices_offset,
+                        .indices_count = primitive_desc[current_instance_idx + j].indices_count,
                         .transform = primitive_desc[current_instance_idx + j].transform
                     };
                 }

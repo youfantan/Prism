@@ -5,16 +5,20 @@
 
 #include "framework.h"
 #include "../base.h"
+#include "../types.h"
 
 namespace Prism
 {
+    constexpr static uint32_t kMaxLayers = 3;
+
     class RenderContext {
         DXDevice& device_;
         ID3D12CommandQueue* queue_for_create_;
         DXGI_SWAP_CHAIN_DESC swapchain_desc_ {};
         ComPtr<IDXGISwapChain> swapchain_;
-        uint64_t buffer_count_ {};
-        uint64_t buffer_index_ {};
+        std::atomic<uint64_t> buffer_count_ {};
+        std::atomic<uint64_t> buffer_index_ {};
+        std::atomic<uint64_t> total_frames_ {};
         std::vector<ID3D12Resource*> buffers_;
 
         void ReleaseBackBuffers() {
@@ -48,6 +52,7 @@ namespace Prism
             const UINT flags = (swapchain_desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0;
             DXASSERT(swapchain_->Present(0, flags));
             buffer_index_ = (buffer_index_ + 1) % buffer_count_;
+            ++total_frames_;
         }
 
         uint64_t GetBufferCount() const {
@@ -58,6 +63,10 @@ namespace Prism
             return buffer_index_;
         }
 
+        uint64_t GetTotalFrames() const {
+            return total_frames_;
+        }
+
         DXDevice& GetDevice() const {
             return device_;
         }
@@ -66,4 +75,25 @@ namespace Prism
             ReleaseBackBuffers();
         }
     };
+
+    static bool CopyMaskX(copy_mask_t mask, uint64_t i) {
+        return (mask & (1ull << i)) != 0;
+    }
+
+    static uint64_t CopyMaskTotal(copy_mask_t mask) {
+        return static_cast<uint64_t>(std::popcount(mask));
+    }
+
+    template<typename Rp>
+    requires (requires(const Rp& rp, uint64_t i)
+    {
+        rp(i);
+    })
+    static void ApplyCopyMask(copy_mask_t mask, const Rp& pred) {
+        for (uint64_t i = 0; i < 64; ++i) {
+            if (CopyMaskX(mask, i)) {
+                pred(i);
+            }
+        }
+    }
 }

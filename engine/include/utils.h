@@ -464,3 +464,97 @@ public:
         }
     }
 };
+
+template<size_t N, typename T>
+constexpr std::array<T, N> union_init_array(const T& value) {
+    return [&]<size_t... Is>(std::index_sequence<Is...>) -> std::array<T, N> {
+        return {{ (static_cast<void>(Is), value)... }};
+    }(std::make_index_sequence<N>{});
+}
+
+template<typename T, uint64_t N>
+constexpr std::array<T, N> vector_to_array(const std::vector<T>& v) {
+    return [&]<size_t... Is>(std::index_sequence<Is...>) -> std::array<T, N> {
+        return {{ (static_cast<void>(Is), v[Is])... }};
+    }(std::make_index_sequence<N>{});
+}
+
+
+template<typename... Ranges>
+struct JointForEach {
+    std::tuple<Ranges...> ranges_;
+
+    explicit JointForEach(Ranges&&... ranges) : ranges_(std::forward<Ranges>(ranges)...) {}
+
+    struct Sentinel {
+        std::tuple<std::ranges::sentinel_t<Ranges>...> ends;
+    };
+
+    struct Iterator {
+        uint64_t index;
+        std::tuple<std::ranges::iterator_t<Ranges>...> iterators;
+
+        auto operator*() const {
+            return std::apply([this](auto&... it) {
+                return std::tuple<size_t, decltype(*it)...>(index, *it...);
+            }, iterators);
+        }
+
+        Iterator& operator++() {
+            ++index;
+            std::apply([](auto&... it) { ((++it), ...); }, iterators);
+            return *this;
+        }
+
+        bool operator!=(const Sentinel& s) const {
+            return [&]<size_t... Is>(std::index_sequence<Is...>) {
+                return ((std::get<Is>(iterators) != std::get<Is>(s.ends)) && ...);
+            }(std::index_sequence_for<Ranges...>{});
+        }
+    };
+
+    Iterator begin() {
+        return {0, std::apply([](auto&... r) {
+            return std::make_tuple(std::ranges::begin(r)...);
+        }, ranges_) };
+    }
+
+    Sentinel end() {
+        return { std::apply([](auto&... r) { return std::tuple(std::ranges::end(r)...); }, ranges_) };
+    }
+};
+
+template<typename... Ranges>
+JointForEach(Ranges&&...) -> JointForEach<Ranges...>;
+
+template <typename T>
+struct SynchronizedAccess {
+    void Lock() { mtx_.lock(); }
+    void Unlock() { mtx_.unlock(); }
+
+    template <typename Fn>
+    requires requires(Fn&& fn, T& self) {
+        std::forward<Fn>(fn)(self);
+    }
+    void Access(Fn&& fn) {
+        std::lock_guard lock(mtx_);
+        std::forward<Fn>(fn)(static_cast<T&>(*this));
+    }
+
+    template <typename Fn>
+    requires requires(Fn&& fn, const T& self) {
+        std::forward<Fn>(fn)(self);
+    }
+    void Access(Fn&& fn) const {
+        std::lock_guard lock(mtx_);
+        std::forward<Fn>(fn)(static_cast<const T&>(*this));
+    }
+
+private:
+    mutable std::mutex mtx_;
+};
+
+#define FORI(n) for (uint64_t i = 0; i < (n); ++i)
+
+constexpr static uint32_t kInvalidU32 = std::numeric_limits<uint32_t>::max();
+constexpr static uint64_t kInvalidU64 = std::numeric_limits<uint64_t>::max();

@@ -168,15 +168,13 @@ namespace Prism {
                         list->SetGraphicsRoot32BitConstants(cmd.index, cmd.num_32bit_values, values, cmd.dest_offset);
                         break;
                     }
-                    case UniGraphicsCommandPrefix_BindDescriptorSet: {
-                        const auto cmd = TryFetchCmd<UniGraphicsCommandBindDescriptorSet>(prefix);
-                        if (cmd.heap == nullptr) UNI_TRANSPILER_THROW("Cannot translate 'BindDescriptorSet': TextureHeap is nullptr");
+                    case UniGraphicsCommandPrefix_BindBindlessHeap: {
+                        const auto cmd = TryFetchCmd<UniGraphicsCommandBindBindlessHeap>(prefix);
+                        if (cmd.heap == nullptr) UNI_TRANSPILER_THROW("Cannot translate 'BindBindlessHeap': BindlessHeap is nullptr");
                         if (ID3D12DescriptorHeap* raw_heap = *cmd.heap; raw_heap != bound_srv_heap_) {
                             list->SetDescriptorHeaps(1, &raw_heap);
                             bound_srv_heap_ = raw_heap;
                         }
-                        const auto gpu_handle = cmd.use_heap_start ? (*cmd.heap)->GetGPUDescriptorHandleForHeapStart() : cmd.heap->GetGPUHandle(cmd.handle);
-                        list->SetGraphicsRootDescriptorTable(cmd.index, gpu_handle);
                         break;
                     }
                     case UniGraphicsCommandPrefix_BindConstantBuffer: {

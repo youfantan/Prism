@@ -190,25 +190,19 @@ namespace Prism {
         AppendCommandWithArray(cmd, static_cast<const uint32_t*>(data), num_32bit_values);
     }
 
-    void UniGraphicsCommandList::BindDescriptorSet(uint32_t index, TextureHeap* heap, uint64_t handle, bool use_heap_start, const std::vector<uint64_t>& ref_handles, UniResourceStates states) {
-        if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindDescriptorSet call: must be inside a RenderPass");
-        UniGraphicsCommandBindDescriptorSet cmd {
-            .index = index,
-            .heap = heap,
-            .handle = handle,
-            .use_heap_start = use_heap_start
+    void UniGraphicsCommandList::BindBindlessHeap(BindlessHeap* heap, const std::vector<BindlessHeap::Handle>& ref_handles, UniResourceStates states) {
+        if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindBindlessHeap call: must be inside a RenderPass");
+        UniGraphicsCommandBindBindlessHeap cmd {
+            .heap = heap
         };
         AppendCommand(cmd);
         if (heap != nullptr) {
             for (auto h : ref_handles) {
-                auto res = heap->GetResourceHandle(h);
-                ref_handles_.insert(res);
-                sync_scopes_.back().barriers[res].push_back(states);
+                if (auto res = heap->GetResourceHandle(h); res != nullptr) {
+                    ref_handles_.insert(res);
+                    sync_scopes_.back().barriers[res].push_back(states);
+                }
             }
-            instancing_heap_handles_.emplace_back([heap, ref_handles] {
-                heap->InstancingHandle(ref_handles);
-            });
-
         }
     }
 
