@@ -5,7 +5,7 @@
 #include "copy_cmd_list.h"
 
 namespace Prism {
-    class UniCopyCommandTranspilerD3D12 : public UniCommandTranspiler<UniCopyCommandList, "UniCopyCommandTranspilerD3D12"> {
+    class UniCopyCommandTranspilerD3D12 : public UniCommandTranspilerD3D12<UniCopyCommandList, "UniCopyCommandTranspilerD3D12"> {
         uint64_t ResolveLayerMask(uint64_t mask, uint64_t layers) const {
             if (layers == 1) return 1ull;
             uint64_t resolved = mask & ~UniCopyCommandList::COPY_MASK_CURRENT_BIT;
@@ -70,7 +70,7 @@ namespace Prism {
 
     public:
         UniCopyCommandTranspilerD3D12(UniCopyCommandList& cmdlist, RenderContext& ctx)
-            : UniCommandTranspiler(cmdlist, ctx) {}
+            : UniCommandTranspilerD3D12(cmdlist, ctx) {}
 
         void Translate(ID3D12GraphicsCommandList* list) {
             stream_.ReadPosition() = 0;

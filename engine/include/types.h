@@ -7,6 +7,8 @@
 
 
 namespace Prism {
+    class RenderGraph;
+
     enum class ResourceMemoryType;
     enum class ResourceLifetimeType : uint8_t;
     enum class UniResourceStates : uint32_t;
@@ -98,7 +100,10 @@ namespace Prism {
     struct StaticSamplerDesc;
     template<typename TargetDependencies, typename IADependencies, typename ResourceDependencies, typename StaticSamplerDependencies>
     struct GraphicsPipelineBindings {};
-    struct GraphicsPipelineStorage;
+    struct GraphicsPipelineStorage {
+        ID3D12PipelineState* pso;
+        ID3D12RootSignature* signature;
+    };
     struct GraphicsPSO;
     using GraphicsPSOHandle = GraphicsPSO*;
     class GraphicsPipelineManager;

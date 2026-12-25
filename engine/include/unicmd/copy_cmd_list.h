@@ -18,7 +18,7 @@ namespace Prism {
         constexpr static uint64_t COPY_MASK_CURRENT_BIT = 1ull << 63;
         std::map<VirtualResourceHandle, uint64_t> ref_layer_masks_;
 
-        template<typename, fixed_string_view> friend class UniCommandTranspiler;
+        template<typename, fixed_string_view> friend class UniCommandTranspilerD3D12;
         friend UniCopyCommandTranspilerD3D12;
         friend class RenderGraph;
     };

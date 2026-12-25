@@ -13,7 +13,7 @@ namespace Prism {
               in_render_pass_(std::exchange(other.in_render_pass_, false)),
               sync_scopes_(std::move(other.sync_scopes_)),
               merged_auto_insert_barriers_(std::move(other.merged_auto_insert_barriers_)),
-              instancing_heap_handles_(std::move(other.instancing_heap_handles_)) {}
+              instancing_heap_handles_(std::move(other.instancing_heap_handles_)){}
         NO_COPY_MOVE_ASSIGNOP(UniGraphicsCommandList);
 
         void BeginRenderPass(const std::vector<UniColorAttachment>& color_attachments, const UniDepthStencilAttachment* depth_stencil = nullptr);
@@ -57,7 +57,7 @@ namespace Prism {
         std::deque<InsertBarrier> merged_auto_insert_barriers_;
         std::vector<std::function<void()>> instancing_heap_handles_;
 
-        template<typename, fixed_string_view> friend class UniCommandTranspiler;
+        template<typename, fixed_string_view> friend class UniCommandTranspilerD3D12;
         friend UniGraphicsCommandTranspilerD3D12;
         friend class RenderGraph;
     };

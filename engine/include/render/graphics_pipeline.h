@@ -674,11 +674,6 @@ namespace Prism
 
     };
 
-    struct GraphicsPipelineStorage {
-        ID3D12PipelineState* pso;
-        ID3D12RootSignature* signature;
-    };
-
     struct GraphicsPSO : GraphicsPipelineStorage {
         friend GraphicsPipelineManager;
 

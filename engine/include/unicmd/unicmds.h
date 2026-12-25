@@ -344,10 +344,12 @@ namespace Prism {
         uint64_t GetBufferIndex() const {
             return buffer_idx_;
         }
+
+        friend RenderGraph;
     };
 
     template<typename CommandListType, fixed_string_view TranspilerName>
-    struct UniCommandTranspiler {
+    struct UniCommandTranspilerD3D12 {
     private:
         static const FixedByteBuffer& RequireFrozenBuffer(const CommandListType& list) {
             if (!list.cmd_buffer_.has_value()) LFATAL("UniCommandTranspiler requires a closed UniCommandList");
@@ -359,7 +361,7 @@ namespace Prism {
         const FixedByteBuffer& buffer_;
         ByteBufferInputStream stream_;
 
-        UniCommandTranspiler(CommandListType& list, RenderContext& ctx)
+        UniCommandTranspilerD3D12(CommandListType& list, RenderContext& ctx)
             : list_(list),
               buffer_(RequireFrozenBuffer(list)),
               stream_(buffer_, 0, TranspilerName.view()) {}
@@ -396,6 +398,8 @@ namespace Prism {
             return r->GetLayers() == 1 ? (*r)[0] : (*r)[list_.GetBufferIndex()];
         }
 
+    public:
+
         static D3D12_RESOURCE_STATES TranslateState(UniResourceStates s) {
             if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return D3D12_RESOURCE_STATE_COMMON;
             uint32_t out = 0;
@@ -416,34 +420,45 @@ namespace Prism {
             return static_cast<D3D12_RESOURCE_STATES>(out);
         }
 
-        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(UniResourceTransitionBarrier barrier) const {
-            auto* res = ResolveResource(barrier.ref_resource, "ResourceBarrier");
-            const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
-            const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
-            if (before_uav && after_uav) {
+        template<typename Barrier>
+        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(Barrier& barrier) {
+            if constexpr (std::is_same_v<Barrier, UniResourceTransitionBarrier>) {
+                auto* res = ResolveResource(barrier.ref_resource.d3d12_resources, "ResourceBarrier");
+                const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
+                const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
+                if (before_uav && after_uav) {
+                    return D3D12_RESOURCE_BARRIER {
+                        .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        .UAV = {
+                            .pResource = res
+                        }
+                    };
+                }
+                const auto d3d_before = TranslateState(barrier.before);
+                const auto d3d_after = TranslateState(barrier.after);
+                if (d3d_before == d3d_after) return std::nullopt;
                 return D3D12_RESOURCE_BARRIER {
-                    .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    .UAV = {
-                        .pResource = res
+                    .Transition = {
+                        .pResource = res,
+                        .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        .StateBefore = d3d_before,
+                        .StateAfter = d3d_after
+                    }
+                };
+            } else if constexpr (std::is_same_v<Barrier, UniResourceAliasingBarrier>) {
+                return D3D12_RESOURCE_BARRIER {
+                    .Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    .Aliasing = {
+                        .pResourceBefore = ResolveResource(barrier.before->d3d12_resources, "ResourceBarrier"),
+                        .pResourceAfter = ResolveResource(barrier.after->d3d12_resources, "ResourceBarrier")
                     }
                 };
             }
-            const auto d3d_before = TranslateState(barrier.before);
-            const auto d3d_after = TranslateState(barrier.after);
-            if (d3d_before == d3d_after) return std::nullopt;
-            return D3D12_RESOURCE_BARRIER {
-                .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                .Transition = {
-                    .pResource = res,
-                    .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    .StateBefore = d3d_before,
-                    .StateAfter = d3d_after
-                }
-            };
         }
-    public:
 
         std::tuple<uint64_t, uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
             uint64_t max_graphics_value {};
@@ -487,6 +502,9 @@ namespace Prism {
 
             return { max_graphics_value, max_copy_value, max_compute_value };
         }
+        friend RenderGraph;
     };
+
+
 
 }

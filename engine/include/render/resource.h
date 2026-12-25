@@ -16,6 +16,7 @@
 #include "../microtrace.h"
 #include "../utils.h"
 #include "../io/alloc.h"
+#include "../unicmd/graphics_cmd_transpiler_d3d12.h"
 #include "../unicmd/unicmds.h"
 
 namespace Prism
@@ -58,6 +59,7 @@ namespace Prism
         const ResourceMemoryType mem_type;
         const std::optional<D3D12_CLEAR_VALUE> clear_value;
         const uint32_t layers;
+        UniResourceStates init_state;
         std::array<UniResourceStates, kMaxLayers> track_states;
         std::array<ID3D12Resource*, kMaxLayers> d3d12_resources;
 
@@ -86,6 +88,7 @@ namespace Prism
         std::array<std::atomic<uint64_t>, kMaxLayers> graphics_fence_values;
         std::array<std::atomic<uint64_t>, kMaxLayers> copy_fence_values;
         std::array<std::atomic<uint64_t>, kMaxLayers> compute_fence_values;
+        friend class TransientResourceMap;
         friend class ResourceManager;
     };
 
@@ -340,12 +343,38 @@ namespace Prism
     constexpr static uint64_t kTransientResourceMapBlockSizeHint = 1024;
 
     class TransientResourceMap {
+    public:
         constexpr static uint64_t kMinSliceSize = 64 * 1024;
+
+        struct TransientUsage {
+            uint64_t size;
+            uint64_t alignment;
+            uint64_t first_pass;
+            uint64_t last_pass;
+            VirtualResourceHandle resource;
+
+            bool operator==(const TransientUsage& other) const {
+                return resource == other.resource;
+            }
+
+            bool operator<(const TransientUsage& other) const {
+                return reinterpret_cast<uint64_t>(resource) < reinterpret_cast<uint64_t>(other.resource);
+            }
+        };
+
+        struct TransientAllocateInfo {
+            uint64_t begin_pass;
+            uint64_t end_pass;
+            uint64_t offset;
+            uint64_t size;
+            VirtualResourceHandle resource;
+            std::vector<UniResourceAliasingBarrier> aliasing_barriers {};
+        };
+    private:
 
         DXDevice& device_;
         uint64_t capacity_;
         ComPtr<ID3D12Heap> heap_;
-        std::deque<VirtualResource> resources_;
 
         struct FreeBlock {
             uint64_t offset;
@@ -360,6 +389,9 @@ namespace Prism
 
         std::vector<FreeBlock> free_blocks_;
         std::vector<DeadBlock> dead_blocks_;
+
+        std::set<TransientUsage> usages_;
+        std::vector<TransientAllocateInfo> alloc_infos_;
 
     public:
         TransientResourceMap(DXDevice& device, uint64_t capacity) : device_(device), capacity_(capacity) {
@@ -379,26 +411,33 @@ namespace Prism
             Reset();
         }
 
+        void UpdatePassUsage(VirtualResourceHandle h, uint64_t pass_id) {
+            TransientUsage search { .resource = h };
+            if (auto found = usages_.find(search); found == usages_.end()) {
+                const auto alloc_info = device_->GetResourceAllocationInfo(0, 1, &h->desc);
+                usages_.insert(TransientUsage{
+                    .size = alloc_info.SizeInBytes,
+                    .alignment = alloc_info.Alignment,
+                    .first_pass = pass_id,
+                    .last_pass = pass_id,
+                    .resource = h
+                });
+            } else {
+                found->last_pass = pass_id;
+            }
+        }
+
+        const std::vector<TransientAllocateInfo>& GetAllocateInfos() const {
+            return alloc_infos_;
+        }
+
         void Reset() {
+            usages_.clear();
+            alloc_infos_.clear();
             free_blocks_.clear();
             dead_blocks_.clear();
             free_blocks_.emplace_back(0, capacity_);
         }
-
-        struct TransientUsage {
-            uint64_t size;
-            uint64_t alignment;
-            uint64_t first_pass;
-            uint64_t last_pass;
-            VirtualResourceHandle resource;
-        };
-
-        struct TransientAllocateInfo {
-            uint64_t offset;
-            uint64_t size;
-            VirtualResourceHandle resource;
-            std::vector<UniResourceAliasingBarrier> aliasing_barriers {};
-        };
 
         std::string OutputDebugMap(const std::vector<TransientAllocateInfo>& alloc_info, uint64_t passes) {
             std::stringstream dbg_info;
@@ -413,12 +452,19 @@ namespace Prism
             return dbg_info.str();
         }
 
+        ID3D12Resource* CreatePlacedResource(const TransientAllocateInfo& ai) {
+            ID3D12Resource* res;
+            DXASSERT(device_->CreatePlacedResource(heap_.Detach(), ai.offset, &ai.resource->desc,
+                UniGraphicsCommandTranspilerD3D12::TranslateState(ai.resource->init_state),
+                ai.resource->clear_value.has_value() ? &ai.resource->clear_value.value() : nullptr, IID_PPV_ARGS(&res)));
+            return res;
+        }
+
         ID3D12Heap* GetHeap() const { return heap_.Get(); }
 
-        std::vector<TransientAllocateInfo> Build(const std::vector<TransientUsage>& usages, uint64_t passes) {
+        void Build(uint64_t passes) {
             Reset();
-            std::vector<TransientAllocateInfo> results(usages.size());
-            std::vector<FreeBlock> allocated_ranges(usages.size());
+            std::vector<FreeBlock> allocated_ranges(usages_.size());
 
             auto calc_aligned = [](uint64_t blk_offset, const TransientUsage& usage) -> std::pair<uint64_t, uint64_t> {
                 const uint64_t align = usage.alignment ? usage.alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -449,16 +495,16 @@ namespace Prism
 
             FORI(passes) {
                 if (i > 0) {
-                    for (size_t idx = 0; idx < usages.size(); ++idx) {
-                        if (usages[idx].last_pass + 1 == i) {
+                    for (size_t idx = 0; idx < usages_.size(); ++idx) {
+                        if (usages_[idx].last_pass + 1 == i) {
                             const auto& range = allocated_ranges[idx];
-                            free_range(range.offset, range.size, usages[idx].resource);
+                            free_range(range.offset, range.size, usages_[idx].resource);
                         }
                     }
                 }
 
-                for (size_t idx = 0; idx < usages.size(); ++idx) {
-                    const auto& usage = usages[idx];
+                for (size_t idx = 0; idx < usages_.size(); ++idx) {
+                    const auto& usage = usages_[idx];
                     if (usage.first_pass != i) continue;
 
                     auto best_fit_it = free_blocks_.end();
@@ -470,7 +516,7 @@ namespace Prism
                     }
                     if (best_fit_it == free_blocks_.end()) {
 #ifndef NDEBUG
-                        WriteStringIntoFile("TRANSIENT_MAP_DEBUGINFO.txt", OutputDebugMap(results, passes));
+                        WriteStringIntoFile("TRANSIENT_MAP_DEBUGINFO.txt", OutputDebugMap(passes));
 #endif
                         LFATAL("Cannot build transient resource map (capacity {} bytes): no free block for '{}' ({} bytes). Try to enlarge transient map size",
                             capacity_, usage.resource ? usage.resource->alias : "unknown", usage.size);
@@ -488,7 +534,9 @@ namespace Prism
                     }
 
                     allocated_ranges[idx] = FreeBlock { .offset = consumed_offset, .size = consumed_size };
-                    auto& alloc_info = results[idx];
+                    auto& alloc_info = alloc_infos_[idx];
+                    alloc_info.begin_pass = usage.begin_pass;
+                    alloc_info.end_pass = usage.end_pass;
                     alloc_info.offset = aligned_off;
                     alloc_info.size = usage.size;
 
@@ -513,7 +561,6 @@ namespace Prism
                     }
                 }
             }
-            return results;
         }
 
     private:

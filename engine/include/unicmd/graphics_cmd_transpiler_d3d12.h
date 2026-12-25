@@ -5,7 +5,7 @@
 #include "graphics_cmd_list.h"
 
 namespace Prism {
-    class UniGraphicsCommandTranspilerD3D12 : public UniCommandTranspiler<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
+    class UniGraphicsCommandTranspilerD3D12 : public UniCommandTranspilerD3D12<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
         uint64_t cmd_idx_ {};
         ID3D12DescriptorHeap* bound_srv_heap_ {};
 
@@ -20,8 +20,20 @@ namespace Prism {
             }
         }
 
+        struct InjectBarrier {
+            uint64_t cmd_idx;
+            D3D12_RESOURCE_BARRIER barrier;
+        };
+
+        std::vector<InjectBarrier> injected_barriers_;
+
     public:
-        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspiler(list, ctx) {}
+        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspilerD3D12(list, ctx) {}
+
+        template<typename Barrier>
+        void InjectBarrier(uint64_t cmd_idx, Barrier& barrier) {
+            injected_barriers_.emplace_back(cmd_idx, TranslateBarrier(barrier));
+        }
 
         void Translate(ID3D12GraphicsCommandList* list) {
             stream_.ReadPosition() = 0;
@@ -30,14 +42,22 @@ namespace Prism {
             for (const auto& instancing_handle_fn : list_.instancing_heap_handles_) {
                 instancing_handle_fn();
             }
+            std::ranges::sort(injected_barriers_, [](const auto& a, const auto& b) {
+                return a.cmd_idx < b.cmd_idx;
+            });
             uint16_t prefix;
             const auto& insert_barriers = list_.merged_auto_insert_barriers_;
             size_t barrier_idx = 0;
+            size_t inject_barrier_idx = 0;
             while (stream_.TryFetch(prefix)) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
                 while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
                     if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
                     ++barrier_idx;
+                }
+                while (inject_barrier_idx < injected_barriers_.size() && injected_barriers_[inject_barrier_idx].cmd_idx == cmd_idx_) {
+                    barriers.push_back(injected_barriers_[inject_barrier_idx].barrier);
+                    ++inject_barrier_idx;
                 }
                 if (!barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(barriers.size()), barriers.data());
                 switch (prefix) {
