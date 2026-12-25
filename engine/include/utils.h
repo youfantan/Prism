@@ -554,6 +554,11 @@ private:
     mutable std::mutex mtx_;
 };
 
+inline static void WriteStringIntoFile(const std::string& path, const std::string& str) {
+    std::ofstream o(path, std::ios::out | std::ios::binary);
+    o << str;
+}
+
 #define FORI(n) for (uint64_t i = 0; i < (n); ++i)
 
 constexpr static uint32_t kInvalidU32 = std::numeric_limits<uint32_t>::max();

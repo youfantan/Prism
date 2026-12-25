@@ -80,10 +80,15 @@ namespace Prism {
         PRESENT = 1u << 22,
     };
 
-    struct UniResourceBarrier {
+    struct UniResourceTransitionBarrier {
         UniResourceStates before;
         UniResourceStates after;
         VirtualResourceHandle ref_resource;
+    };
+
+    struct UniResourceAliasingBarrier {
+        VirtualResourceHandle before;
+        VirtualResourceHandle after;
     };
 
     enum class UniPrimitiveTopology : uint8_t {
@@ -411,7 +416,7 @@ namespace Prism {
             return static_cast<D3D12_RESOURCE_STATES>(out);
         }
 
-        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(UniResourceBarrier barrier) const {
+        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(UniResourceTransitionBarrier barrier) const {
             auto* res = ResolveResource(barrier.ref_resource, "ResourceBarrier");
             const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
             const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;

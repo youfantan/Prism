@@ -240,7 +240,7 @@ namespace Prism {
                     case UniGraphicsCommandPrefix_ResourceBarrier: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandResourceBarrier>(prefix);
                         if (cmd.barriers_count == 0) break;
-                        std::vector<UniResourceBarrier> uni_barriers(cmd.barriers_count);
+                        std::vector<UniResourceTransitionBarrier> uni_barriers(cmd.barriers_count);
                         TryFetchArray(uni_barriers.data(), cmd.barriers_count, prefix);
                         std::vector<D3D12_RESOURCE_BARRIER> d3d_barriers;
                         d3d_barriers.reserve(cmd.barriers_count);

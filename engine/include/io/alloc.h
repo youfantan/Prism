@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <d3d12.h>
 #include <typeinfo>
 #include <utility>
 
 #include "../microtrace.h"
+#include "../render/framework.h"
 
 namespace Prism {
     struct HeapAllocator {
@@ -447,6 +449,4 @@ namespace Prism {
             Reclaim(ptr);
         }
     };
-
-    
 }

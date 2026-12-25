@@ -337,6 +337,188 @@ namespace Prism
         friend ResidencyManager;
     };
 
+    constexpr static uint64_t kTransientResourceMapBlockSizeHint = 1024;
+
+    class TransientResourceMap {
+        constexpr static uint64_t kMinSliceSize = 64 * 1024;
+
+        DXDevice& device_;
+        uint64_t capacity_;
+        ComPtr<ID3D12Heap> heap_;
+        std::deque<VirtualResource> resources_;
+
+        struct FreeBlock {
+            uint64_t offset;
+            uint64_t size;
+        };
+
+        struct DeadBlock {
+            uint64_t beg;
+            uint64_t end;
+            VirtualResourceHandle owner;
+        };
+
+        std::vector<FreeBlock> free_blocks_;
+        std::vector<DeadBlock> dead_blocks_;
+
+    public:
+        TransientResourceMap(DXDevice& device, uint64_t capacity) : device_(device), capacity_(capacity) {
+            const D3D12_HEAP_DESC desc {
+                .SizeInBytes = capacity_,
+                .Properties = {
+                    .Type = D3D12_HEAP_TYPE_DEFAULT,
+                    .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                    .CreationNodeMask = 0,
+                    .VisibleNodeMask = 0
+                },
+                .Alignment = 0,
+                .Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES
+            };
+            DXASSERT(device_->CreateHeap(&desc, IID_PPV_ARGS(&heap_)));
+            Reset();
+        }
+
+        void Reset() {
+            free_blocks_.clear();
+            dead_blocks_.clear();
+            free_blocks_.emplace_back(0, capacity_);
+        }
+
+        struct TransientUsage {
+            uint64_t size;
+            uint64_t alignment;
+            uint64_t first_pass;
+            uint64_t last_pass;
+            VirtualResourceHandle resource;
+        };
+
+        struct TransientAllocateInfo {
+            uint64_t offset;
+            uint64_t size;
+            VirtualResourceHandle resource;
+            std::vector<UniResourceAliasingBarrier> aliasing_barriers {};
+        };
+
+        std::string OutputDebugMap(const std::vector<TransientAllocateInfo>& alloc_info, uint64_t passes) {
+            std::stringstream dbg_info;
+            dbg_info << std::format("{} {}\n", capacity_, passes);
+            for (auto& ai : alloc_info) {
+                dbg_info << std::format("{} {} {} {} ", ai.resource->alias, ai.offset, ai.size, ai.aliasing_barriers.size());
+                for (auto& ab : ai.aliasing_barriers) {
+                    dbg_info << ab.before->alias << " ";
+                }
+                dbg_info << std::endl;
+            }
+            return dbg_info.str();
+        }
+
+        ID3D12Heap* GetHeap() const { return heap_.Get(); }
+
+        std::vector<TransientAllocateInfo> Build(const std::vector<TransientUsage>& usages, uint64_t passes) {
+            Reset();
+            std::vector<TransientAllocateInfo> results(usages.size());
+            std::vector<FreeBlock> allocated_ranges(usages.size());
+
+            auto calc_aligned = [](uint64_t blk_offset, const TransientUsage& usage) -> std::pair<uint64_t, uint64_t> {
+                const uint64_t align = usage.alignment ? usage.alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                const uint64_t aligned_off = ((blk_offset + align - 1) / align) * align;
+                return { aligned_off, (aligned_off - blk_offset) + usage.size };
+            };
+
+            auto free_range = [this](uint64_t offset, uint64_t size, VirtualResourceHandle owner) {
+                auto next_it = std::ranges::lower_bound(free_blocks_, offset, {}, &FreeBlock::offset);
+                const bool merge_prev = (next_it != free_blocks_.begin()) && (std::prev(next_it)->offset + std::prev(next_it)->size == offset);
+                const bool merge_next = (next_it != free_blocks_.end()) && (offset + size == next_it->offset);
+
+                if (merge_prev && merge_next) {
+                    std::prev(next_it)->size += size + next_it->size;
+                    free_blocks_.erase(next_it);
+                } else if (merge_prev) {
+                    std::prev(next_it)->size += size;
+                } else if (merge_next) {
+                    next_it->offset = offset;
+                    next_it->size += size;
+                } else {
+                    free_blocks_.insert(next_it, FreeBlock { .offset = offset, .size = size });
+                }
+
+                auto dead_pos = std::ranges::lower_bound(dead_blocks_, offset, {}, &DeadBlock::beg);
+                dead_blocks_.insert(dead_pos, DeadBlock { .beg = offset, .end = offset + size, .owner = owner });
+            };
+
+            FORI(passes) {
+                if (i > 0) {
+                    for (size_t idx = 0; idx < usages.size(); ++idx) {
+                        if (usages[idx].last_pass + 1 == i) {
+                            const auto& range = allocated_ranges[idx];
+                            free_range(range.offset, range.size, usages[idx].resource);
+                        }
+                    }
+                }
+
+                for (size_t idx = 0; idx < usages.size(); ++idx) {
+                    const auto& usage = usages[idx];
+                    if (usage.first_pass != i) continue;
+
+                    auto best_fit_it = free_blocks_.end();
+                    for (auto fb_it = free_blocks_.begin(); fb_it != free_blocks_.end(); ++fb_it) {
+                        const auto [_, required] = calc_aligned(fb_it->offset, usage);
+                        if (required <= fb_it->size) {
+                            if (best_fit_it == free_blocks_.end() || best_fit_it->size > fb_it->size) best_fit_it = fb_it;
+                        }
+                    }
+                    if (best_fit_it == free_blocks_.end()) {
+#ifndef NDEBUG
+                        WriteStringIntoFile("TRANSIENT_MAP_DEBUGINFO.txt", OutputDebugMap(results, passes));
+#endif
+                        LFATAL("Cannot build transient resource map (capacity {} bytes): no free block for '{}' ({} bytes). Try to enlarge transient map size",
+                            capacity_, usage.resource ? usage.resource->alias : "unknown", usage.size);
+                    }
+
+                    const uint64_t consumed_offset = best_fit_it->offset;
+                    const auto [aligned_off, required] = calc_aligned(consumed_offset, usage);
+                    uint64_t consumed_size = best_fit_it->size;
+                    if (best_fit_it->size - required >= kMinSliceSize) {
+                        consumed_size = required;
+                        best_fit_it->offset = consumed_offset + required;
+                        best_fit_it->size -= required;
+                    } else {
+                        free_blocks_.erase(best_fit_it);
+                    }
+
+                    allocated_ranges[idx] = FreeBlock { .offset = consumed_offset, .size = consumed_size };
+                    auto& alloc_info = results[idx];
+                    alloc_info.offset = aligned_off;
+                    alloc_info.size = usage.size;
+
+                    const uint64_t alloc_beg = consumed_offset;
+                    const uint64_t alloc_end = consumed_offset + consumed_size;
+                    auto first = std::ranges::upper_bound(dead_blocks_, alloc_beg, {}, &DeadBlock::end);
+                    auto last = first;
+                    while (last != dead_blocks_.end() && last->beg < alloc_end) {
+                        auto& barriers = alloc_info.aliasing_barriers;
+                        const bool exists = std::ranges::any_of(barriers, [&](const auto& b) { return b.before == last->owner; });
+                        if (!exists) barriers.push_back({ .before = last->owner, .after = usage.resource });
+                        ++last;
+                    }
+                    if (first != last) {
+                        std::optional<DeadBlock> left_rem, right_rem;
+                        if (first->beg < alloc_beg) left_rem = DeadBlock { .beg = first->beg, .end = alloc_beg, .owner = first->owner };
+                        auto prev_last = std::prev(last);
+                        if (prev_last->end > alloc_end) right_rem = DeadBlock { .beg = alloc_end, .end = prev_last->end, .owner = prev_last->owner };
+                        auto insert_pos = dead_blocks_.erase(first, last);
+                        if (right_rem) insert_pos = dead_blocks_.insert(insert_pos, *right_rem);
+                        if (left_rem)  dead_blocks_.insert(insert_pos, *left_rem);
+                    }
+                }
+            }
+            return results;
+        }
+
+    private:
+    };
+
     class BindlessHeap {
         DXDevice& device_;
         ComPtr<ID3D12DescriptorHeap> heap_;

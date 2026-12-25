@@ -37,7 +37,7 @@ namespace Prism {
         void DrawIndexed(uint32_t indices_per_instance, uint32_t instance_count, uint32_t start_index_location, int32_t base_vertex_location, uint32_t start_instance_location);
         void CopyBuffer(const UniBufferCopyRegion& region);
         void CopyTexture(const UniTextureCopyRegion& region);
-        void ResourceBarrier(const std::vector<UniResourceBarrier>& barriers);
+        void ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers);
         void Close();
     private:
         bool in_render_pass_ { false };
@@ -50,7 +50,7 @@ namespace Prism {
 
         struct InsertBarrier {
             uint64_t cmd_idx;
-            UniResourceBarrier barrier;
+            UniResourceTransitionBarrier barrier;
         };
 
         std::deque<SynchronizeScope> sync_scopes_;

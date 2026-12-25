@@ -282,7 +282,7 @@ namespace Prism {
         ref_handles_.insert(region.dst);
     }
 
-    void UniGraphicsCommandList::ResourceBarrier(const std::vector<UniResourceBarrier>& barriers) {
+    void UniGraphicsCommandList::ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers) {
         UniGraphicsCommandResourceBarrier cmd {
             .barriers_count = barriers.size()
         };

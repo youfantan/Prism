@@ -35,7 +35,7 @@ namespace Prism {
     enum class UniPrimitiveTopology : uint8_t;
     enum class UniIndexFormat : uint8_t;
 
-    struct UniResourceBarrier;
+    struct UniResourceTransitionBarrier;
     struct UniColorAttachment;
     struct UniDepthStencilAttachment;
     struct UniViewport;
