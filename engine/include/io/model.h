@@ -7,8 +7,6 @@
 #include "../render/residency.h"
 
 namespace Prism {
-    constexpr static uint32_t kInvalidU32 = std::numeric_limits<uint32_t>::max();
-
     enum class AlphaMode : uint16_t {
         A_OPAQUE = 0, // Fuck microsoft
         A_MASK = 1,
@@ -65,6 +63,8 @@ namespace Prism {
     struct MotionDesc {
         Mat4DFP32 base_transform;
     };
+
+    static_assert(sizeof(PrimitiveDesc) == 48 && sizeof(MaterialDesc) == 128 && sizeof(MotionDesc) == 64);
 
     /* CPU side constant bindings */
 
@@ -270,7 +270,7 @@ namespace Prism {
                   primitive_desc_buffer_view(other.primitive_desc_buffer_view),
                   motion_desc_buffer_view(other.motion_desc_buffer_view),
                   images(std::move(other.images)) {}
-            NO_COPY_MOVE_ASSIGNOP(LoadedData);
+
             ~LoadedData() = default;
         };
         std::optional<LoadedData> loaded_data_opt;
@@ -294,6 +294,7 @@ namespace Prism {
         VirtualResourceHandle primitive_desc_ssbo {};
         VirtualResourceHandle motion_desc_ssbo {};
         uint64_t bindless_slot_start {};
+        std::vector<BindlessHeap::Handle> bindless_handles {};
 
         PrismModelResidencyAssets() = default;
         PrismModelResidencyAssets(const PrismModelResidencyAssets&) = delete;
@@ -306,7 +307,8 @@ namespace Prism {
               material_desc_ssbo(std::exchange(other.material_desc_ssbo, nullptr)),
               primitive_desc_ssbo(std::exchange(other.primitive_desc_ssbo, nullptr)),
               motion_desc_ssbo(std::exchange(other.motion_desc_ssbo, nullptr)),
-              bindless_slot_start(std::exchange(other.bindless_slot_start, 0)) {}
+              bindless_slot_start(std::exchange(other.bindless_slot_start, 0)),
+              bindless_handles(std::move(other.bindless_handles)) {}
         NO_COPY_MOVE_ASSIGNOP(PrismModelResidencyAssets);
 
         std::vector<uint64_t> GetDrawableInstanceIds() const {
@@ -318,7 +320,7 @@ namespace Prism {
         }
 
         struct DrawInfo {
-            uint32_t indices_offset;
+            uint32_t indices_offset; // in uint32 indices (start_index_location)
             uint32_t indices_count;
             DrawConsts dc;
         };
@@ -328,9 +330,9 @@ namespace Prism {
                 if (inst.id == inst_id) {
                     std::vector<DrawInfo> di(inst.primitives.size());
                     for (const auto [j, prim] : JointForEach(inst.primitives)) {
-                        di[j].indices_offset = prim.indices_offset;
+                        di[j].indices_offset = prim.indices_offset / static_cast<uint32_t>(sizeof(uint32_t));
                         di[j].indices_count = prim.indices_count;
-                        di[j].dc.bindless_slot_start = bindless_slot_start;
+                        di[j].dc.bindless_slot_start = static_cast<uint32_t>(bindless_slot_start);
                         di[j].dc.primitive_id = prim.primitive_id;
                     }
                     return di;
@@ -340,7 +342,32 @@ namespace Prism {
             return {};
         }
 
+        static uint64_t CalcMipSliceBytes(UniDataFormat fmt, uint32_t w, uint32_t h) {
+            switch (fmt) {
+                case UniDataFormat::BC4_UNORM:
+                    return static_cast<uint64_t>(std::max(1u, (w + 3u) / 4u)) * std::max(1u, (h + 3u) / 4u) * 8ull;
+                case UniDataFormat::BC5_UNORM:
+                case UniDataFormat::BC7_UNORM:
+                case UniDataFormat::BC7_UNORM_SRGB:
+                    return static_cast<uint64_t>(std::max(1u, (w + 3u) / 4u)) * std::max(1u, (h + 3u) / 4u) * 16ull;
+                case UniDataFormat::R16_FLOAT:
+                    return static_cast<uint64_t>(w) * h * 2ull;
+                case UniDataFormat::R32_FLOAT:
+                case UniDataFormat::D32_FLOAT:
+                case UniDataFormat::R8G8B8A8_UNORM:
+                case UniDataFormat::R8G8B8A8_UNORM_SRGB:
+                case UniDataFormat::R8G8B8A8_UINT:
+                    return static_cast<uint64_t>(w) * h * 4ull;
+                case UniDataFormat::R16G16B16A16_FLOAT:
+                    return static_cast<uint64_t>(w) * h * 8ull;
+                default:
+                    LFATAL("Unsupported UniDataFormat {} in CalcMipSliceBytes", static_cast<uint32_t>(fmt));
+                    return 0;
+            }
+        }
+
         void BindLoaded(BufferAllocator& alloc, ResidencyLoadAssets& load_assets) {
+            meta.fs.get().clear();
             meta.fs.get().seekg(meta.data_offset, std::ios::beg);
             loaded_data_opt.emplace(meta, alloc);
             const std::string vertex_buffer_alias(std::format("{}/VertexBuffer", name));
@@ -351,6 +378,7 @@ namespace Prism {
             const std::string texture_alias_fmt(std::format("{}/Texture #{{}}", name));
             auto& instance_data = loaded_data_opt.value();
             meta.fs.get().read(reinterpret_cast<char*>(instance_data.model_buffer.Data()), meta.data_len);
+            if (!meta.fs.get()) LFATAL("Failed reading binary data for model {}", name);
             load_assets.buffers.emplace_back(vertex_buffer_alias, instance_data.vertex_buffer_view, D3D12_RESOURCE_FLAG_NONE);
             load_assets.buffers.emplace_back(index_buffer_alias, instance_data.index_buffer_view, D3D12_RESOURCE_FLAG_NONE);
             load_assets.buffers.emplace_back(material_desc_ssbo_alias, instance_data.material_desc_buffer_view, D3D12_RESOURCE_FLAG_NONE);
@@ -358,23 +386,35 @@ namespace Prism {
             load_assets.buffers.emplace_back(motion_desc_ssbo_alias, instance_data.motion_desc_buffer_view, D3D12_RESOURCE_FLAG_NONE);
             for (const auto [i, tex] : JointForEach(meta.image_desc)) {
                 D3D12_RESOURCE_DESC desc = ResourceManager::Texture2DDesc(tex.width, tex.height, TranslateDataFormatD3D12(tex.format), tex.mip_count);
-                std::vector<ByteBufferSpanView> mips; // TODO: split mipmaps buffer view
+                std::vector<ByteBufferSpanView> mips;
+                mips.reserve(tex.mip_count);
+                const auto& full_tex_view = instance_data.images[i].buffer;
+                uint64_t mip_offset = 0;
+                for (uint16_t m = 0; m < tex.mip_count; ++m) {
+                    const uint32_t mip_w = std::max(1u, tex.width >> m);
+                    const uint32_t mip_h = std::max(1u, tex.height >> m);
+                    const uint64_t mip_bytes = CalcMipSliceBytes(tex.format, mip_w, mip_h);
+                    mips.push_back(full_tex_view.Subspan(mip_offset, mip_bytes));
+                    mip_offset += mip_bytes;
+                }
                 load_assets.textures.emplace_back(std::vformat(texture_alias_fmt, std::make_format_args(i)), desc, std::move(mips));
             }
-            load_assets.ready.store(true);
+            load_assets.ready.store(true, std::memory_order_release);
         }
 
         void BindUploaded(const ResidencyUploadAssets& upload_assets) {
             if (upload_assets.ready) {
-                {
-                    auto take = std::move(loaded_data_opt.value()); // Clear loaded data
-                }
+                loaded_data_opt.reset();
                 vertex_buffer_ssbo = upload_assets.buffers[0];
                 index_buffer_ssbo = upload_assets.buffers[1];
                 material_desc_ssbo = upload_assets.buffers[2];
                 primitive_desc_ssbo = upload_assets.buffers[3];
                 motion_desc_ssbo = upload_assets.buffers[4];
                 bindless_slot_start = upload_assets.bindless_base_slot;
+                bindless_handles.resize(upload_assets.bindless_count);
+                for (uint32_t i = 0; i < upload_assets.bindless_count; ++i) {
+                    bindless_handles[i] = upload_assets.bindless_base_slot + i;
+                }
             }
         }
     };
@@ -416,7 +456,10 @@ namespace Prism {
 
             PrismModelSerialize::PrismModelDesc model_desc;
             streaming_read(model_desc);
-            assets.name = model_desc.name;
+            if (std::memcmp(model_desc.magic, "PRISM", 6) != 0) {
+                LFATAL("Failed to parse model {}: invalid PRISM magic header", path);
+            }
+            assets.name.assign(model_desc.name, strnlen(model_desc.name, sizeof(model_desc.name)));
             assets.meta.full_len = static_cast<uint32_t>(full_len);
             assets.meta.Init(model_desc);
             streaming_fetch_vector(assets.meta.image_desc);

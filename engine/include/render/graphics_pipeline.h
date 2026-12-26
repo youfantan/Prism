@@ -24,6 +24,7 @@ namespace Prism
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
         constexpr static bool OccupiesRootParam = true;
+        constexpr static bool BindBeforeRootSignature = false;
         constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         constexpr static UniResourceStates DefaultStates() {
             return UniResourceStates::CONSTANT_BUFFER;
@@ -31,10 +32,12 @@ namespace Prism
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
-            UniResourceStates required_states;
+            uint64_t offset { 0 };
+            UniResourceStates required_states { UniResourceStates::UNDEFINED };
         } binding;
 
-        ConstantBufferBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding{ handle, required_states } {}
+        ConstantBufferBinding(VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates required_states = UniResourceStates::UNDEFINED)
+            : binding { handle, offset, required_states } {}
         ConstantBufferBinding(const ConstantBufferBinding&) = delete;
         ConstantBufferBinding(ConstantBufferBinding&& other) noexcept : binding(std::move(other.binding)) {
             other.binding.res_handle = nullptr;
@@ -53,7 +56,8 @@ namespace Prism
         }
 
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ConstantBufferBinding& real) {
-            cmdlist.BindConstantBuffer(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
+            cmdlist.BindConstantBuffer(rpi, real.binding.res_handle, real.binding.offset,
+                real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
         }
     };
 
@@ -63,6 +67,7 @@ namespace Prism
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
         constexpr static bool OccupiesRootParam = true;
+        constexpr static bool BindBeforeRootSignature = false;
         constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         constexpr static UniResourceStates DefaultStates() {
             if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
@@ -108,6 +113,7 @@ namespace Prism
         constexpr static uint32_t RegSpace = ShaderRegSpace;
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
         constexpr static bool OccupiesRootParam = true;
+        constexpr static bool BindBeforeRootSignature = false;
         constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         constexpr static UniResourceStates DefaultStates() {
             return UniResourceStates::GRAPHICS_UAV;
@@ -145,6 +151,7 @@ namespace Prism
     struct BindlessHeapBinding {
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
         constexpr static bool OccupiesRootParam = false;
+        constexpr static bool BindBeforeRootSignature = true;
         constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
         constexpr static UniResourceStates DefaultStates() {
             if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
@@ -187,6 +194,7 @@ namespace Prism
         constexpr static uint32_t Num32BitValues = static_cast<uint32_t>(sizeof(T) / 4);
         constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
         constexpr static bool OccupiesRootParam = true;
+        constexpr static bool BindBeforeRootSignature = false;
         constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
         struct RuntimeBinding {
@@ -250,10 +258,23 @@ namespace Prism
             return 0;
         }
 
+        static void BindPrePipelineCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
+            auto bind = [&cmdlist]<typename Binding>(const Binding& binding) {
+                if constexpr (Binding::BindBeforeRootSignature) {
+                    Binding::BindGraphicsCommands(cmdlist, 0, binding);
+                }
+            };
+            std::apply([&](const auto&... values) {
+                (bind(values), ...);
+            }, real.storage);
+        }
+
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
             uint32_t rpi {};
             auto bind = [&cmdlist, &rpi]<typename Binding>(const Binding& binding) {
-                Binding::BindGraphicsCommands(cmdlist, rpi, binding);
+                if constexpr (!Binding::BindBeforeRootSignature) {
+                    Binding::BindGraphicsCommands(cmdlist, rpi, binding);
+                }
                 if constexpr (Binding::OccupiesRootParam) ++rpi;
             };
             std::apply([&](const auto&... values) {
@@ -664,6 +685,10 @@ namespace Prism
         GraphicsPipelineBindings(GraphicsPipelineBindings&& other) noexcept : ia_dependencies(std::move(other.ia_dependencies)), resource_dependencies(std::move(other.resource_dependencies)) {}
         NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineBindings);
 
+        void PrefillPrePipelineBindingCommands(UniGraphicsCommandList& cmdlist) const {
+            GraphicsPipelineResourceDependencies<ResourceBindings...>::BindPrePipelineCommands(cmdlist, resource_dependencies);
+        }
+
         void PrefillGraphicsResourceBindingCommands(UniGraphicsCommandList& cmdlist) const {
             GraphicsPipelineResourceDependencies<ResourceBindings...>::BindGraphicsCommands(cmdlist, resource_dependencies);
         }
@@ -717,6 +742,7 @@ namespace Prism
             DXASSERT(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
             prefill = [this](UniGraphicsCommandList& cmdlist, const void* pbound) {
                 const Bindings& bound = *static_cast<const Bindings*>(pbound);
+                bound.PrefillPrePipelineBindingCommands(cmdlist);
                 cmdlist.SetPipelineState({ .pso = pso, .signature = signature });
                 bound.PrefillGraphicsIABindingCommands(cmdlist);
                 bound.PrefillGraphicsResourceBindingCommands(cmdlist);

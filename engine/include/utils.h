@@ -6,6 +6,7 @@
 #include <concepts>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <source_location>
@@ -474,9 +475,10 @@ constexpr std::array<T, N> union_init_array(const T& value) {
 
 template<typename T, uint64_t N>
 constexpr std::array<T, N> vector_to_array(const std::vector<T>& v) {
-    return [&]<size_t... Is>(std::index_sequence<Is...>) -> std::array<T, N> {
-        return {{ (static_cast<void>(Is), v[Is])... }};
-    }(std::make_index_sequence<N>{});
+    std::array<T, N> result {};
+    const size_t n = v.size() < N ? v.size() : static_cast<size_t>(N);
+    for (size_t i = 0; i < n; ++i) result[i] = v[i];
+    return result;
 }
 
 

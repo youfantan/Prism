@@ -1,8 +1,10 @@
+#include "../../include/render/resource.h"
+
 #include <algorithm>
 #include <sstream>
 
-#include "../../include/render/resource.h"
 #include "../../include/types.h"
+#include "../../include/unicmd/unicmd_types_transpiler_d3d12.h"
 
 namespace Prism {
     VirtualResource::VirtualResource(const std::string& alias, const D3D12_RESOURCE_DESC& desc,
@@ -78,7 +80,10 @@ namespace Prism {
         return alias == other.alias;
     }
 
-    /* ResourceManager */
+
+    void ResourceManager::GCWorker::Dispatch() {
+        mgr_.CleanResource();
+    }
 
     void ResourceManager::CleanResourceUnlocked() {
         std::erase_if(dying_resources_, [this](VirtualResourceHandle handle) {
@@ -89,12 +94,21 @@ namespace Prism {
                     return false;
                 }
             }
-            if (handle->mem_type == ResourceMemoryType::UPLOAD) {
-                for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimUpload(handle->GetResourcePtr(i));
-            } else if (handle->mem_type == ResourceMemoryType::REMOTE) {
-                for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimRemote(handle->GetResourcePtr(i));
-            } else if (handle->mem_type == ResourceMemoryType::READBACK) {
-                for (uint64_t i = 0; i < handle->layers; ++i) res_allocator_.ReclaimReadback(handle->GetResourcePtr(i));
+            if (handle->instanced) {
+                if (handle->mem_type == ResourceMemoryType::UPLOAD) {
+                    for (uint64_t i = 0; i < handle->layers; ++i) upload_buffer_map_.Reclaim(handle->GetResourcePtr(i));
+                } else if (handle->mem_type == ResourceMemoryType::REMOTE) {
+                    const bool is_residency = handle->lifetime_type == ResourceLifetimeType::RESIDENCY;
+                    if (handle->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                        auto& map = is_residency ? residency_buffer_map_ : persist_buffer_map_;
+                        for (uint64_t i = 0; i < handle->layers; ++i) map.Reclaim(handle->GetResourcePtr(i));
+                    } else {
+                        auto& map = is_residency ? residency_texture_map_ : persist_texture_map_;
+                        for (uint64_t i = 0; i < handle->layers; ++i) map.Reclaim(handle->GetResourcePtr(i));
+                    }
+                } else if (handle->mem_type == ResourceMemoryType::READBACK) {
+                    for (uint64_t i = 0; i < handle->layers; ++i) readback_buffer_map_.Reclaim(handle->GetResourcePtr(i));
+                }
             }
             LDEBUG("Destroyed a virtual resource: alias '{}' with {} layers", handle->alias, handle->layers);
             ram_allocator_.Deconstruct(handle);
@@ -102,8 +116,26 @@ namespace Prism {
         });
     }
 
-    ResourceManager::ResourceManager(FenceSet& fences, RenderContext& rctx, RAMAllocator&& ram_alloc, ResAllocator&& res_alloc)
-        : fences_(fences), rctx_(rctx), ram_allocator_(std::move(ram_alloc)), res_allocator_(std::move(res_alloc)) {}
+    ResourceManager::ResourceManager(FenceSet& fences, RenderContext& rctx, TopGRAMAllocator& top_gram, WorkerGroup& wg, uint64_t resources_hint,
+        uint64_t persist_buffer_size, uint64_t persist_texture_size,
+        uint64_t residency_buffer_size, uint64_t residency_texture_size)
+        : fences_(fences), rctx_(rctx), top_gram_(top_gram), wg_(wg), ram_allocator_(resources_hint),
+          persist_buffer_map_(top_gram.GetDevice(), top_gram.GetPersistBufferHeap(), 0, persist_buffer_size, "PersistBufferMap"),
+          persist_texture_map_(top_gram.GetDevice(), top_gram.GetPersistTextureHeap(), 0, persist_texture_size, "PersistTextureMap"),
+          residency_buffer_map_(top_gram.GetDevice(), top_gram.GetPersistBufferHeap(), persist_buffer_size, residency_buffer_size, "ResidencyBufferMap"),
+          residency_texture_map_(top_gram.GetDevice(), top_gram.GetPersistTextureHeap(), persist_texture_size, residency_texture_size, "ResidencyTextureMap"),
+          upload_buffer_map_(top_gram.GetDevice(), top_gram.GetUploadHeap(), 0, top_gram.GetProfile().upload_size, "UploadBufferMap"),
+          readback_buffer_map_(top_gram.GetDevice(), top_gram.GetReadbackHeap(), 0, top_gram.GetProfile().readback_size, "ReadbackBufferMap"),
+          gc_handle_(wg.Add(GCWorker(*this))) {
+        if (persist_buffer_size + residency_buffer_size > top_gram.GetProfile().persist_buffer_size) {
+            LFATAL("ResourceManager buffer budget ({} + {} = {}) exceeds TopGRAMAllocator persist_buffer_size ({})",
+                persist_buffer_size, residency_buffer_size, persist_buffer_size + residency_buffer_size, top_gram.GetProfile().persist_buffer_size);
+        }
+        if (persist_texture_size + residency_texture_size > top_gram.GetProfile().persist_texture_size) {
+            LFATAL("ResourceManager texture budget ({} + {} = {}) exceeds TopGRAMAllocator persist_texture_size ({})",
+                persist_texture_size, residency_texture_size, persist_texture_size + residency_texture_size, top_gram.GetProfile().persist_texture_size);
+        }
+    }
 
     D3D12_RESOURCE_DESC ResourceManager::BufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags) {
         D3D12_RESOURCE_DESC desc {
@@ -149,7 +181,10 @@ namespace Prism {
         std::lock_guard lock(mtx_);
         RUNTIME_ASSERT(!resources.empty());
         auto* t = ram_allocator_.Construct(alias, resources.back()->GetDesc(), lifetime_type, mem_type, static_cast<uint32_t>(resources.size()), initial_states, resources);
-        if (mem_type == ResourceMemoryType::HOSTED_UPLOAD || mem_type == ResourceMemoryType::HOSTED_READBACK) {
+        if (mem_type == ResourceMemoryType::HOSTED_UPLOAD) {
+            constexpr D3D12_RANGE read_range { 0, 0 };
+            for (uint32_t i = 0; i < t->layers; ++i) DXASSERT(t->d3d12_resources[i]->Map(0, &read_range, &t->mapped[i]));
+        } else if (mem_type == ResourceMemoryType::HOSTED_READBACK) {
             for (uint32_t i = 0; i < t->layers; ++i) DXASSERT(t->d3d12_resources[i]->Map(0, nullptr, &t->mapped[i]));
         }
         LDEBUG("Instanced a existed resource: alias '{}' with {} layers", t->alias, t->layers);
@@ -181,19 +216,29 @@ namespace Prism {
         if (res->instanced) return res;
         std::vector<ID3D12Resource*> res_ptrs(res->layers);
         if (res->mem_type == ResourceMemoryType::UPLOAD) {
-            for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateUpload(res->desc);
+            for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = upload_buffer_map_.Allocate(res->desc, D3D12_RESOURCE_STATE_GENERIC_READ);
         } else if (res->mem_type == ResourceMemoryType::REMOTE) {
-            const D3D12_CLEAR_VALUE* cv = res->clear_value.has_value() ? &res->clear_value.value() : nullptr;
-            for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateRemote(res->desc, D3D12_RESOURCE_STATE_COMMON, cv);
+            const bool is_residency = res->lifetime_type == ResourceLifetimeType::RESIDENCY;
+            if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                auto& map = is_residency ? residency_buffer_map_ : persist_buffer_map_;
+                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, D3D12_RESOURCE_STATE_COMMON);
+            } else {
+                auto& map = is_residency ? residency_texture_map_ : persist_texture_map_;
+                const D3D12_CLEAR_VALUE* cv = res->clear_value.has_value() ? &res->clear_value.value() : nullptr;
+                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, D3D12_RESOURCE_STATE_COMMON, cv);
+            }
         } else if (res->mem_type == ResourceMemoryType::READBACK) {
-            for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = res_allocator_.AllocateReadback(res->desc);
+            for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = readback_buffer_map_.Allocate(res->desc, D3D12_RESOURCE_STATE_COPY_DEST);
         } else {
             LFATAL("Cannot instance HOSTED resource (alias '{}'): hosted resources must be created via HostResource", res->alias);
         }
         res->instanced = true;
         for (uint32_t i = 0; i < res->layers; ++i) {
             res->d3d12_resources[i] = res_ptrs[i];
-            if (res->mem_type == ResourceMemoryType::UPLOAD || res->mem_type == ResourceMemoryType::READBACK) {
+            if (res->mem_type == ResourceMemoryType::UPLOAD) {
+                constexpr D3D12_RANGE read_range { 0, 0 };
+                DXASSERT(res_ptrs[i]->Map(0, &read_range, &res->mapped[i]));
+            } else if (res->mem_type == ResourceMemoryType::READBACK) {
                 DXASSERT(res_ptrs[i]->Map(0, nullptr, &res->mapped[i]));
             }
         }
@@ -233,11 +278,28 @@ namespace Prism {
         return ram_allocator_;
     }
 
-    ResourceManager::ResAllocator& ResourceManager::GetGRAMAllocator() {
-        return res_allocator_;
+    TopGRAMAllocator& ResourceManager::GetTopGRAMAllocator() const {
+        return top_gram_;
+    }
+
+    uint64_t ResourceManager::GetPersistBufferBudget() const {
+        return persist_buffer_map_.GetCapacity();
+    }
+
+    uint64_t ResourceManager::GetPersistTextureBudget() const {
+        return persist_texture_map_.GetCapacity();
+    }
+
+    uint64_t ResourceManager::GetResidencyBufferBudget() const {
+        return residency_buffer_map_.GetCapacity();
+    }
+
+    uint64_t ResourceManager::GetResidencyTextureBudget() const {
+        return residency_texture_map_.GetCapacity();
     }
 
     ResourceManager::~ResourceManager() {
+        gc_handle_.Cancel();
         {
             std::lock_guard lock(mtx_);
             for (auto handle : resource_handles_) dying_resources_.push_back(handle);
@@ -250,27 +312,54 @@ namespace Prism {
         }
     }
 
-    /* TransientResourceMap */
+    ConstantResourceMap::ConstantResourceMap(ResourceManager& res_mgr, const std::string& alias, uint64_t capacity)
+        : res_mgr_(res_mgr), capacity_(capacity),
+          buffer_res_(res_mgr.DeclareResource(alias, ResourceManager::BufferDesc(capacity),
+              ResourceLifetimeType::PERSIST, ResourceMemoryType::UPLOAD, 1)) {
+        res_mgr_.InstancingResource(buffer_res_);
+        mapped_ptr_ = static_cast<uint8_t*>(buffer_res_->GetMapped(0));
+    }
 
-    TransientResourceMap::TransientResourceMap(DXDevice& device, uint64_t capacity) : device_(device), capacity_(capacity) {
-        const D3D12_HEAP_DESC desc {
-            .SizeInBytes = capacity_,
-            .Properties = {
-                .Type = D3D12_HEAP_TYPE_DEFAULT,
-                .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
-                .CreationNodeMask = 0,
-                .VisibleNodeMask = 0
-            },
-            .Alignment = 0,
-            .Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES
-        };
-        DXASSERT(device_->CreateHeap(&desc, IID_PPV_ARGS(&heap_)));
+    ConstantResourceMap::ConstantResourceMap(ConstantResourceMap&& other) noexcept
+        : res_mgr_(other.res_mgr_), capacity_(other.capacity_),
+          buffer_res_(std::exchange(other.buffer_res_, nullptr)),
+          mapped_ptr_(std::exchange(other.mapped_ptr_, nullptr)),
+          cursor_(std::exchange(other.cursor_, 0)) {}
+
+    ConstantResourceMap::Allocation ConstantResourceMap::Allocate(uint64_t bytes) {
+        const uint64_t aligned_offset = (cursor_ + 255ull) & ~255ull;
+        const uint64_t aligned_size = (bytes + 255ull) & ~255ull;
+        if (aligned_offset + aligned_size > capacity_) {
+            LFATAL("ConstantResourceMap out of memory (capacity {} bytes, requested {} bytes)", capacity_, aligned_size);
+        }
+        cursor_ = aligned_offset + aligned_size;
+        return { .resource = buffer_res_, .offset = aligned_offset, .ptr = mapped_ptr_ + aligned_offset };
+    }
+
+    void ConstantResourceMap::Reset() {
+        cursor_ = 0;
+    }
+
+    uint64_t ConstantResourceMap::Used() const {
+        return cursor_;
+    }
+
+    uint64_t ConstantResourceMap::Capacity() const {
+        return capacity_;
+    }
+
+    ConstantResourceMap::~ConstantResourceMap() {
+        if (buffer_res_ != nullptr) res_mgr_.DestroyResource(buffer_res_);
+    }
+
+
+    TransientResourceMap::TransientResourceMap(DXDevice& device, ID3D12Heap* heap, uint64_t capacity)
+        : device_(device), heap_(heap), capacity_(capacity) {
         Reset();
     }
 
     TransientResourceMap::TransientResourceMap(TransientResourceMap&& other) noexcept
-        : device_(other.device_), capacity_(other.capacity_), heap_(std::move(other.heap_)),
+        : device_(other.device_), heap_(std::exchange(other.heap_, nullptr)), capacity_(other.capacity_),
           free_blocks_(std::move(other.free_blocks_)), dead_blocks_(std::move(other.dead_blocks_)),
           usages_(std::move(other.usages_)), alloc_infos_(std::move(other.alloc_infos_)) {}
 
@@ -318,14 +407,16 @@ namespace Prism {
 
     ID3D12Resource* TransientResourceMap::CreatePlacedResource(const TransientAllocateInfo& ai) {
         ID3D12Resource* res = nullptr;
-        DXASSERT(device_->CreatePlacedResource(heap_.Get(), ai.offset, &ai.resource->desc,
+        DXASSERT(device_->CreatePlacedResource(heap_, ai.offset, &ai.resource->desc,
             TranslateStateD3D12(ai.resource->init_state),
             ai.resource->clear_value.has_value() ? &ai.resource->clear_value.value() : nullptr, IID_PPV_ARGS(&res)));
+        ai.resource->d3d12_resources[0] = res;
+        ai.resource->instanced = true;
         return res;
     }
 
     ID3D12Heap* TransientResourceMap::GetHeap() const {
-        return heap_.Get();
+        return heap_;
     }
 
     void TransientResourceMap::Build(uint64_t passes) {

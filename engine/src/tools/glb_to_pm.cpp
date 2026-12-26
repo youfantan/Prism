@@ -1,5 +1,5 @@
 #include "../../include/utils.h"
-#include "../../include/io/alloc.h"
+#include "../../include/io/ram_alloc.h"
 #include "../../include/io/buffer.h"
 #include "../../include/io/model.h"
 #include "../../include/io/image.h"

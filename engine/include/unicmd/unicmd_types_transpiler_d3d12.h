@@ -48,14 +48,21 @@ namespace Prism {
     }
 
     template<typename Barrier>
-    requires (std::is_same_v<Barrier, UniResourceTransitionBarrier> || std::is_same_v<Barrier, UniResourceAliasingBarrier>)
-    std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrierD3D12(Barrier &barrier) {
-        if constexpr (std::is_same_v<Barrier, UniResourceTransitionBarrier>) {
-            auto *res = ResolveResource(barrier.ref_resource.d3d12_resources, "ResourceBarrier");
+    requires (std::is_same_v<std::remove_cvref_t<Barrier>, UniResourceTransitionBarrier> ||
+              std::is_same_v<std::remove_cvref_t<Barrier>, UniResourceAliasingBarrier>)
+    std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrierD3D12(const Barrier& barrier, uint64_t buffer_idx) {
+        auto resolve = [buffer_idx](VirtualResourceHandle h) -> ID3D12Resource* {
+            if (h == nullptr || !h->Instanced()) {
+                LFATAL("Cannot translate 'ResourceBarrier': resource or real handle is nullptr");
+            }
+            return h->GetResourcePtr(static_cast<uint32_t>(buffer_idx));
+        };
+        if constexpr (std::is_same_v<std::remove_cvref_t<Barrier>, UniResourceTransitionBarrier>) {
+            auto* res = resolve(barrier.ref_resource);
             const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
             const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
             if (before_uav && after_uav) {
-                return D3D12_RESOURCE_BARRIER{
+                return D3D12_RESOURCE_BARRIER {
                     .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     .UAV = {
@@ -66,7 +73,7 @@ namespace Prism {
             const auto d3d_before = TranslateStateD3D12(barrier.before);
             const auto d3d_after = TranslateStateD3D12(barrier.after);
             if (d3d_before == d3d_after) return std::nullopt;
-            return D3D12_RESOURCE_BARRIER{
+            return D3D12_RESOURCE_BARRIER {
                 .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 .Transition = {
@@ -77,12 +84,12 @@ namespace Prism {
                 }
             };
         } else {
-            return D3D12_RESOURCE_BARRIER{
+            return D3D12_RESOURCE_BARRIER {
                 .Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                 .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 .Aliasing = {
-                    .pResourceBefore = ResolveResource(barrier.before->d3d12_resources, "ResourceBarrier"),
-                    .pResourceAfter = ResolveResource(barrier.after->d3d12_resources, "ResourceBarrier")
+                    .pResourceBefore = resolve(barrier.before),
+                    .pResourceAfter = resolve(barrier.after)
                 }
             };
         }
@@ -108,7 +115,7 @@ namespace Prism {
 
     template<typename UniCommandListType>
     struct UniCommandListTrait {
-        static_assert("Illgal UniCommnadListType");
+        static_assert(!sizeof(UniCommandListType*), "Illegal UniCommandListType");
     };
 
     template<>

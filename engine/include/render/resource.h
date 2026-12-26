@@ -10,14 +10,13 @@
 #include <vector>
 
 #include "context.h"
+#include "../io/gram_alloc.h"
 #include "sync.h"
 #include "../types.h"
 #include "../base.h"
 #include "../microtrace.h"
 #include "../utils.h"
-#include "../io/alloc.h"
-#include "../unicmd/unicmds.h"
-#include "../unicmd/unicmd_types_transpiler_d3d12.h"
+#include "../io/ram_alloc.h"
 
 namespace Prism
 {
@@ -36,6 +35,7 @@ namespace Prism
 
     enum class ResourceLifetimeType : uint8_t {
         PERSIST,
+        RESIDENCY,
         TRANSIENT,
     };
 
@@ -92,78 +92,45 @@ namespace Prism
         friend class ResourceManager;
     };
 
-    class CommonDXAllocator {
-        DXDevice& device_;
-
-        ID3D12Resource* AllocateCommitted(
-            D3D12_HEAP_TYPE heap_type,
-            const D3D12_RESOURCE_DESC& desc,
-            D3D12_RESOURCE_STATES initial_state,
-            const D3D12_CLEAR_VALUE* clear_value = nullptr
-        ) {
-            D3D12_HEAP_PROPERTIES heap_props {
-                .Type = heap_type,
-                .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
-                .CreationNodeMask = 1,
-                .VisibleNodeMask = 1
-            };
-            ID3D12Resource* resource = nullptr;
-            DXASSERT(device_->CreateCommittedResource(
-                &heap_props,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                initial_state,
-                clear_value,
-                IID_PPV_ARGS(&resource)
-            ));
-            return resource;
-        }
-    public:
-        explicit CommonDXAllocator(DXDevice& device) : device_(device) {}
-
-        ID3D12Resource* AllocateUpload(const D3D12_RESOURCE_DESC& desc) {
-            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Upload heap resource must be a BUFFER, got dimension {}", static_cast<uint32_t>(desc.Dimension));
-            }
-            return AllocateCommitted(D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
-        }
-
-        ID3D12Resource* AllocateRemote(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES initial_state = D3D12_RESOURCE_STATE_COMMON, const D3D12_CLEAR_VALUE* clear_value = nullptr) {
-            return AllocateCommitted(D3D12_HEAP_TYPE_DEFAULT, desc, initial_state, clear_value);
-        }
-
-        ID3D12Resource* AllocateReadback(const D3D12_RESOURCE_DESC& desc) {
-            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Readback heap resource must be a BUFFER, got dimension {}", static_cast<uint32_t>(desc.Dimension));
-            }
-            return AllocateCommitted(D3D12_HEAP_TYPE_READBACK, desc, D3D12_RESOURCE_STATE_COPY_DEST);
-        }
-
-        void ReclaimUpload(ID3D12Resource* resource) { if (resource != nullptr) resource->Release(); }
-        void ReclaimRemote(ID3D12Resource* resource) { if (resource != nullptr) resource->Release(); }
-        void ReclaimReadback(ID3D12Resource* resource) { if (resource != nullptr) resource->Release(); }
-    };
-
     constexpr static uint64_t ResourcesCountHint = 128;
 
     class ResourceManager {
     public:
-        using RAMAllocator = FixedPoolAllocator<HeapAllocator, VirtualResource, ResourcesCountHint>;
-        using ResAllocator = CommonDXAllocator;
+        using RAMAllocator = FixedPoolAllocator<HeapAllocator, VirtualResource>;
     private:
+        class GCWorker {
+            ResourceManager& mgr_;
+        public:
+            explicit GCWorker(ResourceManager& mgr) : mgr_(mgr) {}
+            GCWorker(const GCWorker&) = delete;
+            GCWorker(GCWorker&& other) noexcept : mgr_(other.mgr_) {}
+            NO_COPY_MOVE_ASSIGNOP(GCWorker);
+            void Dispatch();
+            ~GCWorker() = default;
+        };
+
         FenceSet& fences_;
         RenderContext& rctx_;
+        TopGRAMAllocator& top_gram_;
+        WorkerGroup& wg_;
         RAMAllocator ram_allocator_;
-        ResAllocator res_allocator_;
+        BufferResourceMap persist_buffer_map_;
+        TextureResourceMap persist_texture_map_;
+        BufferResourceMap residency_buffer_map_;
+        TextureResourceMap residency_texture_map_;
+        BufferResourceMap upload_buffer_map_;
+        BufferResourceMap readback_buffer_map_;
         std::deque<VirtualResourceHandle> resource_handles_;
         std::deque<VirtualResourceHandle> dying_resources_;
         std::mutex mtx_;
+        WorkerGroup::DispatchableHandle<GCWorker> gc_handle_;
 
         void CleanResourceUnlocked();
 
     public:
-        ResourceManager(FenceSet& fences, RenderContext& rctx, RAMAllocator&& ram_alloc, ResAllocator&& res_alloc);
+        ResourceManager(FenceSet& fences, RenderContext& rctx, TopGRAMAllocator& top_gram, WorkerGroup& wg, uint64_t resources_hint,
+            uint64_t persist_buffer_size, uint64_t persist_texture_size,
+            uint64_t residency_buffer_size, uint64_t residency_texture_size);
         NO_COPY_MOVE(ResourceManager);
 
         static D3D12_RESOURCE_DESC BufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
@@ -183,11 +150,41 @@ namespace Prism
         void DestroyResource(VirtualResourceHandle res);
         void CleanResource();
         RAMAllocator& GetRAMAllocator();
-        ResAllocator& GetGRAMAllocator();
+        TopGRAMAllocator& GetTopGRAMAllocator() const;
+        uint64_t GetPersistBufferBudget() const;
+        uint64_t GetPersistTextureBudget() const;
+        uint64_t GetResidencyBufferBudget() const;
+        uint64_t GetResidencyTextureBudget() const;
         ~ResourceManager();
 
         friend UploadRingBuffer;
         friend ResidencyManager;
+    };
+
+
+    class ConstantResourceMap {
+        ResourceManager& res_mgr_;
+        uint64_t capacity_;
+        VirtualResourceHandle buffer_res_ { nullptr };
+        uint8_t* mapped_ptr_ { nullptr };
+        uint64_t cursor_ { 0 };
+    public:
+        struct Allocation {
+            VirtualResourceHandle resource;
+            uint64_t offset;
+            void* ptr;
+        };
+
+        ConstantResourceMap(ResourceManager& res_mgr, const std::string& alias, uint64_t capacity);
+        ConstantResourceMap(const ConstantResourceMap&) = delete;
+        ConstantResourceMap(ConstantResourceMap&& other) noexcept;
+        NO_COPY_MOVE_ASSIGNOP(ConstantResourceMap);
+
+        Allocation Allocate(uint64_t bytes);
+        void Reset();
+        uint64_t Used() const;
+        uint64_t Capacity() const;
+        ~ConstantResourceMap();
     };
 
     constexpr static uint64_t kTransientResourceMapBlockSizeHint = 1024;
@@ -214,8 +211,8 @@ namespace Prism
         };
     private:
         DXDevice& device_;
+        ID3D12Heap* heap_;
         uint64_t capacity_;
-        ComPtr<ID3D12Heap> heap_;
 
         struct FreeBlock {
             uint64_t offset;
@@ -234,7 +231,7 @@ namespace Prism
         std::vector<TransientAllocateInfo> alloc_infos_;
 
     public:
-        TransientResourceMap(DXDevice& device, uint64_t capacity);
+        TransientResourceMap(DXDevice& device, ID3D12Heap* heap, uint64_t capacity);
         TransientResourceMap(const TransientResourceMap&) = delete;
         TransientResourceMap(TransientResourceMap&& other) noexcept;
         NO_COPY_MOVE_ASSIGNOP(TransientResourceMap);

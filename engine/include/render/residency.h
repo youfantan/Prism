@@ -170,7 +170,8 @@ namespace Prism {
             bool pinned { false };
             bool gpu_allocated { false };
             bool bindless_allocated { false };
-            uint64_t vram_bytes { 0 };
+            uint64_t buffer_vram_bytes { 0 };
+            uint64_t texture_vram_bytes { 0 };
             uint64_t last_ref_frame { 0 };
             uint64_t resident_since_frame { 0 };
             uint64_t upload_fence { 0 };
@@ -191,6 +192,7 @@ namespace Prism {
         }
 
         bool TryStageBuffer(UploadBatch& batch, const void* data, uint64_t size, VirtualResourceHandle dst, uint64_t dst_offset = 0) {
+            if (size == 0 || dst == nullptr) return true;
             if (size > upload_buffer_.Capacity()) {
                 LFATAL("Cannot stage buffer into UploadRingBuffer: size {} exceeds capacity {}", size, upload_buffer_.Capacity());
             }
@@ -270,14 +272,14 @@ namespace Prism {
             auto& cursor = track.cursor;
             while (cursor.buffer_idx < loaded.buffers.size()) {
                 auto& b = loaded.buffers[cursor.buffer_idx];
-                if (!TryStageBuffer(batch, b.data.Data(), b.data.GetReadLimit(), uploaded.buffers[cursor.buffer_idx])) return false;
+                if (!TryStageBuffer(batch, b.data.Data(), b.data.Size(), uploaded.buffers[cursor.buffer_idx])) return false;
                 ++cursor.buffer_idx;
             }
             while (cursor.texture_idx < loaded.textures.size()) {
                 auto& t = loaded.textures[cursor.texture_idx];
                 while (cursor.subresource_idx < t.subresources.size()) {
                     auto& sr = t.subresources[cursor.subresource_idx];
-                    if (!TryStageTexture(batch, sr.Data(), sr.GetReadLimit(), uploaded.textures[cursor.texture_idx], cursor.subresource_idx)) return false;
+                    if (!TryStageTexture(batch, sr.Data(), sr.Size(), uploaded.textures[cursor.texture_idx], cursor.subresource_idx)) return false;
                     ++cursor.subresource_idx;
                 }
                 cursor.subresource_idx = 0;
@@ -286,28 +288,32 @@ namespace Prism {
             return true;
         }
 
-        uint64_t CalcAssetVRAMBytes(const ResidencyLoadAssets& loaded) const {
-            uint64_t total = 0;
+        std::pair<uint64_t, uint64_t> CalcAssetVRAMBytes(const ResidencyLoadAssets& loaded) const {
+            uint64_t buffer_bytes = 0;
+            uint64_t texture_bytes = 0;
             for (const auto& b : loaded.buffers) {
-                total += res_mgr_.CalcResourceSize(ResourceManager::BufferDesc(b.data.GetReadLimit(), b.flags), 1);
+                if (b.data.Size() == 0) continue;
+                buffer_bytes += res_mgr_.CalcResourceSize(ResourceManager::BufferDesc(b.data.Size(), b.flags), 1);
             }
             for (const auto& t : loaded.textures) {
-                total += res_mgr_.CalcResourceSize(t.desc, 1);
+                texture_bytes += res_mgr_.CalcResourceSize(t.desc, 1);
             }
-            return total;
+            return { buffer_bytes, texture_bytes };
         }
 
         bool AreResourcesIdle(const ResidencyUploadAssets& uploaded) const {
-            for (auto h : uploaded.buffers) if (!res_mgr_.IsResourceIdle(h)) return false;
-            for (auto h : uploaded.textures) if (!res_mgr_.IsResourceIdle(h)) return false;
+            for (auto h : uploaded.buffers) if (h != nullptr && !res_mgr_.IsResourceIdle(h)) return false;
+            for (auto h : uploaded.textures) if (h != nullptr && !res_mgr_.IsResourceIdle(h)) return false;
             return true;
         }
 
-        bool TryEvictForBudget(const std::vector<std::pair<void*, TrackedAssets*>>& snapshot, const TrackedAssets* exclude, uint64_t required_bytes, uint64_t current_frame) {
+        bool TryEvictForBudget(const std::vector<std::pair<void*, TrackedAssets*>>& snapshot, const TrackedAssets* exclude,
+            uint64_t required_buffer_bytes, uint64_t required_texture_bytes, uint64_t current_frame) {
             struct Candidate {
                 TrackedAssets* track;
                 uint64_t last_ref;
-                uint64_t vram;
+                uint64_t buffer_vram;
+                uint64_t texture_vram;
             };
             std::vector<Candidate> candidates;
             bool has_evicting = false;
@@ -319,21 +325,30 @@ namespace Prism {
                     } else if (track.state == ResidencyState::Resident && !track.pinned &&
                                track.last_ref_frame < current_frame &&
                                current_frame - track.resident_since_frame >= min_residency_frames_) {
-                        candidates.push_back({ &track, track.last_ref_frame, track.vram_bytes });
+                        candidates.push_back({ &track, track.last_ref_frame, track.buffer_vram_bytes, track.texture_vram_bytes });
                     }
                 });
             }
             std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) { return a.last_ref < b.last_ref; });
 
-            uint64_t planned_free = 0;
-            const uint64_t need_to_free = (used_vram_ + required_bytes > vram_budget_) ? (used_vram_ + required_bytes - vram_budget_) : 0;
+            const uint64_t need_free_buf = (used_buffer_vram_ + required_buffer_bytes > buffer_budget_)
+                ? (used_buffer_vram_ + required_buffer_bytes - buffer_budget_) : 0;
+            const uint64_t need_free_tex = (used_texture_vram_ + required_texture_bytes > texture_budget_)
+                ? (used_texture_vram_ + required_texture_bytes - texture_budget_) : 0;
+            uint64_t planned_free_buf = 0;
+            uint64_t planned_free_tex = 0;
+
             for (const auto& c : candidates) {
-                if (planned_free >= need_to_free) break;
+                const bool buf_short = planned_free_buf < need_free_buf;
+                const bool tex_short = planned_free_tex < need_free_tex;
+                if (!buf_short && !tex_short) break;
+                if (!(buf_short && c.buffer_vram > 0) && !(tex_short && c.texture_vram > 0)) continue;
                 c.track->Access([&](TrackedAssets& track) {
                     if (track.state == ResidencyState::Resident && !track.pinned) {
                         track.state = ResidencyState::Evicting;
                         track.uploaded.ready = false;
-                        planned_free += track.vram_bytes;
+                        planned_free_buf += track.buffer_vram_bytes;
+                        planned_free_tex += track.texture_vram_bytes;
                         has_evicting = true;
                     }
                 });
@@ -347,29 +362,55 @@ namespace Prism {
             return it != tracked_assets_.end() ? &it->second : nullptr;
         }
 
-        RenderContext& rctx_;
         ResourceManager& res_mgr_;
+        RenderContext& rctx_;
         BindlessHeap& bindless_heap_;
         CommandQueue<UniCopyCommandList>& copy_queue_;
         UploadRingBuffer upload_buffer_;
-        TLSFAllocator<HeapAllocator>& io_alloc_;
+        TLSFAllocator<HeapAllocator> io_alloc_;
         BufferAllocatorAdapter<TLSFAllocator<HeapAllocator>> io_buf_alloc_ { io_alloc_ };
-        uint64_t vram_budget_;
-        uint64_t used_vram_ { 0 };
+        uint64_t buffer_budget_;
+        uint64_t texture_budget_;
+        uint64_t used_buffer_vram_ { 0 };
+        uint64_t used_texture_vram_ { 0 };
         uint64_t min_residency_frames_ { 60 };
         mutable std::shared_mutex map_mtx_;
         std::map<void*, TrackedAssets> tracked_assets_;
 
+        class ResidencyWorker {
+            ResidencyManager& mgr_;
+        public:
+            explicit ResidencyWorker(ResidencyManager& mgr) : mgr_(mgr) {}
+            ResidencyWorker(const ResidencyWorker&) = delete;
+            ResidencyWorker(ResidencyWorker&& other) noexcept : mgr_(other.mgr_) {}
+            NO_COPY_MOVE_ASSIGNOP(ResidencyWorker);
+            void Dispatch() {
+                mgr_.Drive();
+            }
+            ~ResidencyWorker() = default;
+        };
+        WorkerGroup::DispatchableHandle<ResidencyWorker> worker_handle_;
+
     public:
-        ResidencyManager(RenderContext& rctx, ResourceManager& res_mgr, BindlessHeap& bindless_heap,
-            CommandQueue<UniCopyCommandList>& copy_queue, TLSFAllocator<HeapAllocator>& io_alloc,
-            uint64_t vram_budget, uint64_t min_residency_frames = 60)
-            : rctx_(rctx), res_mgr_(res_mgr), bindless_heap_(bindless_heap), copy_queue_(copy_queue),
-              upload_buffer_(res_mgr_), io_alloc_(io_alloc), vram_budget_(vram_budget), min_residency_frames_(min_residency_frames) {}
+        ResidencyManager(ResourceManager& res_mgr, BindlessHeap& bindless_heap, WorkerGroup& wg,
+            CommandQueue<UniCopyCommandList>& copy_queue, uint64_t io_tlsf_alloc_size, uint64_t upload_ringbuffer_size,
+            uint64_t buffer_budget, uint64_t texture_budget, uint64_t min_residency_frames = 60)
+            : res_mgr_(res_mgr), rctx_(res_mgr.rctx_), bindless_heap_(bindless_heap), copy_queue_(copy_queue),
+              upload_buffer_(res_mgr_, upload_ringbuffer_size),
+              io_alloc_(TLSFAllocatorProfile { .Total = io_tlsf_alloc_size }),
+              buffer_budget_(buffer_budget), texture_budget_(texture_budget),
+              min_residency_frames_(min_residency_frames), worker_handle_(wg.Add(ResidencyWorker(*this))) {
+            if (buffer_budget_ > res_mgr_.GetResidencyBufferBudget() || texture_budget_ > res_mgr_.GetResidencyTextureBudget()) {
+                LFATAL("ResidencyManager budget (buf={}, tex={}) exceeds ResourceManager residency limit (buf={}, tex={})",
+                    buffer_budget_, texture_budget_, res_mgr_.GetResidencyBufferBudget(), res_mgr_.GetResidencyTextureBudget());
+            }
+        }
         NO_COPY_MOVE(ResidencyManager);
 
-        uint64_t GetUsedVRAM() const { return used_vram_; }
-        uint64_t GetVRAMBudget() const { return vram_budget_; }
+        uint64_t GetUsedBufferVRAM() const { return used_buffer_vram_; }
+        uint64_t GetUsedTextureVRAM() const { return used_texture_vram_; }
+        uint64_t GetBufferBudget() const { return buffer_budget_; }
+        uint64_t GetTextureBudget() const { return texture_budget_; }
 
         template<typename T, typename... Args>
         requires IsResidencyAssets<T>
@@ -452,18 +493,22 @@ namespace Prism {
                     if (!AreResourcesIdle(track.uploaded)) return;
                     if (track.bindless_allocated) {
                         for (uint32_t i = 0; i < track.uploaded.bindless_count; ++i) {
-                            bindless_heap_.EvictHandle(track.uploaded.bindless_base_slot + i);
+                            const uint32_t slot = track.uploaded.bindless_base_slot + i;
+                            if (bindless_heap_.GetResourceHandle(slot) != nullptr) bindless_heap_.EvictHandle(slot);
                         }
                     }
-                    for (auto h : track.uploaded.buffers) res_mgr_.DestroyResource(h);
-                    for (auto h : track.uploaded.textures) res_mgr_.DestroyResource(h);
+                    for (auto h : track.uploaded.buffers) if (h != nullptr) res_mgr_.DestroyResource(h);
+                    for (auto h : track.uploaded.textures) if (h != nullptr) res_mgr_.DestroyResource(h);
                     track.uploaded.buffers.clear();
                     track.uploaded.textures.clear();
                     track.uploaded.ready = false;
                     track.loaded.Clear();
                     track.cursor.Reset();
-                    used_vram_ = (used_vram_ >= track.vram_bytes) ? (used_vram_ - track.vram_bytes) : 0;
-                    track.vram_bytes = 0;
+                    track.upload_fence = 0;
+                    used_buffer_vram_ = (used_buffer_vram_ >= track.buffer_vram_bytes) ? (used_buffer_vram_ - track.buffer_vram_bytes) : 0;
+                    used_texture_vram_ = (used_texture_vram_ >= track.texture_vram_bytes) ? (used_texture_vram_ - track.texture_vram_bytes) : 0;
+                    track.buffer_vram_bytes = 0;
+                    track.texture_vram_bytes = 0;
                     track.gpu_allocated = false;
                     track.state = ResidencyState::Unloaded;
                 });
@@ -498,6 +543,7 @@ namespace Prism {
             }
 
             auto batch = BeginUploadBatch();
+            std::vector<TrackedAssets*> batch_touched;
             std::vector<TrackedAssets*> batch_completed;
 
             for (auto& [_, t] : snapshot) {
@@ -505,31 +551,38 @@ namespace Prism {
                 t->Access([&](TrackedAssets& track) {
                     if (track.state == ResidencyState::Disk_IO) {
                         if (!track.loaded.ready.load(std::memory_order_acquire)) return;
-                        track.vram_bytes = CalcAssetVRAMBytes(track.loaded);
+                        auto [buf_bytes, tex_bytes] = CalcAssetVRAMBytes(track.loaded);
+                        track.buffer_vram_bytes = buf_bytes;
+                        track.texture_vram_bytes = tex_bytes;
                         track.state = ResidencyState::MemoryReady;
                     }
                     if (track.state != ResidencyState::MemoryReady) return;
 
                     if (!track.gpu_allocated) {
-                        if (used_vram_ + track.vram_bytes > vram_budget_) {
-                            const bool has_evicting = TryEvictForBudget(snapshot, &track, track.vram_bytes, current_frame);
-                            if (used_vram_ + track.vram_bytes > vram_budget_) {
-                                if (has_evicting || used_vram_ > 0) return;
-                                LWARN("Single residency asset ({} bytes) exceeds total VRAM budget ({} bytes), allowing allocation", track.vram_bytes, vram_budget_);
+                        const bool over_buf = used_buffer_vram_ + track.buffer_vram_bytes > buffer_budget_;
+                        const bool over_tex = used_texture_vram_ + track.texture_vram_bytes > texture_budget_;
+                        if (over_buf || over_tex) {
+                            const bool has_evicting = TryEvictForBudget(snapshot, &track, track.buffer_vram_bytes, track.texture_vram_bytes, current_frame);
+                            if (used_buffer_vram_ + track.buffer_vram_bytes > buffer_budget_ ||
+                                used_texture_vram_ + track.texture_vram_bytes > texture_budget_) {
+                                if (has_evicting || (over_buf && used_buffer_vram_ > 0) || (over_tex && used_texture_vram_ > 0)) return;
+                                LFATAL("Single residency asset (buf={}, tex={}) exceeds residency budget (buf={}, tex={})",
+                                    track.buffer_vram_bytes, track.texture_vram_bytes, buffer_budget_, texture_budget_);
                             }
                         }
-                        track.uploaded.buffers.resize(track.loaded.buffers.size());
+                        track.uploaded.buffers.resize(track.loaded.buffers.size(), nullptr);
                         for (size_t i = 0; i < track.loaded.buffers.size(); ++i) {
                             const auto& src = track.loaded.buffers[i];
-                            auto h = res_mgr_.DeclareResource(src.alias, ResourceManager::BufferDesc(src.data.GetReadLimit(), src.flags),
-                                ResourceLifetimeType::PERSIST, ResourceMemoryType::REMOTE, 1);
+                            if (src.data.Size() == 0) continue;
+                            auto h = res_mgr_.DeclareResource(src.alias, ResourceManager::BufferDesc(src.data.Size(), src.flags),
+                                ResourceLifetimeType::RESIDENCY, ResourceMemoryType::REMOTE, 1);
                             res_mgr_.InstancingResource(h);
                             track.uploaded.buffers[i] = h;
                         }
-                        track.uploaded.textures.resize(track.loaded.textures.size());
+                        track.uploaded.textures.resize(track.loaded.textures.size(), nullptr);
                         for (size_t i = 0; i < track.loaded.textures.size(); ++i) {
                             const auto& src = track.loaded.textures[i];
-                            auto h = res_mgr_.DeclareResource(src.alias, src.desc, ResourceLifetimeType::PERSIST, ResourceMemoryType::REMOTE, 1);
+                            auto h = res_mgr_.DeclareResource(src.alias, src.desc, ResourceLifetimeType::RESIDENCY, ResourceMemoryType::REMOTE, 1);
                             res_mgr_.InstancingResource(h);
                             track.uploaded.textures[i] = h;
                         }
@@ -538,15 +591,19 @@ namespace Prism {
                             track.uploaded.bindless_base_slot = static_cast<uint32_t>(bindless_heap_.AllocateRange(track.uploaded.bindless_count));
                             track.bindless_allocated = true;
                         }
-                        used_vram_ += track.vram_bytes;
+                        used_buffer_vram_ += track.buffer_vram_bytes;
+                        used_texture_vram_ += track.texture_vram_bytes;
                         track.gpu_allocated = true;
                     }
 
+                    const uint32_t before_count = batch.count;
                     if (StageTrackedAsset(batch, track)) {
+                        if (batch.count > before_count) batch_touched.push_back(&track);
                         track.loaded.Clear();
                         track.cursor.Reset();
                         batch_completed.push_back(&track);
                     } else {
+                        if (batch.count > before_count) batch_touched.push_back(&track);
                         ring_full = true;
                     }
                 });
@@ -554,22 +611,44 @@ namespace Prism {
             }
 
             if (auto fence_val = FinishUploadBatch(batch)) {
-                for (auto* track : batch_completed) {
+                for (auto* track : batch_touched) {
                     track->Access([&](TrackedAssets& tr) {
-                        tr.upload_fence = *fence_val;
-                        tr.state = ResidencyState::GRAM_IO;
-                    });
-                }
-            } else {
-                for (auto* track : batch_completed) {
-                    track->Access([&](TrackedAssets& tr) {
-                        tr.upload_fence = 0;
-                        tr.state = ResidencyState::GRAM_IO;
+                        if (*fence_val > tr.upload_fence) tr.upload_fence = *fence_val;
                     });
                 }
             }
+            for (auto* track : batch_completed) {
+                track->Access([&](TrackedAssets& tr) {
+                    tr.state = ResidencyState::GRAM_IO;
+                });
+            }
+        }
 
-            res_mgr_.CleanResource();
+        ~ResidencyManager() {
+            worker_handle_.Cancel();
+            copy_queue_.Flush();
+            std::unique_lock lock(map_mtx_);
+            for (auto& [_, track] : tracked_assets_) {
+                track.Access([&](TrackedAssets& tr) {
+                    if (tr.bindless_allocated) {
+                        for (uint32_t i = 0; i < tr.uploaded.bindless_count; ++i) {
+                            const uint32_t slot = tr.uploaded.bindless_base_slot + i;
+                            if (bindless_heap_.GetResourceHandle(slot) != nullptr) bindless_heap_.EvictHandle(slot);
+                        }
+                    }
+                    for (auto h : tr.uploaded.buffers) if (h != nullptr) res_mgr_.DestroyResource(h);
+                    for (auto h : tr.uploaded.textures) if (h != nullptr) res_mgr_.DestroyResource(h);
+                    tr.uploaded.buffers.clear();
+                    tr.uploaded.textures.clear();
+                    tr.uploaded.ready = false;
+                    tr.loaded.Clear();
+                    tr.gpu_allocated = false;
+                    tr.state = ResidencyState::Unloaded;
+                });
+            }
+            tracked_assets_.clear();
+            used_buffer_vram_ = 0;
+            used_texture_vram_ = 0;
         }
     };
 }

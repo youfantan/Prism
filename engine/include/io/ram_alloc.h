@@ -33,37 +33,39 @@ namespace Prism {
         }
     };
 
-    template<typename UpperAlloc, typename T, size_t Size, size_t Alignment = alignof(T)>
+    template<typename UpperAlloc, typename T, size_t Alignment = alignof(T)>
     class FixedPoolAllocator {
-        static_assert(Size > 0, "FixedPoolAllocator Size must be greater than 0");
         static_assert(Alignment > 0 && (Alignment & (Alignment - 1)) == 0, "Alignment must be a power of 2");
 
         constexpr static size_t SlotAlign = std::max({ Alignment, alignof(T), alignof(void*) });
         constexpr static size_t SlotSize = (std::max(sizeof(T), sizeof(void*)) + SlotAlign - 1) & ~(SlotAlign - 1);
-        constexpr static size_t PoolBytes = SlotSize * Size + SlotAlign;
         constexpr static size_t FallbackBytes = sizeof(T) + SlotAlign + sizeof(void*);
 
         UpperAlloc upper_alloc_;
+        size_t capacity_ {};
+        size_t pool_bytes_ {};
         void* ptr_ {};
         uint8_t* pool_begin_ {};
         uint8_t* pool_end_ {};
         void* free_list_ {};
     public:
-        explicit FixedPoolAllocator(UpperAlloc&& upper_alloc = UpperAlloc{}) : upper_alloc_(std::move(upper_alloc)) {
-            ptr_ = upper_alloc_.Allocate(PoolBytes);
+        explicit FixedPoolAllocator(size_t capacity, UpperAlloc&& upper_alloc = UpperAlloc{})
+            : upper_alloc_(std::move(upper_alloc)), capacity_(capacity), pool_bytes_(SlotSize * capacity + SlotAlign) {
+            if (capacity_ == 0) LFATAL("FixedPoolAllocator capacity must be greater than 0");
+            ptr_ = upper_alloc_.Allocate(pool_bytes_);
             const auto base = (reinterpret_cast<uintptr_t>(ptr_) + SlotAlign - 1) & ~(SlotAlign - 1);
             pool_begin_ = reinterpret_cast<uint8_t*>(base);
-            pool_end_ = pool_begin_ + SlotSize * Size;
+            pool_end_ = pool_begin_ + SlotSize * capacity_;
             free_list_ = pool_begin_;
-            for (size_t i = 0; i + 1 < Size; ++i) {
+            for (size_t i = 0; i + 1 < capacity_; ++i) {
                 *reinterpret_cast<void**>(pool_begin_ + i * SlotSize) = pool_begin_ + (i + 1) * SlotSize;
             }
-            *reinterpret_cast<void**>(pool_begin_ + (Size - 1) * SlotSize) = nullptr;
+            *reinterpret_cast<void**>(pool_begin_ + (capacity_ - 1) * SlotSize) = nullptr;
         }
 
         ~FixedPoolAllocator() {
             if (ptr_ != nullptr) {
-                upper_alloc_.Reclaim(ptr_, PoolBytes);
+                upper_alloc_.Reclaim(ptr_, pool_bytes_);
             }
         }
         FixedPoolAllocator(const FixedPoolAllocator&) = delete;
@@ -71,6 +73,8 @@ namespace Prism {
 
         FixedPoolAllocator(FixedPoolAllocator&& other) noexcept
             : upper_alloc_(std::move(other.upper_alloc_)),
+              capacity_(std::exchange(other.capacity_, 0)),
+              pool_bytes_(std::exchange(other.pool_bytes_, 0)),
               ptr_(std::exchange(other.ptr_, nullptr)),
               pool_begin_(std::exchange(other.pool_begin_, nullptr)),
               pool_end_(std::exchange(other.pool_end_, nullptr)),
@@ -80,9 +84,11 @@ namespace Prism {
         FixedPoolAllocator& operator=(FixedPoolAllocator&& other) noexcept {
             if (this != &other) {
                 if (ptr_ != nullptr) {
-                    upper_alloc_.Reclaim(ptr_, PoolBytes);
+                    upper_alloc_.Reclaim(ptr_, pool_bytes_);
                 }
                 upper_alloc_ = std::move(other.upper_alloc_);
+                capacity_ = std::exchange(other.capacity_, 0);
+                pool_bytes_ = std::exchange(other.pool_bytes_, 0);
                 ptr_ = std::exchange(other.ptr_, nullptr);
                 pool_begin_ = std::exchange(other.pool_begin_, nullptr);
                 pool_end_ = std::exchange(other.pool_end_, nullptr);
@@ -97,7 +103,7 @@ namespace Prism {
                 free_list_ = *reinterpret_cast<void**>(slot);
                 return static_cast<T*>(slot);
             }
-            LWARN("FixedPoolAllocator<{}> capacity ({}) exhausted, falling back to upper allocator", typeid(T).name(), Size);
+            LWARN("FixedPoolAllocator<{}> capacity ({}) exhausted, falling back to upper allocator", typeid(T).name(), capacity_);
             if constexpr (SlotAlign <= alignof(std::max_align_t)) {
                 return static_cast<T*>(upper_alloc_.Allocate(sizeof(T)));
             } else {

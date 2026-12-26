@@ -11,9 +11,52 @@ namespace Prism {
 
     enum class ResourceMemoryType;
     enum class ResourceLifetimeType : uint8_t;
-    enum class UniResourceStates : uint32_t;
     enum class UniResourceAccess : uint8_t;
     enum class CopyType : uint8_t;
+
+    struct VirtualResource;
+    using VirtualResourceHandle = VirtualResource*;
+
+    enum class UniResourceStates : uint32_t {
+        UNDEFINED = 0,
+        COMMON = 1u << 0,
+        /* ReadOnly States */
+        VERTEX_BUFFER = 1u << 1,
+        INDEX_BUFFER = 1u << 2,
+        CONSTANT_BUFFER = 1u << 3,
+        INDIRECT_DRAW = 1u << 4,
+        PIXEL_SHADER_RESOURCES = 1u << 5,
+        NON_PIXEL_SHADER_RESOURCES = 1u << 6,
+        COMPUTE_SHADER_RESOURCE = 1u << 7,
+        DEPTH_READ = 1u << 8,
+        COPY_SOURCE = 1u << 9,
+        RESOLVE_SOURCE = 1u << 10,
+        /* WriteOnly States */
+        RENDER_TARGET = 1u << 16,
+        DEPTH_WRITE = 1u << 17,
+        GRAPHICS_UAV = 1u << 18,
+        COMPUTE_UAV = 1u << 19,
+        COPY_DESTINATION = 1u << 20,
+        RESOLVE_DESTINATION = 1u << 21,
+        PRESENT = 1u << 22,
+    };
+
+    struct UniResourceTransitionBarrier {
+        UniResourceStates before;
+        UniResourceStates after;
+        VirtualResourceHandle ref_resource;
+    };
+
+    struct UniResourceAliasingBarrier {
+        VirtualResourceHandle before;
+        VirtualResourceHandle after;
+    };
+
+    constexpr UniResourceStates operator|(UniResourceStates a, UniResourceStates b) noexcept { return static_cast<UniResourceStates>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b)); }
+    constexpr UniResourceStates operator&(UniResourceStates a, UniResourceStates b) noexcept { return static_cast<UniResourceStates>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b)); }
+    constexpr UniResourceStates operator~(UniResourceStates a) noexcept { return static_cast<UniResourceStates>(~static_cast<uint32_t>(a)); }
+    constexpr UniResourceStates& operator|=(UniResourceStates& a, UniResourceStates b) noexcept { return a = a | b; }
+    constexpr bool HasAnyState(UniResourceStates s, UniResourceStates mask) noexcept { return (static_cast<uint32_t>(s) & static_cast<uint32_t>(mask)) != 0; }
 
     class ResourceManager;
 
@@ -22,9 +65,6 @@ namespace Prism {
     struct ResidencyLoadAssets;
     struct ResidencyUploadAssets;
     class ResidencyManager;
-
-    struct VirtualResource;
-    using VirtualResourceHandle = VirtualResource*;
 
 
 
@@ -41,7 +81,6 @@ namespace Prism {
     enum class UniPrimitiveTopology : uint8_t;
     enum class UniIndexFormat : uint8_t;
 
-    struct UniResourceTransitionBarrier;
     struct UniColorAttachment;
     struct UniDepthStencilAttachment;
     struct UniViewport;

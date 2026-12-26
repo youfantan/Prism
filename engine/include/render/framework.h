@@ -8,8 +8,27 @@
 
 namespace Prism
 {
-    template<typename Context>
-    class Engine;
+    struct BootstrapParameters {
+        uint32_t width;
+        uint32_t height;
+        uint32_t buffers;
+        uint32_t fps_limit;
+        uint32_t parallel_threads_count;
+        uint32_t graphics_queue_lists;
+        uint32_t copy_queue_lists;
+        uint32_t bindless_heap_slots;
+        uint32_t resources_slots_hint;
+        uint64_t main_tlsf_alloc_size;
+        uint64_t residency_tlsf_alloc_size;
+        uint64_t upload_ringbuffer_size;
+        uint64_t residency_buffer_limit;
+        uint64_t residency_texture_limit;
+        uint64_t per_frame_constant_buffer_size;
+        uint64_t per_frame_transient_size;
+        uint64_t persist_buffer_size;
+        uint64_t persist_texture_size;
+        uint64_t readback_buffer_size;
+    };
 
     template<typename Engine>
     class Window {
@@ -111,19 +130,33 @@ namespace Prism
             wc.hInstance = hinstance;
             wc.lpszClassName = class_name.c_str();
             RegisterClass(&wc);
-            hwnd_ = CreateWindowEx(0, class_name.c_str(), L" Prism Renderer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, width, height, nullptr, nullptr, hinstance, app);
+            RECT rect { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+            AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+            hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, hinstance, app);
             if (hwnd_ == nullptr) {
                 LFATAL("Cannot create Win32 window");
             }
         }
 
+        void Detach() {
+            if (hwnd_ != nullptr && IsWindow(hwnd_)) SetWindowLongPtr(hwnd_, GWLP_USERDATA, 0);
+        }
+
+        ~Window() {
+            if (hwnd_ != nullptr && IsWindow(hwnd_)) {
+                SetWindowLongPtr(hwnd_, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd_);
+            }
+        }
+
         void Show() {
-            ShowWindow(hwnd_, true);
+            ShowWindow(hwnd_, SW_SHOW);
         }
 
         bool FetchMessage() {
             MSG msg {};
-            if (PeekMessage(&msg, hwnd_, 0, 0, PM_REMOVE) != 0) {
+            if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE) != 0) {
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
                 return true;
@@ -139,10 +172,6 @@ namespace Prism
         HWND GetHandle() {
             return hwnd_;
         }
-    };
-
-    struct EngineConfig {
-        uint64_t max_command_lists_per_queue;
     };
 
     class DXDevice {
@@ -161,7 +190,7 @@ namespace Prism
             DXASSERT(D3D12GetDebugInterface(IID_PPV_ARGS(&debug_controller)));
             debug_controller->EnableDebugLayer();
 #endif
-            D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_));
+            DXASSERT(D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)));
 #ifndef NDEBUG
             ComPtr<ID3D12InfoQueue> info_queue;
             DXASSERT(device_->QueryInterface(IID_PPV_ARGS(&info_queue)));
@@ -186,19 +215,6 @@ namespace Prism
 
         IDXGIFactory* GetFactory() const {
             return factory_.Get();
-        }
-    };
-
-    template<typename Context>
-    class Engine {
-        Context context_;
-    public:
-        Engine(Context&& ctx) : context_(std::move(ctx)) {
-
-        }
-
-        Context& GetContext() {
-            return context_;
         }
     };
 }

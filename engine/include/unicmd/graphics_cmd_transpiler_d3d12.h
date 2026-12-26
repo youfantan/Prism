@@ -20,19 +20,21 @@ namespace Prism {
             }
         }
 
-        struct InjectBarrier {
+        struct InjectedBarrier {
             uint64_t cmd_idx;
             D3D12_RESOURCE_BARRIER barrier;
         };
 
-        std::vector<InjectBarrier> injected_barriers_;
+        std::vector<InjectedBarrier> injected_barriers_;
 
     public:
         UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspilerD3D12(list, ctx, "UniGraphicsCommandTranspilerD3D12") {}
 
         template<typename Barrier>
-        void InjectBarrier(uint64_t cmd_idx, Barrier& barrier) {
-            injected_barriers_.emplace_back(cmd_idx, TranslateBarrier(barrier));
+        void InjectBarrier(uint64_t cmd_idx, const Barrier& barrier) {
+            if (auto b = TranslateBarrierD3D12(barrier, list_.GetBufferIndex())) {
+                injected_barriers_.push_back({ .cmd_idx = cmd_idx, .barrier = *b });
+            }
         }
 
         void Translate(ID3D12GraphicsCommandList* list) {
@@ -56,7 +58,7 @@ namespace Prism {
                     ++inject_barrier_idx;
                 }
                 while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
-                    if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
+                    if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier, list_.GetBufferIndex())) barriers.push_back(*b);
                     ++barrier_idx;
                 }
                 if (!barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(barriers.size()), barriers.data());
@@ -199,7 +201,7 @@ namespace Prism {
                     }
                     case UniGraphicsCommandPrefix_BindConstantBuffer: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandBindConstantBuffer>(prefix);
-                        list->SetGraphicsRootConstantBufferView(cmd.index, ResolveResource(cmd.handle, "BindConstantBuffer")->GetGPUVirtualAddress());
+                        list->SetGraphicsRootConstantBufferView(cmd.index, ResolveResource(cmd.handle, "BindConstantBuffer")->GetGPUVirtualAddress() + cmd.offset);
                         break;
                     }
                     case UniGraphicsCommandPrefix_BindReadOnlySSBO: {
@@ -265,7 +267,7 @@ namespace Prism {
                         std::vector<D3D12_RESOURCE_BARRIER> d3d_barriers;
                         d3d_barriers.reserve(cmd.barriers_count);
                         for (const auto& b : uni_barriers) {
-                            if (auto tb = TranslateBarrierD3D12(b)) d3d_barriers.push_back(*tb);
+                            if (auto tb = TranslateBarrierD3D12(b, list_.GetBufferIndex())) d3d_barriers.push_back(*tb);
                         }
                         if (!d3d_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(d3d_barriers.size()), d3d_barriers.data());
                         break;
@@ -279,7 +281,7 @@ namespace Prism {
             if (!stream_.Eof()) UNI_TRANSPILER_THROW("cannot fetch command prefix: command buffer is illegal(EOF)");
             std::vector<D3D12_RESOURCE_BARRIER> trailing_barriers;
             while (barrier_idx < insert_barriers.size()) {
-                if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier)) trailing_barriers.push_back(*b);
+                if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier, list_.GetBufferIndex())) trailing_barriers.push_back(*b);
                 ++barrier_idx;
             }
             if (!trailing_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(trailing_barriers.size()), trailing_barriers.data());

@@ -31,7 +31,7 @@ namespace Prism {
             BindPushConstants(index, &value, static_cast<uint32_t>(sizeof(T) / 4), dest_offset_in_32bit_values);
         }
         void BindBindlessHeap(BindlessHeap* heap, const std::vector<BindlessHeap::Handle>& ref_handles = {}, UniResourceStates states = UniResourceStates::PIXEL_SHADER_RESOURCES);
-        void BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, UniResourceStates states = UniResourceStates::CONSTANT_BUFFER);
+        void BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates states = UniResourceStates::CONSTANT_BUFFER);
         void BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);
         void BindReadWriteSSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);
         void DrawIndexed(uint32_t indices_per_instance, uint32_t instance_count, uint32_t start_index_location, int32_t base_vertex_location, uint32_t start_instance_location);
@@ -57,7 +57,7 @@ namespace Prism {
         std::deque<InsertBarrier> merged_auto_insert_barriers_;
         std::vector<std::function<void()>> instancing_heap_handles_;
 
-        template<typename, fixed_string_view> friend class UniCommandTranspilerD3D12;
+        template<typename> friend struct UniCommandTranspilerD3D12;
         friend UniGraphicsCommandTranspilerD3D12;
         friend class RenderGraph;
     };

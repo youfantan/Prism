@@ -10,7 +10,7 @@ namespace Prism {
             if (layers == 1) return 1ull;
             uint64_t resolved = mask & ~UniCopyCommandList::COPY_MASK_CURRENT_BIT;
             if (mask == 0 || (mask & UniCopyCommandList::COPY_MASK_CURRENT_BIT) != 0) {
-                resolved |= (1ull << list_.rctx_.GetBufferIndex());
+                resolved |= (1ull << list_.GetBufferIndex());
             }
             const uint64_t valid_bits = layers >= 64 ? ~0ull : ((1ull << layers) - 1);
             return resolved & valid_bits;
@@ -159,7 +159,8 @@ namespace Prism {
                                     .SubresourceIndex = r.dst_subresource
                                 };
                             }
-                            list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, r.width ? &src_box : nullptr);
+                            const D3D12_BOX* box_ptr = (!(src_is_buf && r.src_x == 0 && r.src_y == 0 && r.src_z == 0) && r.width) ? &src_box : nullptr;
+                            list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, box_ptr);
                         }
                         EmitCopyBarriersForMask(list, r.src, r.dst, active_mask, max_layers, false);
                         break;

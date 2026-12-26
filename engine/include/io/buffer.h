@@ -13,7 +13,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include "alloc.h"
+#include "ram_alloc.h"
 #include "../utils.h"
 
 namespace Prism {

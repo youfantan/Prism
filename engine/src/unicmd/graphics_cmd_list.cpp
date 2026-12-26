@@ -206,11 +206,12 @@ namespace Prism {
         }
     }
 
-    void UniGraphicsCommandList::BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, UniResourceStates states) {
+    void UniGraphicsCommandList::BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, uint64_t offset, UniResourceStates states) {
         if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindConstantBuffer call: must be inside a RenderPass");
         UniGraphicsCommandBindConstantBuffer cmd {
             .index = index,
-            .handle = handle
+            .handle = handle,
+            .offset = offset
         };
         AppendCommand(cmd);
         ref_handles_.insert(handle);
@@ -306,6 +307,7 @@ namespace Prism {
 
         std::vector<InsertBarrier> generated;
         for (auto& [res, track] : tracks) {
+            if (!IsRemoteMemory(res->mem_type)) continue;
             auto merged_track = MergeOuterScopeStates(track);
             if (merged_track.empty()) continue;
             auto& track_state = res->GetTrackStates(buffer_idx_);

@@ -11,6 +11,7 @@ struct PrimitiveDesc {
     uint color1_offset;
     uint uv2_offset;
     uint uv3_offset;
+    float2 _padding;
 };
 
 struct MaterialDesc {
@@ -28,7 +29,7 @@ struct MaterialDesc {
     uint occlusion_texcoord_index;
     uint emissive_image_index;
     uint emissive_image_sampler_index;
-    uint emissive_texcoord_index ;
+    uint emissive_texcoord_index;
     uint alpha_mode;
     uint double_sided;
     float4 base_color_factor;
@@ -39,23 +40,33 @@ struct MaterialDesc {
     float normal_scale;
     float occlusion_strength;
     float alpha_cutoff;
+    float2 _padding;
 };
 
-struct PrimitiveInstance {
-    float4x4 trs_transform;
+struct MotionDesc {
+    float4x4 base_transform;
 };
 
 cbuffer DrawConstants : register(b0, space0) {
-    float4x4 vp;
-    float4 camera_pos;
     uint primitive_id;
-    uint instance_id;
+    uint bindless_slot_start;
+};
+
+cbuffer CameraConstants : register(b1, space0) {
+    float4x4 world_matrix;
+    float4x4 vp_matrix;
+    float4 camera_pos;
+    float4 lookat_pos;
+    uint screen_width;
+    uint screen_height;
+    float aspect;
+    float fov;
 };
 
 ByteAddressBuffer vertex_buffer : register(t0, space0);
 StructuredBuffer<PrimitiveDesc> primitive_descs : register(t1, space0);
 StructuredBuffer<MaterialDesc> material_descs : register(t2, space0);
-StructuredBuffer<PrimitiveInstance> instances : register(t3, space0);
+StructuredBuffer<MotionDesc> motion_descs : register(t3, space0);
 
 SamplerState default_sampler : register(s0, space0);
 
@@ -84,10 +95,10 @@ PSIn VSMain(uint vid : SV_VertexID) {
     float4 color1 = p_desc.color1_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load4(p_desc.color1_offset + vid * 16)) : float4(1.0f, 1.0f, 1.0f, 1.0f);
     float2 uv2 = p_desc.uv2_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load2(p_desc.uv2_offset + vid * 8)) : float2(0.0f, 0.0f);
     float2 uv3 = p_desc.uv3_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load2(p_desc.uv3_offset + vid * 8)) : float2(0.0f, 0.0f);
-    PrimitiveInstance instance = instances[instance_id];
+    MotionDesc motion = motion_descs[primitive_id];
     PSIn output;
-    output.world_pos = mul(instance.trs_transform, float4(pos, 1.0f));
-    output.pos = mul(vp, output.world_pos);
+    output.world_pos = mul(motion.base_transform, float4(pos, 1.0f));
+    output.pos = mul(vp_matrix, output.world_pos);
     output.normal = normal;
     output.tan = tan;
     output.uv0 = uv0;
@@ -112,9 +123,15 @@ float2 PickUV(uint idx, float2 uv0, float2 uv1, float2 uv2, float2 uv3) {
     return uv0;
 }
 
-float4 PSMain(PSIn i) : SV_Target{
+float4 PSMain(PSIn i) : SV_Target {
+    if (i.material_index == INVALID_OFFSET) return i.color0;
     MaterialDesc material_desc = material_descs[i.material_index];
-    Texture2D tex = ResourceDescriptorHeap[material_desc.base_color_image_index];
-    float2 uv = PickUV(material_desc.base_color_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
-    return tex.Sample(default_sampler, uv);
+    float4 color = material_desc.base_color_factor * i.color0;
+    if (material_desc.base_color_image_index != INVALID_OFFSET) {
+        Texture2D tex = ResourceDescriptorHeap[bindless_slot_start + material_desc.base_color_image_index];
+        float2 uv = PickUV(material_desc.base_color_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        color *= tex.Sample(default_sampler, uv);
+    }
+    if (material_desc.alpha_mode == 1 && color.a < material_desc.alpha_cutoff) discard;
+    return color;
 }

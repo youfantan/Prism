@@ -1,86 +1,118 @@
 #pragma once
 
 #include <condition_variable>
-#include <functional>
-#include <list>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "../base.h"
 #include "../utils.h"
+#include "../io/ram_alloc.h"
 
 namespace Prism
 {
-    template<typename T>
-    concept is_executable = requires(T& t)
+
+    template<typename Dispatchable>
+    concept is_dispatchable = requires(Dispatchable& worker)
     {
-        requires (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>);
-        t.Dispatch();
+        requires std::is_move_constructible_v<Dispatchable>;
+        worker.Dispatch();
     };
 
-    class ParallelExecutorGroup {
-        template<typename Executable>
-        struct ExecutorInstance {
+    class WorkerGroup {
+        TLSFAllocator<HeapAllocator>& alloc_;
+        using dispatch_closure = void(*)(void* worker_ptr);
+        using destroy_closure = void(*)(TLSFAllocator<HeapAllocator>& alloc, void* worker_ptr);
+
+        struct DispatchableInstance {
+            dispatch_closure dispatch;
+            destroy_closure destroy;
+            void* worker_ptr;
             std::mutex mtx;
-            Executable exec_context;
-            bool cancel_flag;
+            bool stop_flag {};
+            size_t index {};
 
-            ExecutorInstance(Executable&& a) : exec_context(std::forward<Executable>(a)), cancel_flag(false) {
-
-            }
+            DispatchableInstance(dispatch_closure dispatch, destroy_closure destroy, void* worker_ptr, size_t index)
+                : dispatch(dispatch), destroy(destroy), worker_ptr(worker_ptr), index(index) {}
         };
-
-        struct Dispatchable {
-            void* instance;
-            std::function<bool(void*)> dispatch_once;
-        };
-        std::vector<std::thread> threads_;
-        std::vector<Dispatchable> dispatches_;
-        std::deque<Dispatchable*> tasks_roller_;
+        uint64_t thread_count_;
+        std::vector<DispatchableInstance*> instances_;
+        std::deque<DispatchableInstance*> roller_;
+        std::vector<DispatchableInstance*> dying_;
         std::mutex mtx_;
-        bool stop_flag_;
-    public:
-        template<typename Executable>
-        struct Executor {
-            Executor(ExecutorInstance<Executable>* p) : exec_instance(p) {}
+        std::condition_variable cv_;
+        std::vector<std::thread> threads_;
+        bool stop_ {};
 
-            void Access(const std::function<void(Executable&)>& access_fn) {
-                exec_instance->mtx.lock();
-                access_fn(exec_instance->exec_context);
-                exec_instance->mtx.unlock();
+        void DestroyInstance(DispatchableInstance* inst) {
+            inst->destroy(alloc_, inst->worker_ptr);
+            alloc_.Deconstruct(inst);
+        }
+
+    public:
+        template<typename Dispatchable>
+        struct DispatchableHandle {
+            DispatchableHandle(const DispatchableHandle& other) = default;
+            DispatchableHandle(DispatchableHandle&& other) noexcept : inst_(std::exchange(other.inst_, nullptr)) {}
+            NO_COPY_MOVE_ASSIGNOP(DispatchableHandle);
+
+            template<typename Rp>
+            requires requires(Rp&& pred, Dispatchable& self) { std::forward<Rp>(pred)(self); }
+            void Access(Rp&& pred) {
+                if (inst_ == nullptr) return;
+                std::lock_guard lock(inst_->mtx);
+                std::forward<Rp>(pred)(*static_cast<Dispatchable*>(inst_->worker_ptr));
             }
 
             void Cancel() {
-                std::lock_guard lock(exec_instance->mtx);
-                exec_instance->cancel_flag = true;
+                if (inst_ == nullptr) return;
+                {
+                    std::lock_guard lock(inst_->mtx);
+                    inst_->stop_flag = true;
+                }
+                inst_ = nullptr;
             }
         private:
-            ExecutorInstance<Executable>* exec_instance;
+            friend class WorkerGroup;
+            explicit DispatchableHandle(DispatchableInstance& inst) : inst_(&inst) {}
+            DispatchableInstance* inst_;
         };
 
-        explicit ParallelExecutorGroup(uint32_t thread_count) : stop_flag_(false) {
-            for (uint32_t i = 0; i < thread_count; ++i) {
-                threads_.emplace_back([&] {
-                    while (!stop_flag_) {
-                        Dispatchable* dispatchable {};
+        explicit WorkerGroup(TLSFAllocator<HeapAllocator>& alloc, uint64_t thread_count) : alloc_(alloc), thread_count_(thread_count) {}
+        NO_COPY_MOVE(WorkerGroup);
+
+        void Start() {
+            if (!threads_.empty()) return;
+            stop_ = false;
+            for (uint64_t i = 0; i < thread_count_; ++i) {
+                threads_.emplace_back([this] {
+                    while (true) {
+                        DispatchableInstance* task {};
                         {
-                            std::lock_guard lock(mtx_);
-                            if (stop_flag_) break;
-                            if (!tasks_roller_.empty()) {
-                                dispatchable = tasks_roller_.front();
-                                tasks_roller_.pop_front();
-                            }
+                            std::unique_lock lock(mtx_);
+                            cv_.wait(lock, [this] { return stop_ || !roller_.empty(); });
+                            if (stop_) break;
+                            task = roller_.front();
+                            roller_.pop_front();
                         }
-                        if (dispatchable) {
-                            if (!dispatchable->dispatch_once(dispatchable->instance)) {
-                                std::lock_guard lock(mtx_);
-                                if (stop_flag_) break;
-                                std::erase_if(dispatches_, [&](const auto& d) {
-                                    return &d == dispatchable;
-                                });
+                        bool remove {};
+                        {
+                            std::lock_guard task_lock(task->mtx);
+                            if (task->stop_flag) {
+                                remove = true;
                             } else {
-                                std::lock_guard lock(mtx_);
-                                if (stop_flag_) break;
-                                tasks_roller_.push_back(dispatchable);
+                                task->dispatch(task->worker_ptr);
+                            }
+                        }
+                        {
+                            std::unique_lock lock(mtx_);
+                            if (remove) {
+                                dying_.push_back(task);
+                            } else {
+                                roller_.push_back(task);
+                                cv_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stop_; });
                             }
                         }
                     }
@@ -88,83 +120,58 @@ namespace Prism
             }
         }
 
-        template<typename Executable>
-        requires is_executable<Executable>
-        Executor<Executable> CreateTask(Executable&& exec) {
-            auto inst_ptr = new ExecutorInstance<Executable>(std::forward<Executable>(exec));
-            std::lock_guard lock(mtx_);
-            if (stop_flag_) LFATAL("cannot create task after ParallelWorker is stopped");
-            dispatches_.emplace_back(inst_ptr, [](void* inst_ptr) {
-                using Instance = ExecutorInstance<Executable>;
-                auto* inst = static_cast<Instance*>(inst_ptr);
-                std::lock_guard lock(inst->mtx);
-                if (inst->cancel_flag) {
-                    return false;
-                }
-                inst->exec_context.Dispatch();
-                return true;
-            });
-            tasks_roller_.push_back(&dispatches_.back());
-            return { inst_ptr };
+        template<typename Dispatchable>
+        requires (std::same_as<Dispatchable, std::remove_cvref_t<Dispatchable>> && is_dispatchable<Dispatchable>)
+        DispatchableHandle<Dispatchable> Add(Dispatchable&& dispatchable) {
+            DispatchableInstance* inst {};
+            {
+                std::lock_guard lock(mtx_);
+                auto* ptr = alloc_.Construct<Dispatchable>(std::move(dispatchable));
+                inst = alloc_.Construct<DispatchableInstance>(
+                    [](void* worker_ptr) { static_cast<Dispatchable*>(worker_ptr)->Dispatch(); },
+                    [](TLSFAllocator<HeapAllocator>& alloc, void* worker_ptr) { alloc.Deconstruct(static_cast<Dispatchable*>(worker_ptr)); },
+                    ptr,
+                    instances_.size()
+                );
+                instances_.push_back(inst);
+                roller_.push_back(inst);
+            }
+            cv_.notify_one();
+            return DispatchableHandle<Dispatchable> { *inst };
         }
 
-        ~ParallelExecutorGroup() {
+        void Clean() {
             std::lock_guard lock(mtx_);
-            stop_flag_ = true;
+            for (auto* h : dying_) {
+                auto* back = instances_.back();
+                instances_[h->index] = back;
+                back->index = h->index;
+                instances_.pop_back();
+                DestroyInstance(h);
+            }
+            dying_.clear();
+        }
+
+        void Stop() {
+            {
+                std::lock_guard lock(mtx_);
+                stop_ = true;
+            }
+            cv_.notify_all();
             for (auto& thread : threads_) {
-                if (thread.joinable()) {
-                    thread.join();
-                }
+                if (thread.joinable()) thread.join();
             }
+            threads_.clear();
         }
-    };
 
-    class AsyncConditionalExecutor {
-    public:
-        using cond_callback = std::function<bool()>;
-        using exec_callback = std::function<void()>;
-    private:
-        struct CondTask {
-            cond_callback cond_cb;
-            exec_callback exec_cb;
-
-            CondTask(cond_callback&& cond, exec_callback&& exec) : cond_cb(std::move(cond)), exec_cb(std::move(exec)) {}
-            CondTask(const CondTask&) = delete;
-            CondTask(CondTask&& other) noexcept : cond_cb(std::move(other.cond_cb)), exec_cb(std::move(other.exec_cb)) {}
-            CondTask& operator=(const CondTask&) = delete;
-            CondTask& operator=(CondTask&& other) noexcept {
-                if (this == &other) return *this;
-                cond_cb = std::move(other.cond_cb);
-                exec_cb = std::move(other.exec_cb);
-                return *this;
+        ~WorkerGroup() {
+            Stop();
+            for (auto* inst : instances_) {
+                DestroyInstance(inst);
             }
-        };
-
-        struct Executable {
-            std::vector<CondTask> tasks;
-
-            Executable() = default;
-            Executable(const Executable&) = delete;
-            Executable(Executable&& other) noexcept : tasks(std::move(other.tasks)) {}
-
-            void Dispatch() {
-                std::erase_if(tasks, [](const CondTask& task) {
-                    if (task.cond_cb()) {
-                        task.exec_cb();
-                        return true;
-                    }
-                    return false;
-                });
-            }
-        };
-
-        ParallelExecutorGroup::Executor<Executable> executor_;
-    public:
-        AsyncConditionalExecutor(ParallelExecutorGroup& container) : executor_(container.CreateTask(Executable{})) {}
-        void CondExec(cond_callback&& cond, exec_callback&& exec) {
-            executor_.Access([&](auto& e) {
-                e.tasks.emplace_back(std::move(cond), std::move(exec));
-            });
+            instances_.clear();
+            roller_.clear();
+            dying_.clear();
         }
     };
 }
