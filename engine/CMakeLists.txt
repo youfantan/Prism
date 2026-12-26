@@ -38,9 +38,13 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/render/camera.h
         src/render/resource.cpp
         include/render/residency.h
+        src/render/render_graph.cpp
+        src/render/residency.cpp
+        src/io/model.cpp
 )
 
-add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp)
+add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp
+)
 add_executable(prism-tools-ftsampler src/tools/font_sampler.cpp)
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_compile_definitions(prism-tools-glb2pm PRIVATE UNICODE NOMINMAX)

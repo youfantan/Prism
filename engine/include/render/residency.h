@@ -104,14 +104,14 @@ namespace Prism {
     struct ResidencyLoadAssets {
         struct BufferDesc {
             std::string alias;
-            FixedByteBuffer data;
+            ByteBufferSpanView data;
             D3D12_RESOURCE_FLAGS flags { D3D12_RESOURCE_FLAG_NONE };
         };
 
         struct TextureDesc {
             std::string alias;
             D3D12_RESOURCE_DESC desc;
-            std::vector<FixedByteBuffer> subresources;
+            std::vector<ByteBufferSpanView> subresources;
         };
 
         std::vector<BufferDesc> buffers;
@@ -363,7 +363,7 @@ namespace Prism {
     public:
         ResidencyManager(RenderContext& rctx, ResourceManager& res_mgr, BindlessHeap& bindless_heap,
             CommandQueue<UniCopyCommandList>& copy_queue, TLSFAllocator<HeapAllocator>& io_alloc,
-            uint64_t vram_budget = 512ull * 1024 * 1024, uint64_t min_residency_frames = 60)
+            uint64_t vram_budget, uint64_t min_residency_frames = 60)
             : rctx_(rctx), res_mgr_(res_mgr), bindless_heap_(bindless_heap), copy_queue_(copy_queue),
               upload_buffer_(res_mgr_), io_alloc_(io_alloc), vram_budget_(vram_budget), min_residency_frames_(min_residency_frames) {}
         NO_COPY_MOVE(ResidencyManager);

@@ -1,11 +1,11 @@
 #pragma once
 
 #include <optional>
-
 #include "graphics_cmd_list.h"
+#include "unicmd_types_transpiler_d3d12.h"
 
 namespace Prism {
-    class UniGraphicsCommandTranspilerD3D12 : public UniCommandTranspilerD3D12<UniGraphicsCommandList, "UniGraphicsCommandTranspilerD3D12"> {
+    class UniGraphicsCommandTranspilerD3D12 : public UniCommandTranspilerD3D12<UniGraphicsCommandList> {
         uint64_t cmd_idx_ {};
         ID3D12DescriptorHeap* bound_srv_heap_ {};
 
@@ -28,7 +28,7 @@ namespace Prism {
         std::vector<InjectBarrier> injected_barriers_;
 
     public:
-        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspilerD3D12(list, ctx) {}
+        UniGraphicsCommandTranspilerD3D12(UniGraphicsCommandList& list, RenderContext& ctx) : UniCommandTranspilerD3D12(list, ctx, "UniGraphicsCommandTranspilerD3D12") {}
 
         template<typename Barrier>
         void InjectBarrier(uint64_t cmd_idx, Barrier& barrier) {
@@ -51,13 +51,13 @@ namespace Prism {
             size_t inject_barrier_idx = 0;
             while (stream_.TryFetch(prefix)) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
-                while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
-                    if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
-                    ++barrier_idx;
-                }
                 while (inject_barrier_idx < injected_barriers_.size() && injected_barriers_[inject_barrier_idx].cmd_idx == cmd_idx_) {
                     barriers.push_back(injected_barriers_[inject_barrier_idx].barrier);
                     ++inject_barrier_idx;
+                }
+                while (barrier_idx < insert_barriers.size() && insert_barriers[barrier_idx].cmd_idx == cmd_idx_) {
+                    if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier)) barriers.push_back(*b);
+                    ++barrier_idx;
                 }
                 if (!barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(barriers.size()), barriers.data());
                 switch (prefix) {
@@ -265,7 +265,7 @@ namespace Prism {
                         std::vector<D3D12_RESOURCE_BARRIER> d3d_barriers;
                         d3d_barriers.reserve(cmd.barriers_count);
                         for (const auto& b : uni_barriers) {
-                            if (auto tb = TranslateBarrier(b)) d3d_barriers.push_back(*tb);
+                            if (auto tb = TranslateBarrierD3D12(b)) d3d_barriers.push_back(*tb);
                         }
                         if (!d3d_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(d3d_barriers.size()), d3d_barriers.data());
                         break;
@@ -279,7 +279,7 @@ namespace Prism {
             if (!stream_.Eof()) UNI_TRANSPILER_THROW("cannot fetch command prefix: command buffer is illegal(EOF)");
             std::vector<D3D12_RESOURCE_BARRIER> trailing_barriers;
             while (barrier_idx < insert_barriers.size()) {
-                if (auto b = TranslateBarrier(insert_barriers[barrier_idx].barrier)) trailing_barriers.push_back(*b);
+                if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier)) trailing_barriers.push_back(*b);
                 ++barrier_idx;
             }
             if (!trailing_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(trailing_barriers.size()), trailing_barriers.data());

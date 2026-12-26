@@ -345,10 +345,12 @@ namespace Prism {
             return buffer_idx_;
         }
 
+        template<typename CommandListType>
+        friend struct UniCommandTranspilerD3D12;
         friend RenderGraph;
     };
 
-    template<typename CommandListType, fixed_string_view TranspilerName>
+    template<typename CommandListType>
     struct UniCommandTranspilerD3D12 {
     private:
         static const FixedByteBuffer& RequireFrozenBuffer(const CommandListType& list) {
@@ -358,17 +360,23 @@ namespace Prism {
 
     protected:
         CommandListType& list_;
+        RenderContext& rctx_;
         const FixedByteBuffer& buffer_;
         ByteBufferInputStream stream_;
+        std::string transpiler_name_;
 
-        UniCommandTranspilerD3D12(CommandListType& list, RenderContext& ctx)
+        UniCommandTranspilerD3D12(CommandListType& list, RenderContext& ctx, const std::string& transpiler_name)
             : list_(list),
+              rctx_(ctx),
               buffer_(RequireFrozenBuffer(list)),
-              stream_(buffer_, 0, TranspilerName.view()) {}
+              stream_(buffer_, 0, transpiler_name),
+              transpiler_name_(transpiler_name) {
+
+        }
 
         template<typename... Args>
         void Throw(const std::source_location& loc, const std::string& fmt, Args&&... args) const {
-            microtrace::basic_logger::output<microtrace::log_level::FATAL>(loc, fmt, TranspilerName.view(), stream_.GetReadPosition(), std::forward<Args>(args)...);
+            microtrace::basic_logger::output<microtrace::log_level::FATAL>(loc, fmt, transpiler_name_, stream_.GetReadPosition(), std::forward<Args>(args)...);
         }
 
 #define UNI_TRANSPILER_THROW(fmt, ...) Throw(std::source_location::current(), "Error occurred in {} | CommandBuffer[{}] | " fmt __VA_OPT__(,) __VA_ARGS__)
@@ -391,75 +399,14 @@ namespace Prism {
         }
 
         ID3D12Resource* ResolveResource(VirtualResourceHandle handle, const char* cmd_name) const {
-            if (handle == nullptr || handle->real_handle == nullptr) {
+            if (handle == nullptr || !handle->Instanced()) {
                 UNI_TRANSPILER_THROW("Cannot translate '{}': resource or real handle is nullptr", cmd_name);
             }
-            auto* r = handle->real_handle;
-            return r->GetLayers() == 1 ? (*r)[0] : (*r)[list_.GetBufferIndex()];
+            auto* r = handle;
+            return r->layers == 1 ? r->d3d12_resources[0] : r->d3d12_resources[list_.GetBufferIndex()];
         }
 
     public:
-
-        static D3D12_RESOURCE_STATES TranslateState(UniResourceStates s) {
-            if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return D3D12_RESOURCE_STATE_COMMON;
-            uint32_t out = 0;
-            if (HasAnyState(s, UniResourceStates::VERTEX_BUFFER | UniResourceStates::CONSTANT_BUFFER)) out |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-            if (HasAnyState(s, UniResourceStates::INDEX_BUFFER)) out |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
-            if (HasAnyState(s, UniResourceStates::INDIRECT_DRAW)) out |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-            if (HasAnyState(s, UniResourceStates::PIXEL_SHADER_RESOURCES)) out |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            if (HasAnyState(s, UniResourceStates::NON_PIXEL_SHADER_RESOURCES | UniResourceStates::COMPUTE_SHADER_RESOURCE)) out |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            if (HasAnyState(s, UniResourceStates::DEPTH_READ)) out |= D3D12_RESOURCE_STATE_DEPTH_READ;
-            if (HasAnyState(s, UniResourceStates::COPY_SOURCE)) out |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-            if (HasAnyState(s, UniResourceStates::RESOLVE_SOURCE)) out |= D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-            if (HasAnyState(s, UniResourceStates::RENDER_TARGET)) out |= D3D12_RESOURCE_STATE_RENDER_TARGET;
-            if (HasAnyState(s, UniResourceStates::DEPTH_WRITE)) out |= D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            if (HasAnyState(s, UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV)) out |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (HasAnyState(s, UniResourceStates::COPY_DESTINATION)) out |= D3D12_RESOURCE_STATE_COPY_DEST;
-            if (HasAnyState(s, UniResourceStates::RESOLVE_DESTINATION)) out |= D3D12_RESOURCE_STATE_RESOLVE_DEST;
-            if (HasAnyState(s, UniResourceStates::PRESENT)) out |= D3D12_RESOURCE_STATE_PRESENT;
-            return static_cast<D3D12_RESOURCE_STATES>(out);
-        }
-
-        template<typename Barrier>
-        std::optional<D3D12_RESOURCE_BARRIER> TranslateBarrier(Barrier& barrier) {
-            if constexpr (std::is_same_v<Barrier, UniResourceTransitionBarrier>) {
-                auto* res = ResolveResource(barrier.ref_resource.d3d12_resources, "ResourceBarrier");
-                const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
-                const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
-                if (before_uav && after_uav) {
-                    return D3D12_RESOURCE_BARRIER {
-                        .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        .UAV = {
-                            .pResource = res
-                        }
-                    };
-                }
-                const auto d3d_before = TranslateState(barrier.before);
-                const auto d3d_after = TranslateState(barrier.after);
-                if (d3d_before == d3d_after) return std::nullopt;
-                return D3D12_RESOURCE_BARRIER {
-                    .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    .Transition = {
-                        .pResource = res,
-                        .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        .StateBefore = d3d_before,
-                        .StateAfter = d3d_after
-                    }
-                };
-            } else if constexpr (std::is_same_v<Barrier, UniResourceAliasingBarrier>) {
-                return D3D12_RESOURCE_BARRIER {
-                    .Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    .Aliasing = {
-                        .pResourceBefore = ResolveResource(barrier.before->d3d12_resources, "ResourceBarrier"),
-                        .pResourceAfter = ResolveResource(barrier.after->d3d12_resources, "ResourceBarrier")
-                    }
-                };
-            }
-        }
-
         std::tuple<uint64_t, uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
             uint64_t max_graphics_value {};
             uint64_t max_copy_value {};
@@ -467,12 +414,12 @@ namespace Prism {
             auto max = [](auto cmp, auto& dest) {
                 if (cmp > dest) dest = cmp;
             };
-            auto sync_layer = [&](ResourceHandle r, uint64_t layer) {
-                max(r->GetRenderFenceValue(layer), max_graphics_value);
+            auto sync_layer = [&](VirtualResourceHandle r, uint64_t layer) {
+                max(r->GetGraphicsFenceValue(layer), max_graphics_value);
                 max(r->GetComputeFenceValue(layer), max_compute_value);
                 max(r->GetCopyFenceValue(layer), max_copy_value);
                 if constexpr (std::is_same_v<CommandListType, UniGraphicsCommandList>) {
-                    r->SetRenderFenceValue(fence_value, layer);
+                    r->SetGraphicsFenceValue(fence_value, layer);
                 } else if constexpr (std::is_same_v<CommandListType, UniCopyCommandList>) {
                     r->SetCopyFenceValue(fence_value, layer);
                 } else if constexpr (std::is_same_v<CommandListType, UniComputeCommandList>) {

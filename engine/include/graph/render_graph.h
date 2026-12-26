@@ -46,6 +46,9 @@ namespace Prism {
                 "PSO TargetDependencies mismatch with GraphicsPass");
             h_pso->PrefillCommands(cmd_, pso_bindings);
         }
+
+        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
     private:
         UniGraphicsCommandList& cmd_;
         RenderGraph& graph_;
@@ -72,7 +75,7 @@ namespace Prism {
         T t;
 
         InplaceFunction<void(T&)> callback = [&src = t, vrh = vrh_](uint64_t layer) {
-            memcpy(vrh->real_handle->GetMapped(layer), &src, sizeof(T));
+            memcpy(vrh->GetMapped(layer), &src, sizeof(T));
         };
     public:
         StructuredUploadBufferView(RenderGraph& graph, VirtualResourceHandle vrh) : graph_(graph), vrh_(vrh) {}
@@ -97,10 +100,10 @@ namespace Prism {
         struct FrameResource {
             Synchronizer graphics_sync_;
             Synchronizer copy_sync_;
-            std::deque<VirtualResource> transient_resources_;
             TransientResourceMap transient_resource_map_;
-            std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers;
-            std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos;
+            std::deque<VirtualResource> transient_resources_ {};
+            std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers {};
+            std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos {};
             std::deque<std::variant<GraphicsPassInstance, CopyPassInstance> > passes_ {};
             std::deque<PreExecuteInstance> pre_instances_ {};
             std::deque<std::variant<UniGraphicsCommandList, UniCopyCommandList>> compiled_passes_ {};
@@ -133,7 +136,7 @@ namespace Prism {
             graphics_queue_.BindContext(render_ctx_);
             copy_queue_.BindContext(render_ctx_);
             for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
-                frame_resources_.emplace_back(graphics_queue_.CreateSynchronizer(), copy_queue_.CreateSynchronizer());
+                frame_resources_.emplace_back(graphics_queue_.CreateSynchronizer(), copy_queue_.CreateSynchronizer(), );
             }
             auto backbuffer_handle = res_mgr_.HostResource(IMPORT_BUILTIN_BACKBUFFER_ALIAS, render_ctx_.GetBackBuffers(), UniResourceStates::COMMON, ResourceMemoryType::HOSTED_REMOTE);
         }
@@ -161,51 +164,6 @@ namespace Prism {
             SaveCopyPass([pred = std::move(pred), this](UniCopyCommandList& cmd) {
                 CopyPassRecorder recorder(cmd, *this);
                 pred(recorder);
-            });
-        }
-
-        void AddGraphicsCopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst) {
-            if (src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') is not buffer", src->alias, dst->alias);
-            }
-            if (src->layers != dst->layers) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-            }
-            if (src->desc.Width != dst->desc.Width) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') length is not equal", src->alias, dst->alias);
-            }
-            SaveGraphicsPass([this, src, dst](UniGraphicsCommandList& cmd) {
-                UniBufferCopyRegion region {
-                    .src = src,
-                    .dst = dst,
-                    .size = src->desc.Width,
-                    .copy_mask = CopyMaskCurrent(src)
-                };
-                cmd.CopyBuffer(region);
-            });
-        }
-
-        void AddGraphicsCopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst) {
-            if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') is not texture", src->alias, dst->alias);
-            }
-            if (src->layers != dst->layers) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-            }
-            if (src->desc.Width != dst->desc.Width || src->desc.Height != dst->desc.Height) {
-                LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') size is not equal", src->alias, dst->alias);
-            }
-            SaveGraphicsPass([this, src, dst](UniGraphicsCommandList& cmd) {
-                UniTextureCopyRegion region {
-                    .src = src,
-                    .dst = dst,
-                    .src_subresource = 0,
-                    .dst_subresource = 0,
-                    .width = static_cast<uint32_t>(src->desc.Width),
-                    .height = src->desc.Height,
-                    .copy_mask = CopyMaskCurrent(src)
-                };
-                cmd.CopyTexture(region);
             });
         }
 
@@ -351,7 +309,7 @@ namespace Prism {
         graph_.SavePreExecutes([src, copy_mask, limit, buffer = std::move(buffer)] {
             size_t buf_idx = 0;
             ApplyCopyMask(copy_mask, [&](auto i) {
-                memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
+                memcpy(src->GetMapped(i), buffer[buf_idx].Data(), limit);
                 ++buf_idx;
             });
         });
@@ -381,7 +339,7 @@ namespace Prism {
         graph_.SavePreExecutes([src, copy_mask, limit, buffer = std::move(tex_buffer)] {
             size_t buf_idx = 0;
             ApplyCopyMask(copy_mask, [&](auto i) {
-                memcpy(src->real_handle->GetMapped(i), buffer[buf_idx].Data(), limit);
+                memcpy(src->GetMapped(i), buffer[buf_idx].Data(), limit);
                 ++buf_idx;
             });
         });
@@ -393,6 +351,49 @@ namespace Prism {
             .width = static_cast<uint32_t>(dst->desc.Width),
             .height = dst->desc.Height,
             .copy_mask = copy_mask
+        };
+        cmd_.CopyTexture(region);
+    }
+
+    template<typename TargetDependencies>
+    void GraphicsPassRecorder<TargetDependencies>::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst) {
+        if (src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') is not buffer", src->alias, dst->alias);
+        }
+        if (src->layers != dst->layers) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
+        }
+        if (src->desc.Width != dst->desc.Width) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyBuffer: src (alias '{}') or dst (alias '{}') length is not equal", src->alias, dst->alias);
+        }
+        UniBufferCopyRegion region {
+            .src = src,
+            .dst = dst,
+            .size = src->desc.Width,
+            .copy_mask = graph_.CopyMaskCurrent(src)
+        };
+        cmd_.CopyBuffer(region);
+    }
+
+    template<typename TargetDependencies>
+    void GraphicsPassRecorder<TargetDependencies>::CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst) {
+        if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') is not texture", src->alias, dst->alias);
+        }
+        if (src->layers != dst->layers) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
+        }
+        if (src->desc.Width != dst->desc.Width || src->desc.Height != dst->desc.Height) {
+            LFATAL("Cannot execute RenderGraph::AddGraphicsCopyTexture: src (alias '{}') or dst (alias '{}') size is not equal", src->alias, dst->alias);
+        }
+        UniTextureCopyRegion region {
+            .src = src,
+            .dst = dst,
+            .src_subresource = 0,
+            .dst_subresource = 0,
+            .width = static_cast<uint32_t>(src->desc.Width),
+            .height = src->desc.Height,
+            .copy_mask = graph_.CopyMaskCurrent(src)
         };
         cmd_.CopyTexture(region);
     }

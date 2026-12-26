@@ -89,26 +89,41 @@ void MakeGBufferPass(GraphicsPipelineManager& pmgr, RenderGraph& rg, PrismModelL
 
 }
 
+struct BootstrapParameters {
+    uint32_t width;
+    uint32_t height;
+    uint32_t buffers;
+    uint32_t graphics_queue_lists;
+    uint32_t copy_queue_lists;
+    uint32_t bindless_heap_slots;
+    uint64_t main_tlsf_alloc_size;
+    uint64_t residency_vram_size;
+};
+
 int main() {
     microtrace::common_output_trait_with_console_and_file::configure(-1, _fileno(stdout));
-    constexpr uint32_t kWidth = 1920, kHeight = 1080, kBuffers = 2;
-    constexpr uint32_t kGraphicsQueueLists = 32, kCopyQueueLists = 32;
-    constexpr uint64_t kMaxTextures = 64;
+    BootstrapParameters params {
+        .width = 1280,
+        .height = 720,
+        .buffers = 2,
+        .graphics_queue_lists = 32,
+        .copy_queue_lists = 32,
+        .bindless_heap_slots = 64,
+        .main_tlsf_alloc_size = 256 * 1024 * 1024,
+        .residency_vram_size = 256 * 1024 * 1024,
+    };
     DemoApp app;
-    Window<DemoApp> window(GetModuleHandle(nullptr), kWidth, kHeight, &app);
-    TLSFAllocator<HeapAllocator> alloc(TLSFAllocatorProfile{ .Total = 256 * 1024 * 1024 });
+    Window<DemoApp> window(GetModuleHandle(nullptr), params.width, params.height, &app);
+    TLSFAllocator<HeapAllocator> alloc(TLSFAllocatorProfile{ .Total = params.main_tlsf_alloc_size });
     BufferAllocatorAdapter buffer_alloc(alloc);
-    PrismModelLoader pmloader(buffer_alloc);
-    PrismModelLoader::Model model = pmloader.LoadModel("showcase.pm");
-    FreeCamera camera(kWidth, kHeight, XMConvertToRadians(60.0f));
     DXDevice device;
     FenceSet fences(device);
-    CommandQueue<UniGraphicsCommandList> graphics_queue(device, fences, kGraphicsQueueLists);
-    CommandQueue<UniCopyCommandList> copy_queue(device, fences, kCopyQueueLists);
+    CommandQueue<UniGraphicsCommandList> graphics_queue(device, fences, params.graphics_queue_lists);
+    CommandQueue<UniCopyCommandList> copy_queue(device, fences, params.copy_queue_lists);
     RenderContext ctx(device, graphics_queue, [&](DXGI_SWAP_CHAIN_DESC& desc) {
-        desc.BufferCount = kBuffers;
-        desc.BufferDesc.Width = kWidth;
-        desc.BufferDesc.Height = kHeight;
+        desc.BufferCount = params.buffers;
+        desc.BufferDesc.Width = params.width;
+        desc.BufferDesc.Height = params.height;
         desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.OutputWindow = window.GetHandle();
@@ -117,6 +132,12 @@ int main() {
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     });
     ResourceManager res_mgr(fences, ctx, ResourceManager::RAMAllocator(), ResourceManager::ResAllocator(device));
+    BindlessHeap bindless_heap(device, params.bindless_heap_slots);
+    ResidencyManager rsd_mgr(ctx, res_mgr, bindless_heap, copy_queue, alloc, params.residency_vram_size);
     RenderGraph graph(alloc, ctx, res_mgr, graphics_queue, copy_queue);
 
+    PrismModelLoader pm_loader(buffer_alloc);
+    FreeCamera camera(params.width, params.height, XMConvertToRadians(60.0f));
+    auto showcase_pm_handle = rsd_mgr.Register<PrismModelResidencyAssets>(pm_loader.LoadModel("showcase.pm"));
+    
 }

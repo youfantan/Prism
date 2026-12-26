@@ -1,7 +1,10 @@
 #pragma once
 
+#include "buffer.h"
 #include "../base.h"
 #include "../types.h"
+#include "../render/graphics_pipeline.h"
+#include "../render/residency.h"
 
 namespace Prism {
     constexpr static uint32_t kInvalidU32 = std::numeric_limits<uint32_t>::max();
@@ -59,8 +62,18 @@ namespace Prism {
         float _padding[2] {};
     };
 
+    struct MotionDesc {
+        Mat4DFP32 base_transform;
+    };
+
     /* CPU side constant bindings */
 
+    struct DrawConsts {
+        uint32_t primitive_id;
+        uint32_t bindless_slot_start;
+    };
+
+    /* Model Serialization Structure */
     struct PrismModelSerialize {
         using PrismModelDesc = struct PrismModelDesc {
             char magic[6] { 'P', 'R', 'I', 'S', 'M', 0x00 };
@@ -127,61 +140,249 @@ namespace Prism {
         };
     };
 
+    struct PrismModelResidencyAssets {
+        std::string name;
+
+        struct Primitive {
+            PrimitiveDesc primitive_desc;
+            uint32_t indices_offset;
+            uint32_t indices_count;
+            Mat4DFP32 transform;
+            uint32_t primitive_id;
+        };
+
+        struct Sampler {
+            enum class Filter : uint32_t {
+                NEAREST,
+                LINEAR,
+                NEAREST_MIPMAP_NEAREST,
+                LINEAR_MIPMAP_NEAREST,
+                NEAREST_MIPMAP_LINEAR,
+                LINEAR_MIPMAP_LINEAR,
+                FILTER_SIZE,
+            };
+
+            enum class Wrap : uint32_t {
+                REPEAT,
+                CLAMP_TO_EDGE,
+                MIRRORED_REPEAT,
+                WRAP_SIZE
+            };
+
+            Filter mag;
+            Filter min;
+            Wrap wrap_s;
+            Wrap wrap_t;
+        };
+
+        struct Instance {
+            std::vector<Primitive> primitives;
+            uint64_t id;
+        };
+
+        struct Image {
+            UniDataFormat format;
+            uint16_t mip_count;
+            uint32_t width;
+            uint32_t height;
+            ByteBufferSpanView buffer;
+        };
+
+        struct Meta {
+            PrismModelSerialize::PrismModelDesc model_desc {};
+            std::vector<PrismModelSerialize::PrismModelImageDesc> image_desc;
+            std::vector<PrismModelSerialize::PrismModelSamplerDesc> sampler_desc;
+            std::vector<PrismModelSerialize::PrismModelPrimitiveDesc> primitive_desc;
+            std::vector<PrismModelSerialize::PrismModelInstanceDesc> instance_desc;
+
+            lazy<FixedByteBuffer> material_desc_buffer;
+            lazy<FixedByteBuffer> primitive_desc_buffer;
+            lazy<FixedByteBuffer> motion_desc_buffer;
+
+            std::vector<Instance> instances;
+            uint32_t data_offset {};
+            uint32_t data_len {};
+            uint32_t full_len {};
+            lazy<std::ifstream> fs;
+
+            Meta() = default;
+            Meta(const Meta&) = delete;
+            Meta(Meta&& other) noexcept
+                : model_desc(other.model_desc),
+                  image_desc(std::move(other.image_desc)),
+                  sampler_desc(std::move(other.sampler_desc)),
+                  primitive_desc(std::move(other.primitive_desc)),
+                  instance_desc(std::move(other.instance_desc)),
+                  material_desc_buffer(std::move(other.material_desc_buffer)),
+                  primitive_desc_buffer(std::move(other.primitive_desc_buffer)),
+                  motion_desc_buffer(std::move(other.motion_desc_buffer)),
+                  instances(std::move(other.instances)),
+                  data_offset(std::exchange(other.data_offset, 0)),
+                  data_len(std::exchange(other.data_len, 0)),
+                  full_len(std::exchange(other.full_len, 0)),
+                  fs(std::move(other.fs)) {}
+            NO_COPY_MOVE_ASSIGNOP(Meta);
+
+            void Init(const PrismModelSerialize::PrismModelDesc& desc) {
+                model_desc = desc;
+                image_desc.resize(desc.image_desc_count);
+                sampler_desc.resize(desc.sampler_desc_count);
+                primitive_desc.resize(desc.drawable_primitive_count);
+                instance_desc.resize(desc.drawable_instance_count);
+            }
+
+            uint32_t CalcDataLength() const {
+                return model_desc.image_buffer_length + model_desc.vertex_buffer_length + model_desc.index_buffer_length;
+            }
+        } meta;
+
+        struct LoadedData {
+            FixedByteBuffer model_buffer;
+            ByteBufferSpanView image_buffer_view;
+            ByteBufferSpanView vertex_buffer_view;
+            ByteBufferSpanView index_buffer_view;
+            ByteBufferSpanView material_desc_buffer_view;
+            ByteBufferSpanView primitive_desc_buffer_view;
+            ByteBufferSpanView motion_desc_buffer_view;
+            std::vector<Image> images;
+
+            LoadedData(Meta& meta, BufferAllocator& alloc)
+                : model_buffer(alloc, meta.data_len, meta.data_len, meta.data_len),
+                  image_buffer_view(model_buffer, meta.model_desc.image_buffer_offset - meta.data_offset, meta.model_desc.image_buffer_length),
+                  vertex_buffer_view(model_buffer, meta.model_desc.vertex_buffer_offset - meta.data_offset, meta.model_desc.vertex_buffer_length),
+                  index_buffer_view(model_buffer, meta.model_desc.index_buffer_offset - meta.data_offset, meta.model_desc.index_buffer_length),
+                  material_desc_buffer_view(meta.material_desc_buffer.get(), 0, meta.material_desc_buffer.get().GetReadLimit()),
+                  primitive_desc_buffer_view(meta.primitive_desc_buffer.get(), 0, meta.primitive_desc_buffer.get().GetReadLimit()),
+                  motion_desc_buffer_view(meta.motion_desc_buffer.get(), 0, meta.motion_desc_buffer.get().GetReadLimit()) {
+                images.reserve(meta.image_desc.size());
+                for (const auto& [format, mip_count, width, height, length, offset] : meta.image_desc) {
+                    images.emplace_back(format, mip_count, width, height, image_buffer_view.Subspan(offset, length));
+                }
+            }
+
+            LoadedData(const LoadedData&) = delete;
+            LoadedData(LoadedData&& other) noexcept
+                : model_buffer(std::move(other.model_buffer)),
+                  image_buffer_view(other.image_buffer_view),
+                  vertex_buffer_view(other.vertex_buffer_view),
+                  index_buffer_view(other.index_buffer_view),
+                  material_desc_buffer_view(other.material_desc_buffer_view),
+                  primitive_desc_buffer_view(other.primitive_desc_buffer_view),
+                  motion_desc_buffer_view(other.motion_desc_buffer_view),
+                  images(std::move(other.images)) {}
+            NO_COPY_MOVE_ASSIGNOP(LoadedData);
+            ~LoadedData() = default;
+        };
+        std::optional<LoadedData> loaded_data_opt;
+
+        using GraphicsPipelineResourceBindings = GraphicsPipelineResourceDependencies<
+            BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>,
+            ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>, /* VertexBuffer SSBO Binding */
+            ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>, /* PrimitiveDesc SSBO Binding */
+            ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_ALL>, /* MaterialDesc SSBO Binding */
+            ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_ALL>, /* InstanceInfo SSBO Binding */
+            Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL> /* Draw Constants */
+        >;
+
+        using GraphicsPipelineIABindings = GraphicsPipelineIADependencies<
+            IndexBufferBinding<DXGI_FORMAT_R32_UINT> /* IndexBuffer */
+        >;
+
+        VirtualResourceHandle vertex_buffer_ssbo {};
+        VirtualResourceHandle index_buffer_ssbo {};
+        VirtualResourceHandle material_desc_ssbo {};
+        VirtualResourceHandle primitive_desc_ssbo {};
+        VirtualResourceHandle motion_desc_ssbo {};
+        uint64_t bindless_slot_start {};
+
+        PrismModelResidencyAssets() = default;
+        PrismModelResidencyAssets(const PrismModelResidencyAssets&) = delete;
+        PrismModelResidencyAssets(PrismModelResidencyAssets&& other) noexcept
+            : name(std::move(other.name)),
+              meta(std::move(other.meta)),
+              loaded_data_opt(std::move(other.loaded_data_opt)),
+              vertex_buffer_ssbo(std::exchange(other.vertex_buffer_ssbo, nullptr)),
+              index_buffer_ssbo(std::exchange(other.index_buffer_ssbo, nullptr)),
+              material_desc_ssbo(std::exchange(other.material_desc_ssbo, nullptr)),
+              primitive_desc_ssbo(std::exchange(other.primitive_desc_ssbo, nullptr)),
+              motion_desc_ssbo(std::exchange(other.motion_desc_ssbo, nullptr)),
+              bindless_slot_start(std::exchange(other.bindless_slot_start, 0)) {}
+        NO_COPY_MOVE_ASSIGNOP(PrismModelResidencyAssets);
+
+        std::vector<uint64_t> GetDrawableInstanceIds() const {
+            std::vector<uint64_t> result(meta.instances.size());
+            for (size_t i = 0; i < meta.instances.size(); ++i) {
+                result[i] = meta.instances[i].id;
+            }
+            return result;
+        }
+
+        struct DrawInfo {
+            uint32_t indices_offset;
+            uint32_t indices_count;
+            DrawConsts dc;
+        };
+
+        std::vector<DrawInfo> GetDrawableInfoOfInstance(uint64_t inst_id) {
+            for (const auto& inst : meta.instances) {
+                if (inst.id == inst_id) {
+                    std::vector<DrawInfo> di(inst.primitives.size());
+                    for (const auto [j, prim] : JointForEach(inst.primitives)) {
+                        di[j].indices_offset = prim.indices_offset;
+                        di[j].indices_count = prim.indices_count;
+                        di[j].dc.bindless_slot_start = bindless_slot_start;
+                        di[j].dc.primitive_id = prim.primitive_id;
+                    }
+                    return di;
+                }
+            }
+            LFATAL("Cannot get drawable info by instance id {}, instances not exists in model {}", inst_id, name);
+            return {};
+        }
+
+        void BindLoaded(BufferAllocator& alloc, ResidencyLoadAssets& load_assets) {
+            meta.fs.get().seekg(meta.data_offset, std::ios::beg);
+            loaded_data_opt.emplace(meta, alloc);
+            const std::string vertex_buffer_alias(std::format("{}/VertexBuffer", name));
+            const std::string index_buffer_alias(std::format("{}/IndexBuffer", name));
+            const std::string material_desc_ssbo_alias(std::format("{}/MaterialDesc", name));
+            const std::string primitive_desc_ssbo_alias(std::format("{}/PrimitiveDesc", name));
+            const std::string motion_desc_ssbo_alias(std::format("{}/MotionDesc", name));
+            const std::string texture_alias_fmt(std::format("{}/Texture #{{}}", name));
+            auto& instance_data = loaded_data_opt.value();
+            meta.fs.get().read(reinterpret_cast<char*>(instance_data.model_buffer.Data()), meta.data_len);
+            load_assets.buffers.emplace_back(vertex_buffer_alias, instance_data.vertex_buffer_view, D3D12_RESOURCE_FLAG_NONE);
+            load_assets.buffers.emplace_back(index_buffer_alias, instance_data.index_buffer_view, D3D12_RESOURCE_FLAG_NONE);
+            load_assets.buffers.emplace_back(material_desc_ssbo_alias, instance_data.material_desc_buffer_view, D3D12_RESOURCE_FLAG_NONE);
+            load_assets.buffers.emplace_back(primitive_desc_ssbo_alias, instance_data.primitive_desc_buffer_view, D3D12_RESOURCE_FLAG_NONE);
+            load_assets.buffers.emplace_back(motion_desc_ssbo_alias, instance_data.motion_desc_buffer_view, D3D12_RESOURCE_FLAG_NONE);
+            for (const auto [i, tex] : JointForEach(meta.image_desc)) {
+                D3D12_RESOURCE_DESC desc = ResourceManager::Texture2DDesc(tex.width, tex.height, TranslateDataFormatD3D12(tex.format), tex.mip_count);
+                std::vector<ByteBufferSpanView> mips; // TODO: split mipmaps buffer view
+                load_assets.textures.emplace_back(std::vformat(texture_alias_fmt, std::make_format_args(i)), desc, std::move(mips));
+            }
+            load_assets.ready.store(true);
+        }
+
+        void BindUploaded(const ResidencyUploadAssets& upload_assets) {
+            if (upload_assets.ready) {
+                {
+                    auto take = std::move(loaded_data_opt.value()); // Clear loaded data
+                }
+                vertex_buffer_ssbo = upload_assets.buffers[0];
+                index_buffer_ssbo = upload_assets.buffers[1];
+                material_desc_ssbo = upload_assets.buffers[2];
+                primitive_desc_ssbo = upload_assets.buffers[3];
+                motion_desc_ssbo = upload_assets.buffers[4];
+                bindless_slot_start = upload_assets.bindless_base_slot;
+            }
+        }
+    };
+
     class PrismModelLoader {
     public:
         struct Model {
-            struct Primitive {
-                PrimitiveDesc primitive_desc;
-                uint32_t indices_offset;
-                uint32_t indices_count;
-                Mat4DFP32 transform;
-            };
-
-            struct Sampler {
-                enum class Filter : uint32_t {
-                    NEAREST,
-                    LINEAR,
-                    NEAREST_MIPMAP_NEAREST,
-                    LINEAR_MIPMAP_NEAREST,
-                    NEAREST_MIPMAP_LINEAR,
-                    LINEAR_MIPMAP_LINEAR,
-                    FILTER_SIZE,
-                };
-
-                enum class Wrap : uint32_t {
-                    REPEAT,
-                    CLAMP_TO_EDGE,
-                    MIRRORED_REPEAT,
-                    WRAP_SIZE
-                };
-
-                Filter mag;
-                Filter min;
-                Wrap wrap_s;
-                Wrap wrap_t;
-            };
-
-            struct Instance {
-                std::vector<Primitive> primitives;
-                uint64_t id;
-            };
-
-            struct Image {
-                UniDataFormat format;
-                uint16_t mip_count;
-                uint32_t width;
-                uint32_t height;
-                ByteBufferSpanView buffer;
-            };
-
             std::string name;
-            FixedByteBuffer model_buffer;
-            std::vector<Image> images;
-            std::vector<Sampler> samplers;
-            std::vector<MaterialDesc> materials;
-            std::vector<Instance> instances;
-            ByteBufferSpanView vertex_buffer;
-            ByteBufferSpanView index_buffer;
         };
     private:
         BufferAllocator& allocator_;
@@ -190,48 +391,86 @@ namespace Prism {
     public:
         PrismModelLoader(BufferAllocator& allocator) : allocator_(allocator) {}
 
-        Model LoadModel(const std::string& path) {
-            auto model_buffer_opt = ReadFileIntoBuffer(allocator_, path);
-            if (!model_buffer_opt) LFATAL("Failed while loading model {}: file not exists", path);
-            ByteBufferInputStream model_view(model_buffer_opt.value(), 0, path);
-            const auto desc = model_view.Fetch<PrismModelSerialize::PrismModelDesc>();
-            auto image_desc = model_view.FetchVector<PrismModelSerialize::PrismModelImageDesc>(desc.image_desc_count);
-            auto sampler_desc = model_view.FetchVector<Model::Sampler>(desc.sampler_desc_count);
-            auto material_desc = model_view.FetchVector<PrismModelSerialize::PrismModelMaterialDesc>(desc.material_desc_count);
-            auto primitive_desc = model_view.FetchVector<PrismModelSerialize::PrismModelPrimitiveDesc>(desc.drawable_primitive_count);
-            auto instance_desc = model_view.FetchVector<PrismModelSerialize::PrismModelInstanceDesc>(desc.drawable_instance_count);
-            std::vector<Model::Instance> instances(instance_desc.size());
-            for (uint64_t current_instance_idx = 0, i = 0; i < instances.size(); ++i) {
-                instances[i].id = instance_desc[i].instance_id;
-                instances[i].primitives.resize(instance_desc[i].primitives_count);
-                for (uint64_t j = 0; j < instance_desc[i].primitives_count; ++j) {
-                    instances[i].primitives[j] = {
-                        .primitive_desc = primitive_desc[current_instance_idx + j].primitive_desc,
-                        .indices_offset = primitive_desc[current_instance_idx + j].indices_offset,
-                        .indices_count = primitive_desc[current_instance_idx + j].indices_count,
-                        .transform = primitive_desc[current_instance_idx + j].transform
+        PrismModelResidencyAssets LoadModel(const std::string& path) {
+            PrismModelResidencyAssets assets;
+            std::ifstream in(path, std::ios::in | std::ios::binary);
+            if (!in) LFATAL("Failed while loading model {}: file not exists", path);
+            in.seekg(0, std::ios::end);
+            const auto full_len = static_cast<uint64_t>(in.tellg());
+            in.seekg(0, std::ios::beg);
+            if (full_len >= std::numeric_limits<uint32_t>::max()) {
+                LFATAL("Failed to parse model {}: model size should less than 4GB", path);
+            }
+
+            auto streaming_read = [&]<typename T>(T& dst) {
+                in.read(reinterpret_cast<char*>(&dst), sizeof(T));
+                if (!in) LFATAL("Failed to parse model {}: model header is illegal", path);
+            };
+
+            auto streaming_fetch_vector = [&]<typename T>(std::vector<T>& dst) {
+                if (!dst.empty()) {
+                    in.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(dst.size() * sizeof(T)));
+                    if (!in) LFATAL("Failed to parse model {}: model header is illegal", path);
+                }
+            };
+
+            PrismModelSerialize::PrismModelDesc model_desc;
+            streaming_read(model_desc);
+            assets.name = model_desc.name;
+            assets.meta.full_len = static_cast<uint32_t>(full_len);
+            assets.meta.Init(model_desc);
+            streaming_fetch_vector(assets.meta.image_desc);
+            streaming_fetch_vector(assets.meta.sampler_desc);
+
+            const uint64_t material_bytes = sizeof(MaterialDesc) * model_desc.material_desc_count;
+            assets.meta.material_desc_buffer.construct(allocator_, material_bytes, material_bytes, material_bytes);
+            if (material_bytes > 0) {
+                in.read(reinterpret_cast<char*>(assets.meta.material_desc_buffer.get().Data()), static_cast<std::streamsize>(material_bytes));
+                if (!in) LFATAL("Failed to parse model {}: failed reading material_desc", path);
+            }
+
+            streaming_fetch_vector(assets.meta.primitive_desc);
+            streaming_fetch_vector(assets.meta.instance_desc);
+
+            const uint64_t primitive_bytes = sizeof(PrimitiveDesc) * model_desc.drawable_primitive_count;
+            const uint64_t motion_bytes = sizeof(MotionDesc) * model_desc.drawable_primitive_count;
+            assets.meta.primitive_desc_buffer.construct(allocator_, primitive_bytes, primitive_bytes, primitive_bytes);
+            assets.meta.motion_desc_buffer.construct(allocator_, motion_bytes, motion_bytes, motion_bytes);
+            auto* dst_prims = reinterpret_cast<PrimitiveDesc*>(assets.meta.primitive_desc_buffer.get().Data());
+            auto* dst_motions = reinterpret_cast<MotionDesc*>(assets.meta.motion_desc_buffer.get().Data());
+            for (uint32_t i = 0; i < model_desc.drawable_primitive_count; ++i) {
+                dst_prims[i] = assets.meta.primitive_desc[i].primitive_desc;
+                dst_motions[i] = MotionDesc { .base_transform = assets.meta.primitive_desc[i].transform };
+            }
+
+            assets.meta.instances.resize(model_desc.drawable_instance_count);
+            for (uint32_t current_prim_idx = 0, i = 0; i < model_desc.drawable_instance_count; ++i) {
+                assets.meta.instances[i].id = assets.meta.instance_desc[i].instance_id;
+                const uint32_t count = assets.meta.instance_desc[i].primitives_count;
+                assets.meta.instances[i].primitives.resize(count);
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint32_t pid = current_prim_idx + j;
+                    const auto& src = assets.meta.primitive_desc[pid];
+                    assets.meta.instances[i].primitives[j] = {
+                        .primitive_desc = src.primitive_desc,
+                        .indices_offset = src.indices_offset,
+                        .indices_count = src.indices_count,
+                        .transform = src.transform,
+                        .primitive_id = pid
                     };
                 }
-                current_instance_idx += instance_desc[i].primitives_count;
+                current_prim_idx += count;
             }
-            ByteBufferSpanView image_buffer(model_buffer_opt.value(), desc.image_buffer_offset, desc.image_buffer_length);
-            ByteBufferSpanView vertex_buffer(model_buffer_opt.value(), desc.vertex_buffer_offset, desc.vertex_buffer_length);
-            ByteBufferSpanView index_buffer(model_buffer_opt.value(), desc.index_buffer_offset, desc.index_buffer_length);
-            std::vector<Model::Image> images;
-            images.reserve(image_desc.size());
-            for (auto& i : image_desc) {
-                images.emplace_back(i.format, i.mip_count, i.width, i.height, image_buffer.Subspan(i.offset, i.length));
+
+            const auto pos = static_cast<uint64_t>(in.tellg());
+            assets.meta.data_offset = static_cast<uint32_t>(pos);
+            const auto data_len = full_len - pos;
+            if (data_len != assets.meta.CalcDataLength()) {
+                LFATAL("Failed to parse model {}: model data length is illegal. Calculated {} / Real {}", path, assets.meta.CalcDataLength(), data_len);
             }
-            return {
-                .name = desc.name,
-                .model_buffer = std::move(model_buffer_opt.value()),
-                .images = images,
-                .samplers = sampler_desc,
-                .materials = material_desc,
-                .instances = instances,
-                .vertex_buffer = vertex_buffer,
-                .index_buffer = index_buffer
-            };
+            assets.meta.data_len = static_cast<uint32_t>(data_len);
+            assets.meta.fs.construct(std::move(in));
+            return assets;
         }
 
 

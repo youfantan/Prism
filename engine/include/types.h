@@ -16,7 +16,11 @@ namespace Prism {
     enum class CopyType : uint8_t;
 
     class ResourceManager;
+
     struct UploadRingBuffer;
+    enum class ResidencyState : uint8_t;
+    struct ResidencyLoadAssets;
+    struct ResidencyUploadAssets;
     class ResidencyManager;
 
     struct VirtualResource;
@@ -50,6 +54,8 @@ namespace Prism {
     struct UniGraphicsCommandList;
     struct UniCopyCommandList;
     struct UniComputeCommandList;
+    template<typename CommandListType>
+    struct UniCommandTranspilerD3D12;
     class UniGraphicsCommandTranspilerD3D12;
     class UniCopyCommandTranspilerD3D12;
 
