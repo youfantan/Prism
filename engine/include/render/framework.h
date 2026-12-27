@@ -16,8 +16,10 @@ namespace Prism
         uint32_t parallel_threads_count;
         uint32_t graphics_queue_lists;
         uint32_t copy_queue_lists;
-        uint32_t bindless_heap_slots;
-        uint32_t per_frame_bindless_transient_slots;
+        uint32_t bindless_persist_srv_slots;
+        uint32_t bindless_persist_uav_slots;
+        uint32_t per_frame_bindless_transient_srv_slots;
+        uint32_t per_frame_bindless_transient_uav_slots;
         uint32_t rtv_heap_slots;
         uint32_t per_frame_rtv_transient_slots;
         uint32_t dsv_heap_slots;

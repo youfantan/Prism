@@ -133,5 +133,6 @@ namespace Prism {
     template<>
     struct UniCommandListTrait<UniComputeCommandList> {
         constexpr static D3D12_COMMAND_LIST_TYPE ListType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        using TranspilerType = UniComputeCommandTranspilerD3D12;
     };
 }

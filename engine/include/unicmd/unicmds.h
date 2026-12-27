@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <optional>
@@ -55,6 +56,24 @@ namespace Prism {
     DECL_UNICOPYCMD_PREFIX(CopyTexture, 0x001);
 
     DECL_UNICOPYCMD_PREFIX(ResourceBarrier, 0x100);
+
+
+    DECL_UNICOMPCMD_PREFIX(BeginComputePass, 0x000);
+    DECL_UNICOMPCMD_PREFIX(EndComputePass,   0x001);
+    DECL_UNICOMPCMD_PREFIX(SetPipelineState, 0x002);
+
+    DECL_UNICOMPCMD_PREFIX(BindPushConstants,  0x100);
+    DECL_UNICOMPCMD_PREFIX(BindBindlessHeap,   0x101);
+    DECL_UNICOMPCMD_PREFIX(BindConstantBuffer, 0x102);
+    DECL_UNICOMPCMD_PREFIX(BindReadOnlySSBO,   0x103);
+    DECL_UNICOMPCMD_PREFIX(BindReadWriteSSBO,  0x104);
+
+    DECL_UNICOMPCMD_PREFIX(Dispatch, 0x200);
+
+    DECL_UNICOMPCMD_PREFIX(CopyBuffer,  0x300);
+    DECL_UNICOMPCMD_PREFIX(CopyTexture, 0x301);
+
+    DECL_UNICOMPCMD_PREFIX(ResourceBarrier, 0x400);
 
     enum class UniPrimitiveTopology : uint8_t {
         POINT_LIST,
@@ -253,14 +272,90 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
+
+#define DECL_UNICOMPCMD(cmd) struct UniComputeCommand##cmd : UniCommandBase<UniComputeCommandPrefix_##cmd>
+
+    DECL_UNICOMPCMD(BeginComputePass) {};
+    DECL_UNICOMPCMD(EndComputePass) {};
+
+    DECL_UNICOMPCMD(SetPipelineState) {
+        ComputePipelineStorage storage {};
+    };
+
+    DECL_UNICOMPCMD(BindPushConstants) {
+        uint32_t index {};
+        uint32_t num_32bit_values {};
+        uint32_t dest_offset {};
+    };
+
+    DECL_UNICOMPCMD(BindBindlessHeap) {
+        BindlessHeap* heap {};
+    };
+
+    DECL_UNICOMPCMD(BindConstantBuffer) {
+        uint32_t index {};
+        VirtualResourceHandle handle {};
+        uint64_t offset { 0 };
+    };
+
+    DECL_UNICOMPCMD(BindReadOnlySSBO) {
+        uint32_t index {};
+        VirtualResourceHandle handle {};
+        uint64_t offset { 0 };
+    };
+
+    DECL_UNICOMPCMD(BindReadWriteSSBO) {
+        uint32_t index {};
+        VirtualResourceHandle handle {};
+        uint64_t offset { 0 };
+    };
+
+    DECL_UNICOMPCMD(Dispatch) {
+        uint32_t group_count_x { 1 };
+        uint32_t group_count_y { 1 };
+        uint32_t group_count_z { 1 };
+    };
+
+    DECL_UNICOMPCMD(CopyBuffer) {
+        UniBufferCopyRegion region {};
+    };
+
+    DECL_UNICOMPCMD(CopyTexture) {
+        UniTextureCopyRegion region {};
+    };
+
+    DECL_UNICOMPCMD(ResourceBarrier) {
+        uint64_t barriers_count {};
+    };
+
+
+
     struct UniCommandList {
         UniCommandList(const UniCommandList&) = delete;
         NO_COPY_MOVE_ASSIGNOP(UniCommandList);
     protected:
+        struct SynchronizeScope {
+            uint64_t cmd_idx_begin;
+            uint64_t cmd_idx_end;
+            std::map<VirtualResourceHandle, std::vector<UniResourceStates>> barriers;
+        };
+
+        struct InsertBarrier {
+            uint64_t cmd_idx;
+            UniResourceTransitionBarrier barrier;
+        };
+
+        struct ScopeStateRecord {
+            UniResourceStates state;
+            uint64_t cmd_idx;
+        };
+
         std::optional<FlexibleByteBuffer> rec_buffer_;
         std::optional<ByteBufferOutputStream> rec_stream_;
         std::optional<FixedByteBuffer> cmd_buffer_;
         std::set<VirtualResourceHandle> ref_handles_;
+        std::deque<SynchronizeScope> sync_scopes_;
+        std::deque<InsertBarrier> merged_auto_insert_barriers_;
         uint64_t cmd_idx_ {};
         RenderContext& rctx_;
         uint64_t buffer_idx_;
@@ -275,6 +370,8 @@ namespace Prism {
             : rec_buffer_(std::move(other.rec_buffer_)),
               cmd_buffer_(std::move(other.cmd_buffer_)),
               ref_handles_(std::move(other.ref_handles_)),
+              sync_scopes_(std::move(other.sync_scopes_)),
+              merged_auto_insert_barriers_(std::move(other.merged_auto_insert_barriers_)),
               cmd_idx_(std::exchange(other.cmd_idx_, 0)),
               rctx_(other.rctx_),
               buffer_idx_(other.buffer_idx_) {
@@ -283,6 +380,128 @@ namespace Prism {
                 rec_stream_.emplace(*rec_buffer_, pos);
                 other.rec_stream_.reset();
             }
+        }
+
+        static bool IsReadOnlyStates(UniResourceStates s) {
+            if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return false;
+            return (static_cast<uint32_t>(s) & ~UNISTATES_READ_ONLY_MASK) == 0;
+        }
+
+        static bool IsWriteOnlyStates(UniResourceStates s) {
+            if (s == UniResourceStates::UNDEFINED || s == UniResourceStates::COMMON) return false;
+            const uint32_t bits = static_cast<uint32_t>(s);
+            return (bits & ~UNISTATES_WRITE_ONLY_MASK) == 0 && (bits & (bits - 1)) == 0;
+        }
+
+        static bool IsUAVState(UniResourceStates s) {
+            if (s == UniResourceStates::UNDEFINED) return false;
+            return (static_cast<uint32_t>(s) & ~UNISTATES_UAV_MASK) == 0;
+        }
+
+        static UniResourceStates MergeInnerScopeStates(UniResourceStates before, UniResourceStates current) {
+            if (!IsReadOnlyStates(current) && !IsWriteOnlyStates(current) && !IsUAVState(current)) {
+                LFATAL("Invalid or unsupported UniResourceStates {} in sync scope", static_cast<uint32_t>(current));
+            }
+            if (HasAnyState(current, UniResourceStates::DEPTH_READ) && (static_cast<uint32_t>(current) & UNISTATES_BUFFER_ONLY_MASK) != 0) {
+                LFATAL("Cannot mix buffer-only read states with DEPTH_READ in sync scope (current: {})", static_cast<uint32_t>(current));
+            }
+            if (before == UniResourceStates::UNDEFINED || before == UniResourceStates::COMMON) return current;
+
+            if (IsReadOnlyStates(before) && IsReadOnlyStates(current)) {
+                const auto merged = before | current;
+                if (HasAnyState(merged, UniResourceStates::DEPTH_READ) && (static_cast<uint32_t>(merged) & UNISTATES_BUFFER_ONLY_MASK) != 0) {
+                    LFATAL("Cannot mix buffer-only read states with DEPTH_READ in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+                }
+                return merged;
+            }
+            if (IsUAVState(before) && IsUAVState(current)) return before | current;
+            if (IsUAVState(before) || IsUAVState(current)) {
+                LFATAL("Resource state conflict in sync scope: UAV cannot be combined with other state (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+            }
+            if (IsWriteOnlyStates(before) && IsWriteOnlyStates(current)) {
+                LFATAL("Write-Write resource state conflict in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+            }
+            LFATAL("Read-Write resource state conflict in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+            return UniResourceStates::UNDEFINED;
+        }
+
+        static std::vector<ScopeStateRecord> MergeOuterScopeStates(const std::vector<ScopeStateRecord>& track) {
+            std::vector<ScopeStateRecord> merged;
+            merged.reserve(track.size());
+
+            bool used_as_rt = false, used_as_ds = false, used_as_uav = false, used_as_buf_only = false;
+            for (const auto& record : track) {
+                if (record.state == UniResourceStates::RENDER_TARGET) used_as_rt = true;
+                if (record.state == UniResourceStates::DEPTH_WRITE || HasAnyState(record.state, UniResourceStates::DEPTH_READ)) used_as_ds = true;
+                if (IsUAVState(record.state)) used_as_uav = true;
+                if ((static_cast<uint32_t>(record.state) & UNISTATES_BUFFER_ONLY_MASK) != 0) used_as_buf_only = true;
+
+                if (used_as_rt && used_as_ds) LFATAL("Resource cannot be used as both RenderTarget and DepthStencil in UniCommandList");
+                if (used_as_ds && used_as_uav) LFATAL("Resource cannot be used as both DepthStencil and UAV in UniCommandList");
+                if (used_as_buf_only && (used_as_rt || used_as_ds)) LFATAL("Resource cannot mix buffer-only states with RenderTarget/DepthStencil in UniCommandList");
+
+                if (merged.empty()) {
+                    merged.push_back(record);
+                    continue;
+                }
+                auto& last = merged.back();
+                if (IsReadOnlyStates(last.state) && IsReadOnlyStates(record.state)) {
+                    last.state |= record.state;
+                    continue;
+                }
+                if (IsWriteOnlyStates(last.state) && last.state == record.state) continue;
+                merged.push_back(record);
+            }
+            return merged;
+        }
+
+        void MergeScopeBarriers() {
+            merged_auto_insert_barriers_.clear();
+
+            std::map<VirtualResourceHandle, std::vector<ScopeStateRecord>> tracks;
+            for (const auto& scope : sync_scopes_) {
+                for (const auto& [res, states] : scope.barriers) {
+                    if (res == nullptr) LFATAL("Null VirtualResourceHandle in sync scope at cmd_idx {}", scope.cmd_idx_begin);
+                    auto merged = UniResourceStates::UNDEFINED;
+                    for (auto s : states) merged = MergeInnerScopeStates(merged, s);
+                    if (merged != UniResourceStates::UNDEFINED) tracks[res].emplace_back(merged, scope.cmd_idx_begin);
+                }
+            }
+
+            std::vector<InsertBarrier> generated;
+            for (auto& [res, track] : tracks) {
+                if (!IsRemoteMemory(res->mem_type)) continue;
+                auto merged_track = MergeOuterScopeStates(track);
+                if (merged_track.empty()) continue;
+                auto& track_state = res->GetTrackStates(static_cast<uint32_t>(buffer_idx_));
+                if (track_state != merged_track[0].state || (IsUAVState(track_state) && IsUAVState(merged_track[0].state))) {
+                    generated.push_back({
+                        .cmd_idx = merged_track[0].cmd_idx,
+                        .barrier = {
+                            .before = track_state,
+                            .after = merged_track[0].state,
+                            .ref_resource = res
+                        }
+                    });
+                }
+                for (size_t i = 1; i < merged_track.size(); ++i) {
+                    generated.push_back({
+                        .cmd_idx = merged_track[i].cmd_idx,
+                        .barrier = {
+                            .before = merged_track[i - 1].state,
+                            .after = merged_track[i].state,
+                            .ref_resource = res
+                        }
+                    });
+                }
+                track_state = merged_track.back().state;
+            }
+
+            std::stable_sort(generated.begin(), generated.end(), [](const InsertBarrier& a, const InsertBarrier& b) {
+                return a.cmd_idx < b.cmd_idx;
+            });
+            for (const auto& b : generated) merged_auto_insert_barriers_.push_back(b);
+            sync_scopes_.clear();
         }
 
         void FreezeCommandBuffer() {
@@ -314,6 +533,8 @@ namespace Prism {
 
         template<typename CommandListType>
         friend struct UniCommandTranspilerD3D12;
+        friend UniGraphicsCommandTranspilerD3D12;
+        friend UniComputeCommandTranspilerD3D12;
         friend RenderGraph;
     };
 
@@ -374,6 +595,7 @@ namespace Prism {
         }
 
     public:
+        template<typename QueueType>
         std::tuple<uint64_t, uint64_t, uint64_t> SynchronizeResources(uint64_t fence_value) const {
             uint64_t max_graphics_value {};
             uint64_t max_copy_value {};
@@ -385,11 +607,11 @@ namespace Prism {
                 max(r->GetGraphicsFenceValue(layer), max_graphics_value);
                 max(r->GetComputeFenceValue(layer), max_compute_value);
                 max(r->GetCopyFenceValue(layer), max_copy_value);
-                if constexpr (std::is_same_v<CommandListType, UniGraphicsCommandList>) {
+                if constexpr (std::is_same_v<QueueType, UniGraphicsCommandList>) {
                     r->SetGraphicsFenceValue(fence_value, layer);
-                } else if constexpr (std::is_same_v<CommandListType, UniCopyCommandList>) {
+                } else if constexpr (std::is_same_v<QueueType, UniCopyCommandList>) {
                     r->SetCopyFenceValue(fence_value, layer);
-                } else if constexpr (std::is_same_v<CommandListType, UniComputeCommandList>) {
+                } else if constexpr (std::is_same_v<QueueType, UniComputeCommandList>) {
                     r->SetComputeFenceValue(fence_value, layer);
                 }
             };

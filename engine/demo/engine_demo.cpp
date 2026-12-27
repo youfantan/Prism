@@ -7,7 +7,7 @@ struct GBuffer {
     using DrawConstsBinding = Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>;
     using CameraCBBinding = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>;
 
-    using GBufferResourceDeps = GraphicsPipelineResourceDependencies<
+    using GBufferResourceDeps = PipelineResourceDependencies<
         BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>,
         ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>, /* VertexBuffer SSBO Binding */
         ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>, /* PrimitiveDesc SSBO Binding */
@@ -51,7 +51,7 @@ struct ShadowMap {
     using DrawConstsBinding = Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_VERTEX>;
     using ShadowCBBinding = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>;
 
-    using ShadowResourceDeps = GraphicsPipelineResourceDependencies<
+    using ShadowResourceDeps = PipelineResourceDependencies<
         ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* VertexBuffer SSBO */
         ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* PrimitiveDesc SSBO */
         ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* MotionDesc SSBO */
@@ -129,7 +129,7 @@ struct PBRDeferredLighting {
     using CameraCBBinding = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_PIXEL>;
     using LightCBBinding = ConstantBufferBinding<2, 0, D3D12_SHADER_VISIBILITY_PIXEL>;
 
-    using LightingResourceDeps = GraphicsPipelineResourceDependencies<
+    using LightingResourceDeps = PipelineResourceDependencies<
         BindlessHeapBinding<D3D12_SHADER_VISIBILITY_PIXEL>,
         GBufferOutputBinding,
         CameraCBBinding,
@@ -581,8 +581,10 @@ int main() {
         .parallel_threads_count = 1,
         .graphics_queue_lists = 32,
         .copy_queue_lists = 32,
-        .bindless_heap_slots = 256,
-        .per_frame_bindless_transient_slots = 16,
+        .bindless_persist_srv_slots = 256,
+        .bindless_persist_uav_slots = 64,
+        .per_frame_bindless_transient_srv_slots = 16,
+        .per_frame_bindless_transient_uav_slots = 16,
         .rtv_heap_slots = 64,
         .per_frame_rtv_transient_slots = 16,
         .dsv_heap_slots = 32,

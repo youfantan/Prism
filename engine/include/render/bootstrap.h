@@ -77,6 +77,7 @@ namespace Prism {
         ResidencyManager rsd_mgr_;
         RenderGraph graph_;
         GraphicsPipelineManager gp_mgr_;
+        ComputePipelineManager cp_mgr_;
         PrismModelLoader pm_loader_;
 
     public:
@@ -111,12 +112,13 @@ namespace Prism {
         }),
         gram_alloc_(device_, gram_alloc_prof_),
         res_mgr_(fences_, render_ctx_, gram_alloc_, worker_group_, parameters_.resources_slots_hint, parameters_.persist_buffer_size, parameters_.persist_texture_size, parameters_.residency_buffer_limit, parameters_.residency_texture_limit),
-        bindless_heap_(device_, render_ctx_, parameters_.bindless_heap_slots, parameters_.per_frame_bindless_transient_slots),
+        bindless_heap_(device_, render_ctx_, parameters_.bindless_persist_srv_slots, parameters_.bindless_persist_uav_slots, parameters_.per_frame_bindless_transient_srv_slots, parameters_.per_frame_bindless_transient_uav_slots),
         rtv_heap_(device_, render_ctx_, parameters_.rtv_heap_slots, parameters_.per_frame_rtv_transient_slots),
         dsv_heap_(device_, render_ctx_, parameters_.dsv_heap_slots, parameters_.per_frame_dsv_transient_slots),
         rsd_mgr_(res_mgr_, bindless_heap_, worker_group_, copy_queue_, parameters_.residency_tlsf_alloc_size, parameters_.upload_ringbuffer_size, parameters_.residency_buffer_limit, parameters_.residency_texture_limit),
         graph_(ram_alloc_, render_ctx_, res_mgr_, graphics_queue_, copy_queue_, rtv_heap_, dsv_heap_, bindless_heap_, parameters_.per_frame_transient_size, parameters_.per_frame_constant_buffer_size),
         gp_mgr_(device_),
+        cp_mgr_(device_),
         pm_loader_(buf_alloc_) {
 
         }
@@ -223,6 +225,10 @@ namespace Prism {
 
         GraphicsPipelineManager& GetGraphicsPipelineManager() {
             return gp_mgr_;
+        }
+
+        ComputePipelineManager& GetComputePipelineManager() {
+            return cp_mgr_;
         }
 
         PrismModelLoader& GetPrismModelLoader() {

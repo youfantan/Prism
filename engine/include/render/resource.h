@@ -274,11 +274,18 @@ namespace Prism
         RenderContext& ctx_;
         ComPtr<ID3D12DescriptorHeap> heap_;
         uint32_t total_;
-        uint32_t reserved_for_transient_;
-        uint32_t persist_limit_;
+        uint32_t reserved_for_transient_srv_;
+        uint32_t reserved_for_transient_uav_;
+        uint32_t persist_srv_limit_;
+        uint32_t transient_srv_base_;
+        uint32_t uav_base_;
+        uint32_t persist_uav_limit_;
+        uint32_t transient_uav_base_;
         uint32_t increment_;
-        uint32_t alloc_index_ {};
-        std::array<uint32_t, kMaxLayers> transient_alloc_indices_ {};
+        uint32_t srv_alloc_index_ {};
+        uint32_t uav_alloc_index_ {};
+        std::array<uint32_t, kMaxLayers> transient_srv_alloc_indices_ {};
+        std::array<uint32_t, kMaxLayers> transient_uav_alloc_indices_ {};
         mutable std::mutex mtx_;
 
         enum class HandleState {
@@ -298,22 +305,36 @@ namespace Prism
     public:
         using Handle = uint64_t;
         using DescType = D3D12_SHADER_RESOURCE_VIEW_DESC;
+        using SRVDescType = D3D12_SHADER_RESOURCE_VIEW_DESC;
+        using UAVDescType = D3D12_UNORDERED_ACCESS_VIEW_DESC;
 
-        static D3D12_SHADER_RESOURCE_VIEW_DESC MakeDefaultDesc(const D3D12_RESOURCE_DESC& rdesc);
+        static D3D12_SHADER_RESOURCE_VIEW_DESC MakeDefaultSRVDesc(const D3D12_RESOURCE_DESC& rdesc);
+        static D3D12_UNORDERED_ACCESS_VIEW_DESC MakeDefaultUAVDesc(const D3D12_RESOURCE_DESC& rdesc);
 
-        BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t size, uint32_t reserved_for_transient);
-        Handle AllocateHandle(VirtualResourceHandle res);
+        BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t persist_srv_size, uint32_t persist_uav_size, uint32_t transient_srv_size, uint32_t transient_uav_size);
+        Handle AllocateSRVHandle(VirtualResourceHandle res);
+        Handle AllocateUAVHandle(VirtualResourceHandle res);
         Handle AllocateRange(uint32_t count);
-        Handle BindHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
+        Handle BindSRVHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
         template<std::invocable<D3D12_SHADER_RESOURCE_VIEW_DESC&> Fn>
-        Handle BindHandle(Handle h, VirtualResourceHandle res, Fn&& pred) {
+        Handle BindSRVHandle(Handle h, VirtualResourceHandle res, Fn&& pred) {
             RUNTIME_ASSERT(res != nullptr && res->Instanced());
-            auto desc = MakeDefaultDesc(res->desc);
+            auto desc = MakeDefaultSRVDesc(res->desc);
             std::forward<Fn>(pred)(desc);
-            return BindHandle(h, res, &desc);
+            return BindSRVHandle(h, res, &desc);
         }
-        Handle AllocateTransientHandle(VirtualResourceHandle res);
-        void BindTransientHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
+        Handle BindUAVHandle(Handle h, VirtualResourceHandle res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = nullptr);
+        template<std::invocable<D3D12_UNORDERED_ACCESS_VIEW_DESC&> Fn>
+        Handle BindUAVHandle(Handle h, VirtualResourceHandle res, Fn&& pred) {
+            RUNTIME_ASSERT(res != nullptr && res->Instanced());
+            auto desc = MakeDefaultUAVDesc(res->desc);
+            std::forward<Fn>(pred)(desc);
+            return BindUAVHandle(h, res, &desc);
+        }
+        Handle AllocateTransientSRVHandle(VirtualResourceHandle res);
+        void BindTransientSRVHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
+        Handle AllocateTransientUAVHandle(VirtualResourceHandle res);
+        void BindTransientUAVHandle(Handle h, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = nullptr);
         void ResetTransient(uint32_t frame_idx);
         void EvictHandle(Handle h);
         VirtualResourceHandle GetResourceHandle(Handle h) const;

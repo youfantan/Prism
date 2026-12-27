@@ -10,14 +10,12 @@ namespace Prism {
         UniGraphicsCommandList(const UniGraphicsCommandList&) = delete;
         UniGraphicsCommandList(UniGraphicsCommandList&& other) noexcept
             : UniCommandList(std::move(other)),
-              in_render_pass_(std::exchange(other.in_render_pass_, false)),
-              sync_scopes_(std::move(other.sync_scopes_)),
-              merged_auto_insert_barriers_(std::move(other.merged_auto_insert_barriers_)) {}
+              in_render_pass_(std::exchange(other.in_render_pass_, false)) {}
         NO_COPY_MOVE_ASSIGNOP(UniGraphicsCommandList);
 
         void BeginRenderPass(const std::vector<UniColorAttachment>& color_attachments, const UniDepthStencilAttachment* depth_stencil = nullptr);
         void EndRenderPass();
-        void SetPipelineState(GraphicsPipelineStorage storage);
+        void SetPipelineState(const GraphicsPipelineStorage& storage);
         void SetViewPorts(const std::vector<UniViewport>& viewports);
         void SetScissorRects(const std::vector<UniRect>& rects);
         void SetPrimitiveTopology(UniPrimitiveTopology topology);
@@ -41,20 +39,6 @@ namespace Prism {
         void Close();
     private:
         bool in_render_pass_ { false };
-
-        struct SynchronizeScope {
-            uint64_t cmd_idx_begin;
-            uint64_t cmd_idx_end;
-            std::map<VirtualResourceHandle, std::vector<UniResourceStates>> barriers;
-        };
-
-        struct InsertBarrier {
-            uint64_t cmd_idx;
-            UniResourceTransitionBarrier barrier;
-        };
-
-        std::deque<SynchronizeScope> sync_scopes_;
-        std::deque<InsertBarrier> merged_auto_insert_barriers_;
 
         template<typename> friend struct UniCommandTranspilerD3D12;
         friend UniGraphicsCommandTranspilerD3D12;

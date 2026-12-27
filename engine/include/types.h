@@ -98,6 +98,7 @@ namespace Prism {
     struct UniCommandTranspilerD3D12;
     class UniGraphicsCommandTranspilerD3D12;
     class UniCopyCommandTranspilerD3D12;
+    class UniComputeCommandTranspilerD3D12;
 
 
 
@@ -112,15 +113,15 @@ namespace Prism {
 
 
 
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
     struct ConstantBufferBinding;
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
     struct ReadOnlySSBOBinding;
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
     struct ReadWriteSSBOBinding;
     template<D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
     struct BindlessHeapBinding;
-    template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
     requires (sizeof(T) > 0 && sizeof(T) % 4 == 0 && std::is_trivially_copyable_v<T>)
     struct Const32BitsBinding;
     template<fixed_string_view Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset = D3D12_APPEND_ALIGNED_ELEMENT>
@@ -146,13 +147,22 @@ namespace Prism {
     struct StaticSamplerDesc;
     template<typename TargetDependencies, typename IADependencies, typename ResourceDependencies, typename StaticSamplerDependencies>
     struct GraphicsPipelineBindings {};
+    template<typename ResourceDependencies, typename StaticSamplerDependencies>
+    struct ComputePipelineBindings {};
     struct GraphicsPipelineStorage {
+        ID3D12PipelineState* pso;
+        ID3D12RootSignature* signature;
+    };
+    struct ComputePipelineStorage {
         ID3D12PipelineState* pso;
         ID3D12RootSignature* signature;
     };
     struct GraphicsPSO;
     using GraphicsPSOHandle = GraphicsPSO*;
     class GraphicsPipelineManager;
+    struct ComputePSO;
+    using ComputePSOHandle = ComputePSO*;
+    class ComputePipelineManager;
 
 
 

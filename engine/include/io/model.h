@@ -284,7 +284,7 @@ namespace Prism {
         };
         std::optional<LoadedData> loaded_data_opt;
 
-        using GraphicsPipelineResourceBindings = GraphicsPipelineResourceDependencies<
+        using GraphicsPipelineResourceBindings = PipelineResourceDependencies<
             BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>,
             ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>, /* VertexBuffer SSBO Binding */
             ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>, /* PrimitiveDesc SSBO Binding */

@@ -536,14 +536,19 @@ namespace Prism {
         }
     }
 
-    BindlessHeap::BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t size, uint32_t reserved_for_transient)
-        : device_(device), ctx_(ctx), total_(size), reserved_for_transient_(reserved_for_transient), handles_(size) {
-        const uint64_t total_transient = static_cast<uint64_t>(reserved_for_transient_) * ctx_.GetBufferCount();
-        if (total_transient > total_) {
-            LFATAL("BindlessHeap transient reservation ({} * {} = {}) exceeds total size ({})",
-                reserved_for_transient_, ctx_.GetBufferCount(), total_transient, total_);
-        }
-        persist_limit_ = total_ - static_cast<uint32_t>(total_transient);
+    BindlessHeap::BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t persist_srv_size, uint32_t persist_uav_size, uint32_t transient_srv_size, uint32_t transient_uav_size)
+        : device_(device), ctx_(ctx),
+          total_(static_cast<uint32_t>(ctx.GetBufferCount()) * (transient_srv_size + transient_uav_size) + persist_srv_size + persist_uav_size),
+          reserved_for_transient_srv_(transient_srv_size),
+          reserved_for_transient_uav_(transient_uav_size),
+          persist_srv_limit_(persist_srv_size),
+          transient_srv_base_(persist_srv_size),
+          uav_base_(persist_srv_size + static_cast<uint32_t>(ctx.GetBufferCount()) * transient_srv_size),
+          persist_uav_limit_(uav_base_ + persist_uav_size),
+          transient_uav_base_(persist_uav_limit_),
+          srv_alloc_index_(0),
+          uav_alloc_index_(uav_base_),
+          handles_(total_) {
         increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_DESCRIPTOR_HEAP_DESC desc {
             .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -554,27 +559,47 @@ namespace Prism {
         DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
     }
 
-    BindlessHeap::Handle BindlessHeap::AllocateHandle(VirtualResourceHandle res) {
+    BindlessHeap::Handle BindlessHeap::AllocateSRVHandle(VirtualResourceHandle res) {
+        RUNTIME_ASSERT(res != nullptr);
         std::lock_guard lock(mtx_);
-        if (alloc_index_ + res->layers > persist_limit_) {
-            LFATAL("Cannot allocate handle in bindless heap, no persist slot available. Used {} / Persist Limit {}", alloc_index_ + res->layers, persist_limit_);
+        if (srv_alloc_index_ + res->layers > persist_srv_limit_) {
+            LFATAL("Cannot allocate SRV handle in BindlessHeap: no persist SRV slot available (required {} / limit {})",
+                srv_alloc_index_ + res->layers, persist_srv_limit_);
         }
-        const Handle h = alloc_index_;
+        const Handle h = srv_alloc_index_;
         handles_[h] = {
             .state = HandleState::Unbound,
             .res = res,
             .heap_offset_ = h
         };
-        alloc_index_ += res->layers;
+        srv_alloc_index_ += res->layers;
+        return h;
+    }
+
+    BindlessHeap::Handle BindlessHeap::AllocateUAVHandle(VirtualResourceHandle res) {
+        RUNTIME_ASSERT(res != nullptr);
+        std::lock_guard lock(mtx_);
+        if (uav_alloc_index_ + res->layers > persist_uav_limit_) {
+            LFATAL("Cannot allocate UAV handle in BindlessHeap: no persist UAV slot available (required {} / limit {})",
+                (uav_alloc_index_ - uav_base_) + res->layers, persist_uav_limit_ - uav_base_);
+        }
+        const Handle h = uav_alloc_index_;
+        handles_[h] = {
+            .state = HandleState::Unbound,
+            .res = res,
+            .heap_offset_ = h
+        };
+        uav_alloc_index_ += res->layers;
         return h;
     }
 
     BindlessHeap::Handle BindlessHeap::AllocateRange(uint32_t count) {
         std::lock_guard lock(mtx_);
-        if (alloc_index_ + count > persist_limit_) {
-            LFATAL("Cannot allocate range ({}) in bindless heap, no persist slot available. Used {} / Persist Limit {}", count, alloc_index_ + count, persist_limit_);
+        if (srv_alloc_index_ + count > persist_srv_limit_) {
+            LFATAL("Cannot allocate range ({}) in BindlessHeap: no persist SRV slot available (required {} / limit {})",
+                count, srv_alloc_index_ + count, persist_srv_limit_);
         }
-        const Handle base = alloc_index_;
+        const Handle base = srv_alloc_index_;
         for (uint32_t i = 0; i < count; ++i) {
             handles_[base + i] = {
                 .state = HandleState::Unbound,
@@ -582,11 +607,11 @@ namespace Prism {
                 .heap_offset_ = base + i
             };
         }
-        alloc_index_ += count;
+        srv_alloc_index_ += count;
         return base;
     }
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC BindlessHeap::MakeDefaultDesc(const D3D12_RESOURCE_DESC& rdesc) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC BindlessHeap::MakeDefaultSRVDesc(const D3D12_RESOURCE_DESC& rdesc) {
         D3D12_SHADER_RESOURCE_VIEW_DESC desc {
             .Format = ToDepthSRVFormat(rdesc.Format),
             .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
@@ -638,18 +663,75 @@ namespace Prism {
         return desc;
     }
 
-    BindlessHeap::Handle BindlessHeap::BindHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC BindlessHeap::MakeDefaultUAVDesc(const D3D12_RESOURCE_DESC& rdesc) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc {
+            .Format = rdesc.Format
+        };
+        if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            if (rdesc.DepthOrArraySize > 1) {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                desc.Texture2DArray = {
+                    .MipSlice = 0,
+                    .FirstArraySlice = 0,
+                    .ArraySize = rdesc.DepthOrArraySize,
+                    .PlaneSlice = 0
+                };
+            } else {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                desc.Texture2D = {
+                    .MipSlice = 0,
+                    .PlaneSlice = 0
+                };
+            }
+        } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            desc.Texture3D = {
+                .MipSlice = 0,
+                .FirstWSlice = 0,
+                .WSize = rdesc.DepthOrArraySize
+            };
+        } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            if (rdesc.DepthOrArraySize > 1) {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                desc.Texture1DArray = {
+                    .MipSlice = 0,
+                    .FirstArraySlice = 0,
+                    .ArraySize = rdesc.DepthOrArraySize
+                };
+            } else {
+                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                desc.Texture1D = {
+                    .MipSlice = 0
+                };
+            }
+        } else {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            if (desc.Format == DXGI_FORMAT_UNKNOWN) {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Buffer = {
+                    .FirstElement = 0,
+                    .NumElements = static_cast<UINT>(rdesc.Width / 4),
+                    .StructureByteStride = 0,
+                    .CounterOffsetInBytes = 0,
+                    .Flags = D3D12_BUFFER_UAV_FLAG_RAW
+                };
+            }
+        }
+        return desc;
+    }
+
+    BindlessHeap::Handle BindlessHeap::BindSRVHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
         RUNTIME_ASSERT(res != nullptr && res->Instanced());
         std::lock_guard lock(mtx_);
-        if (h >= persist_limit_) {
-            LFATAL("Cannot bind persist handle {} in transient region of BindlessHeap (persist limit {})", h, persist_limit_);
+        if (h >= persist_srv_limit_) {
+            LFATAL("Cannot bind persist SRV handle {} in BindlessHeap: out of persist SRV range [0, {})", h, persist_srv_limit_);
         }
         if (handles_[h].state == HandleState::Bound) {
-            LWARN("Bindless Heap slot {} is already placed", h);
+            LWARN("Bindless Heap SRV slot {} is already placed", h);
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC fallback_desc {};
         if (desc == nullptr && ToDepthSRVFormat(res->desc.Format) != res->desc.Format) {
-            fallback_desc = MakeDefaultDesc(res->desc);
+            fallback_desc = MakeDefaultSRVDesc(res->desc);
             desc = &fallback_desc;
         }
         auto& handle = handles_[h];
@@ -658,22 +740,46 @@ namespace Prism {
         auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
         desc_handle.ptr += increment_ * handle.heap_offset_;
         FORI(handle.res->layers) {
-            device_->CreateShaderResourceView(handle.res->GetResourcePtr(i), desc, desc_handle);
+            device_->CreateShaderResourceView(handle.res->GetResourcePtr(static_cast<uint32_t>(i)), desc, desc_handle);
             desc_handle.ptr += increment_;
         }
         return h;
     }
 
-    BindlessHeap::Handle BindlessHeap::AllocateTransientHandle(VirtualResourceHandle res) {
+    BindlessHeap::Handle BindlessHeap::BindUAVHandle(Handle h, VirtualResourceHandle res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) {
+        RUNTIME_ASSERT(res != nullptr && res->Instanced());
+        if ((res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
+            LFATAL("Cannot bind UAV handle {} for resource(alias '{}'): missing D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS", h, res->alias);
+        }
+        std::lock_guard lock(mtx_);
+        if (h < uav_base_ || h >= persist_uav_limit_) {
+            LFATAL("Cannot bind persist UAV handle {} in BindlessHeap: out of persist UAV range [{}, {})", h, uav_base_, persist_uav_limit_);
+        }
+        if (handles_[h].state == HandleState::Bound) {
+            LWARN("Bindless Heap UAV slot {} is already placed", h);
+        }
+        auto& handle = handles_[h];
+        handle.state = HandleState::Bound;
+        handle.res = res;
+        auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
+        desc_handle.ptr += increment_ * handle.heap_offset_;
+        FORI(handle.res->layers) {
+            device_->CreateUnorderedAccessView(handle.res->GetResourcePtr(static_cast<uint32_t>(i)), nullptr, desc, desc_handle);
+            desc_handle.ptr += increment_;
+        }
+        return h;
+    }
+
+    BindlessHeap::Handle BindlessHeap::AllocateTransientSRVHandle(VirtualResourceHandle res) {
         RUNTIME_ASSERT(res != nullptr);
         std::lock_guard lock(mtx_);
         const uint32_t frame_idx = static_cast<uint32_t>(ctx_.GetBufferIndex());
-        auto& used = transient_alloc_indices_[frame_idx];
-        if (used >= reserved_for_transient_) {
-            LFATAL("Cannot allocate transient handle for resource(alias '{}') in BindlessHeap: frame {} out of range ({}/{})",
-                res->alias, frame_idx, used, reserved_for_transient_);
+        auto& used = transient_srv_alloc_indices_[frame_idx];
+        if (used >= reserved_for_transient_srv_) {
+            LFATAL("Cannot allocate transient SRV handle for resource(alias '{}') in BindlessHeap: frame {} out of range ({}/{})",
+                res->alias, frame_idx, used, reserved_for_transient_srv_);
         }
-        const Handle slot = persist_limit_ + frame_idx * reserved_for_transient_ + used++;
+        const Handle slot = transient_srv_base_ + frame_idx * reserved_for_transient_srv_ + used++;
         handles_[slot] = {
             .state = HandleState::TransientPending,
             .res = res,
@@ -682,16 +788,16 @@ namespace Prism {
         return slot;
     }
 
-    void BindlessHeap::BindTransientHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+    void BindlessHeap::BindTransientSRVHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
         std::lock_guard lock(mtx_);
-        if (h < persist_limit_ || h >= total_) {
-            LFATAL("Cannot bind transient handle {} in BindlessHeap: out of transient range [{}, {})", h, persist_limit_, total_);
+        if (h < transient_srv_base_ || h >= uav_base_) {
+            LFATAL("Cannot bind transient SRV handle {} in BindlessHeap: out of transient SRV range [{}, {})", h, transient_srv_base_, uav_base_);
         }
         auto& handle = handles_[h];
         RUNTIME_ASSERT(handle.res != nullptr && handle.res->Instanced());
         D3D12_SHADER_RESOURCE_VIEW_DESC fallback_desc {};
         if (desc == nullptr && ToDepthSRVFormat(handle.res->desc.Format) != handle.res->desc.Format) {
-            fallback_desc = MakeDefaultDesc(handle.res->desc);
+            fallback_desc = MakeDefaultSRVDesc(handle.res->desc);
             desc = &fallback_desc;
         }
         auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
@@ -701,24 +807,71 @@ namespace Prism {
         handle.state = HandleState::Bound;
     }
 
+    BindlessHeap::Handle BindlessHeap::AllocateTransientUAVHandle(VirtualResourceHandle res) {
+        RUNTIME_ASSERT(res != nullptr);
+        std::lock_guard lock(mtx_);
+        const uint32_t frame_idx = static_cast<uint32_t>(ctx_.GetBufferIndex());
+        auto& used = transient_uav_alloc_indices_[frame_idx];
+        if (used >= reserved_for_transient_uav_) {
+            LFATAL("Cannot allocate transient UAV handle for resource(alias '{}') in BindlessHeap: frame {} out of range ({}/{})",
+                res->alias, frame_idx, used, reserved_for_transient_uav_);
+        }
+        const Handle slot = transient_uav_base_ + frame_idx * reserved_for_transient_uav_ + used++;
+        handles_[slot] = {
+            .state = HandleState::TransientPending,
+            .res = res,
+            .heap_offset_ = slot
+        };
+        return slot;
+    }
+
+    void BindlessHeap::BindTransientUAVHandle(Handle h, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) {
+        std::lock_guard lock(mtx_);
+        if (h < transient_uav_base_ || h >= total_) {
+            LFATAL("Cannot bind transient UAV handle {} in BindlessHeap: out of transient UAV range [{}, {})", h, transient_uav_base_, total_);
+        }
+        auto& handle = handles_[h];
+        RUNTIME_ASSERT(handle.res != nullptr && handle.res->Instanced());
+        if ((handle.res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
+            LFATAL("Cannot bind transient UAV handle {} for resource(alias '{}'): missing D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS", h, handle.res->alias);
+        }
+        auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
+        desc_handle.ptr += increment_ * handle.heap_offset_;
+        const uint32_t layer = handle.res->layers == 1 ? 0 : static_cast<uint32_t>(ctx_.GetBufferIndex());
+        device_->CreateUnorderedAccessView(handle.res->GetResourcePtr(layer), nullptr, desc, desc_handle);
+        handle.state = HandleState::Bound;
+    }
+
     void BindlessHeap::ResetTransient(uint32_t frame_idx) {
         std::lock_guard lock(mtx_);
-        const uint32_t base = persist_limit_ + frame_idx * reserved_for_transient_;
-        const uint32_t used = transient_alloc_indices_[frame_idx];
-        for (uint32_t i = 0; i < used; ++i) {
-            handles_[base + i] = {
+        const uint32_t srv_base = transient_srv_base_ + frame_idx * reserved_for_transient_srv_;
+        const uint32_t srv_used = transient_srv_alloc_indices_[frame_idx];
+        for (uint32_t i = 0; i < srv_used; ++i) {
+            handles_[srv_base + i] = {
                 .state = HandleState::Unbound,
                 .res = nullptr,
                 .heap_offset_ = kInvalidU64
             };
         }
-        transient_alloc_indices_[frame_idx] = 0;
+        transient_srv_alloc_indices_[frame_idx] = 0;
+
+        const uint32_t uav_base = transient_uav_base_ + frame_idx * reserved_for_transient_uav_;
+        const uint32_t uav_used = transient_uav_alloc_indices_[frame_idx];
+        for (uint32_t i = 0; i < uav_used; ++i) {
+            handles_[uav_base + i] = {
+                .state = HandleState::Unbound,
+                .res = nullptr,
+                .heap_offset_ = kInvalidU64
+            };
+        }
+        transient_uav_alloc_indices_[frame_idx] = 0;
     }
 
     void BindlessHeap::EvictHandle(Handle h) {
         std::lock_guard lock(mtx_);
-        if (h >= persist_limit_) {
-            LFATAL("Cannot evict transient handle {} in BindlessHeap (persist limit {})", h, persist_limit_);
+        const bool is_persist = (h < persist_srv_limit_) || (h >= uav_base_ && h < persist_uav_limit_);
+        if (!is_persist) {
+            LFATAL("Cannot evict transient or invalid handle {} in BindlessHeap", h);
         }
         if (handles_[h].state == HandleState::Unbound) {
             LFATAL("Cannot evict a handle in bindless heap because it is unbound");

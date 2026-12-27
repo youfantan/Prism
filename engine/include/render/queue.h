@@ -6,6 +6,7 @@
 
 #include "sync.h"
 #include "../base.h"
+#include "../unicmd/compute_cmd_transpiler_d3d12.h"
 #include "../unicmd/copy_cmd_transpiler_d3d12.h"
 #include "../unicmd/graphics_cmd_transpiler_d3d12.h"
 #include "../unicmd/unicmds.h"
@@ -100,7 +101,7 @@ namespace Prism
             DXASSERT(select->alloc->Reset());
             DXASSERT(select->list->Reset(select->alloc.Get(), nullptr));
             uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
-            auto [gfv, cpfv, cmfv] = transpiler->SynchronizeResources(fv);
+            auto [gfv, cpfv, cmfv] = transpiler->template SynchronizeResources<UniCommandListType>(fv);
             if (gfv > graphics_fv) graphics_fv = gfv;
             if (cpfv > copy_fv) copy_fv = cpfv;
             if (cmfv > compute_fv) compute_fv = cmfv;
@@ -141,7 +142,7 @@ namespace Prism
             DXASSERT(select->list->Reset(select->alloc.Get(), nullptr));
             uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
             for (auto& transpiler : transpilers) {
-                auto [gfv, cpfv, cmfv] = transpiler->SynchronizeResources(fv);
+                auto [gfv, cpfv, cmfv] = transpiler->template SynchronizeResources<UniCommandListType>(fv);
                 if (gfv > graphics_fv) graphics_fv = gfv;
                 if (cpfv > copy_fv) copy_fv = cpfv;
                 if (cmfv > compute_fv) compute_fv = cmfv;

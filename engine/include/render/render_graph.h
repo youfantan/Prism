@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "queue.h"
+#include "compute_pipeline.h"
 #include "graphics_pipeline.h"
 #include "resource.h"
+#include "../unicmd/compute_cmd_list.h"
 #include "../unicmd/copy_cmd_list.h"
 #include "../unicmd/graphics_cmd_list.h"
 
@@ -17,6 +19,7 @@ namespace Prism {
     class RenderGraph;
 
     using GraphicsPassInstance = MoveOnlyFunction<void(UniGraphicsCommandList&)>;
+    using ComputePassInstance = MoveOnlyFunction<void(UniComputeCommandList&)>;
     using CopyPassInstance = MoveOnlyFunction<void(UniCopyCommandList&)>;
     using PreExecuteInstance = MoveOnlyFunction<void()>;
 
@@ -27,6 +30,10 @@ namespace Prism {
 
     template<> struct PassInstanceTrait<GraphicsPassInstance> {
         using CommandListType = UniGraphicsCommandList;
+    };
+
+    template<> struct PassInstanceTrait<ComputePassInstance> {
+        using CommandListType = UniComputeCommandList;
     };
 
     template<> struct PassInstanceTrait<CopyPassInstance> {
@@ -51,6 +58,24 @@ namespace Prism {
         void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
     private:
         UniGraphicsCommandList& cmd_;
+        RenderGraph& graph_;
+    };
+
+    struct ComputePassRecorder {
+        ComputePassRecorder(UniComputeCommandList& cmd, RenderGraph& graph) : cmd_(cmd), graph_(graph) {}
+        NO_COPY_MOVE(ComputePassRecorder);
+
+        UniComputeCommandList* operator->() const { return &cmd_; }
+
+        template<typename PipelineBindings>
+        void BindPSO(ComputePSOHandle h_pso, const PipelineBindings& pso_bindings) {
+            h_pso->PrefillCommands(cmd_, pso_bindings);
+        }
+
+        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
+    private:
+        UniComputeCommandList& cmd_;
         RenderGraph& graph_;
     };
 
@@ -100,14 +125,15 @@ namespace Prism {
         struct DeferredTransientBinding {
             VirtualResourceHandle res {};
             enum class BindingType : uint8_t {
-                RTV, DSV, Bindless
+                RTV, DSV, BindlessSRV, BindlessUAV
             } type {};
             bool have_desc { false };
             bool instanced { false };
             union {
                 RTVHeap::DescType rtv_desc {};
                 DSVHeap::DescType dsv_desc;
-                BindlessHeap::DescType bindless_desc;
+                BindlessHeap::SRVDescType bindless_srv_desc;
+                BindlessHeap::UAVDescType bindless_uav_desc;
             } desc {};
             union {
                 RTVHeap::Handle rtv_handle;
@@ -125,9 +151,9 @@ namespace Prism {
             std::vector<DeferredTransientBinding> deferred_instance_transient_bindings_ {};
             std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers {};
             std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos {};
-            std::deque<std::variant<GraphicsPassInstance, CopyPassInstance> > passes_ {};
+            std::deque<std::variant<GraphicsPassInstance, ComputePassInstance, CopyPassInstance>> passes_ {};
             std::deque<PreExecuteInstance> pre_instances_ {};
-            std::deque<std::variant<UniGraphicsCommandList, UniCopyCommandList>> compiled_passes_ {};
+            std::deque<std::variant<UniGraphicsCommandList, UniComputeCommandList, UniCopyCommandList>> compiled_passes_ {};
             bool completed_ { true };
 
             FrameResource(Synchronizer&& gsync, Synchronizer&& csync, TransientResourceMap&& tmap, ConstantResourceMap&& cmap)
@@ -142,6 +168,10 @@ namespace Prism {
         }
 
         void SaveGraphicsPass(GraphicsPassInstance&& pass) {
+            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
+        }
+
+        void SaveComputePass(ComputePassInstance&& pass) {
             GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
         }
 
@@ -197,6 +227,15 @@ namespace Prism {
                 GraphicsPassRecorder<TargetDependencies> recorder(cmd, *this);
                 pred(recorder);
                 cmd.EndRenderPass();
+            });
+        }
+
+        void AddComputePass(MoveOnlyFunction<void(ComputePassRecorder&)>&& pred) {
+            SaveComputePass([pred = std::move(pred), this](UniComputeCommandList& cmd) {
+                cmd.BeginComputePass();
+                ComputePassRecorder recorder(cmd, *this);
+                pred(recorder);
+                cmd.EndComputePass();
             });
         }
 
@@ -256,9 +295,9 @@ namespace Prism {
                 GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
                 return h;
             } else {
-                auto h = bindless_heap_.AllocateTransientHandle(res);
-                binding.type = DeferredTransientBinding::BindingType::Bindless;
-                if (desc != nullptr) binding.desc.bindless_desc = *desc;
+                auto h = bindless_heap_.AllocateTransientSRVHandle(res);
+                binding.type = DeferredTransientBinding::BindingType::BindlessSRV;
+                if (desc != nullptr) binding.desc.bindless_srv_desc = *desc;
                 binding.handle.bindless_handle = h;
                 GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
                 return h;
@@ -271,9 +310,39 @@ namespace Prism {
             if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
                 LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientResource");
             }
-            auto desc = Heap::MakeDefaultDesc(res->desc);
+            typename Heap::DescType desc {};
+            if constexpr (std::is_same_v<Heap, BindlessHeap>) {
+                desc = BindlessHeap::MakeDefaultSRVDesc(res->desc);
+            } else {
+                desc = Heap::MakeDefaultDesc(res->desc);
+            }
             std::forward<Fn>(pred)(desc);
             return BindTransientResource<Heap>(res, &desc);
+        }
+
+        BindlessHeap::Handle BindTransientUAV(VirtualResourceHandle res, const BindlessHeap::UAVDescType* desc = nullptr) {
+            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
+                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientUAV");
+            }
+            auto h = bindless_heap_.AllocateTransientUAVHandle(res);
+            DeferredTransientBinding binding {};
+            binding.res = res;
+            binding.type = DeferredTransientBinding::BindingType::BindlessUAV;
+            binding.have_desc = desc != nullptr;
+            if (desc != nullptr) binding.desc.bindless_uav_desc = *desc;
+            binding.handle.bindless_handle = h;
+            GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
+            return h;
+        }
+
+        template<std::invocable<BindlessHeap::UAVDescType&> Fn>
+        BindlessHeap::Handle BindTransientUAV(VirtualResourceHandle res, Fn&& pred) {
+            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
+                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientUAV");
+            }
+            auto desc = BindlessHeap::MakeDefaultUAVDesc(res->desc);
+            std::forward<Fn>(pred)(desc);
+            return BindTransientUAV(res, &desc);
         }
 
         uint64_t CopyMaskAll(VirtualResourceHandle vrh) const {
@@ -285,7 +354,7 @@ namespace Prism {
         }
 
         void Build() {
-            uint64_t graphics_pass_id {};
+            uint64_t direct_pass_id {};
             auto& fr = GetCurrentFrameResource();
             auto& transient_map = fr.transient_resource_map_;
             auto& transient_barriers = fr.transient_aliasing_barriers;
@@ -298,11 +367,22 @@ namespace Prism {
                         cmdlist.Close();
                         for (auto h : cmdlist.ref_handles_) {
                             if (h->lifetime_type == ResourceLifetimeType::TRANSIENT && h->mem_type == ResourceMemoryType::REMOTE) {
-                                transient_map.UpdatePassUsage(h, graphics_pass_id);
+                                transient_map.UpdatePassUsage(h, direct_pass_id);
                             }
                         }
                         fr.compiled_passes_.emplace_back(std::move(cmdlist));
-                        ++graphics_pass_id;
+                        ++direct_pass_id;
+                    } else if constexpr (std::is_same_v<InstType, ComputePassInstance>) {
+                        UniComputeCommandList cmdlist(buf_alloc_, render_ctx_);
+                        pass(cmdlist);
+                        cmdlist.Close();
+                        for (auto h : cmdlist.ref_handles_) {
+                            if (h->lifetime_type == ResourceLifetimeType::TRANSIENT && h->mem_type == ResourceMemoryType::REMOTE) {
+                                transient_map.UpdatePassUsage(h, direct_pass_id);
+                            }
+                        }
+                        fr.compiled_passes_.emplace_back(std::move(cmdlist));
+                        ++direct_pass_id;
                     } else if constexpr (std::is_same_v<InstType, CopyPassInstance>) {
                         auto cmdlist = copy_queue_.CreateCommandList(buf_alloc_);
                         pass(cmdlist);
@@ -311,9 +391,9 @@ namespace Prism {
                     }
                 }, p);
             }
-            transient_map.Build(graphics_pass_id);
-            transient_barriers.resize(graphics_pass_id);
-            transient_alloc_infos.resize(graphics_pass_id);
+            transient_map.Build(direct_pass_id);
+            transient_barriers.resize(direct_pass_id);
+            transient_alloc_infos.resize(direct_pass_id);
 
             for (const auto& ai : transient_map.GetAllocateInfos()) {
                 transient_alloc_infos[ai.begin_pass].emplace_back(ai);
@@ -329,29 +409,39 @@ namespace Prism {
             auto& transient_barriers = fr.transient_aliasing_barriers;
             auto& transient_alloc_infos = fr.transient_alloc_infos;
             for (auto& i : fr.pre_instances_) i();
-            uint64_t graphics_pass_id {};
+            auto prepare_direct_pass = [&](uint64_t pass_id) {
+                for (auto& ai : transient_alloc_infos[pass_id]) {
+                    transient_map.CreatePlacedResource(ai);
+                }
+                for (auto& b : fr.deferred_instance_transient_bindings_) {
+                    if (b.instanced || !b.res->Instanced()) continue;
+                    if (b.type == DeferredTransientBinding::BindingType::RTV) {
+                        rtv_heap_.BindTransientHandle(b.handle.rtv_handle, b.have_desc ? &b.desc.rtv_desc : nullptr);
+                    } else if (b.type == DeferredTransientBinding::BindingType::DSV) {
+                        dsv_heap_.BindTransientHandle(b.handle.dsv_handle, b.have_desc ? &b.desc.dsv_desc : nullptr);
+                    } else if (b.type == DeferredTransientBinding::BindingType::BindlessSRV) {
+                        bindless_heap_.BindTransientSRVHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_srv_desc : nullptr);
+                    } else {
+                        bindless_heap_.BindTransientUAVHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_uav_desc : nullptr);
+                    }
+                    b.instanced = true;
+                }
+            };
+            uint64_t direct_pass_id {};
             for (auto& p : fr.compiled_passes_) {
                 std::visit([&]<typename CmdType>(CmdType& cmdlist) {
                     if constexpr (std::is_same_v<CmdType, UniGraphicsCommandList>) {
-                        auto& pass_aliasing_barriers = transient_barriers[graphics_pass_id];
-                        for (auto& ai : transient_alloc_infos[graphics_pass_id]) {
-                            transient_map.CreatePlacedResource(ai);
-                        }
-                        for (auto& b : fr.deferred_instance_transient_bindings_) {
-                            if (b.instanced || !b.res->Instanced()) continue;
-                            if (b.type == DeferredTransientBinding::BindingType::RTV) {
-                                rtv_heap_.BindTransientHandle(b.handle.rtv_handle, b.have_desc ? &b.desc.rtv_desc : nullptr);
-                            } else if (b.type == DeferredTransientBinding::BindingType::DSV) {
-                                dsv_heap_.BindTransientHandle(b.handle.dsv_handle, b.have_desc ? &b.desc.dsv_desc : nullptr);
-                            } else {
-                                bindless_heap_.BindTransientHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_desc : nullptr);
-                            }
-                            b.instanced = true;
-                        }
+                        prepare_direct_pass(direct_pass_id);
                         UniGraphicsCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
-                        for (const auto& b : pass_aliasing_barriers) transpiler.InjectBarrier(0, b);
+                        for (const auto& b : transient_barriers[direct_pass_id]) transpiler.InjectBarrier(0, b);
                         fr.graphics_sync_ = graphics_queue_.Commit(&transpiler);
-                        ++graphics_pass_id;
+                        ++direct_pass_id;
+                    } else if constexpr (std::is_same_v<CmdType, UniComputeCommandList>) {
+                        prepare_direct_pass(direct_pass_id);
+                        UniComputeCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
+                        for (const auto& b : transient_barriers[direct_pass_id]) transpiler.InjectBarrier(0, b);
+                        fr.graphics_sync_ = graphics_queue_.Commit(&transpiler);
+                        ++direct_pass_id;
                     } else if constexpr (std::is_same_v<CmdType, UniCopyCommandList>) {
                         fr.copy_sync_ = copy_queue_.Commit(cmdlist);
                     }
@@ -407,6 +497,7 @@ namespace Prism {
         }
 
         template<typename> friend struct GraphicsPassRecorder;
+        friend struct ComputePassRecorder;
         friend struct CopyPassRecorder;
     };
 
@@ -512,5 +603,50 @@ namespace Prism {
             .copy_mask = graph_.CopyMaskCurrent(src)
         };
         cmd_.CopyTexture(region);
+    }
+
+    inline void ComputePassRecorder::CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst) {
+        if (src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') is not buffer", src->alias, dst->alias);
+        }
+        if (src->layers != dst->layers) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
+        }
+        if (src->desc.Width != dst->desc.Width) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') length is not equal", src->alias, dst->alias);
+        }
+        UniBufferCopyRegion region {
+            .src = src,
+            .dst = dst,
+            .size = src->desc.Width,
+            .copy_mask = graph_.CopyMaskCurrent(src)
+        };
+        cmd_.EndComputePass();
+        cmd_.CopyBuffer(region);
+        cmd_.BeginComputePass();
+    }
+
+    inline void ComputePassRecorder::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst) {
+        if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') is not texture", src->alias, dst->alias);
+        }
+        if (src->layers != dst->layers) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
+        }
+        if (src->desc.Width != dst->desc.Width || src->desc.Height != dst->desc.Height) {
+            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') size is not equal", src->alias, dst->alias);
+        }
+        UniTextureCopyRegion region {
+            .src = src,
+            .dst = dst,
+            .src_subresource = 0,
+            .dst_subresource = 0,
+            .width = static_cast<uint32_t>(src->desc.Width),
+            .height = src->desc.Height,
+            .copy_mask = graph_.CopyMaskCurrent(src)
+        };
+        cmd_.EndComputePass();
+        cmd_.CopyTexture(region);
+        cmd_.BeginComputePass();
     }
 }

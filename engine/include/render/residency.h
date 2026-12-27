@@ -519,7 +519,7 @@ namespace Prism {
                     if (track.state != ResidencyState::GRAM_IO) return;
                     if (!copy_fence.IsCompleted(track.upload_fence)) return;
                     for (uint32_t i = 0; i < track.uploaded.textures.size(); ++i) {
-                        bindless_heap_.BindHandle(track.uploaded.bindless_base_slot + i, track.uploaded.textures[i]);
+                        bindless_heap_.BindSRVHandle(track.uploaded.bindless_base_slot + i, track.uploaded.textures[i]);
                     }
                     track.uploaded.ready = true;
                     track.bind_fn(ptr, track.uploaded);

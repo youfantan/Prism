@@ -43,6 +43,11 @@ add_executable(engine-demo demo/engine_demo.cpp
         src/render/residency.cpp
         src/io/model.cpp
         include/render/bootstrap.h
+        include/render/compute_pipeline.h
+        include/render/pipeline.h
+        include/unicmd/compute_cmd_list.h
+        include/unicmd/compute_cmd_transpiler_d3d12.h
+        src/unicmd/compute_cmd_list.cpp
 )
 
 add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp

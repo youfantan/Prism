@@ -11,277 +11,11 @@
 #include <utility>
 #include <vector>
 
-#include "resource.h"
-#include "../base.h"
-#include "../types.h"
-#include "../unicmd/graphics_cmd_list.h"
+#include "pipeline.h"
 
 namespace Prism
 {
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
-    struct ConstantBufferBinding {
-        constexpr static uint32_t BaseReg = BaseShaderReg;
-        constexpr static uint32_t RegSpace = ShaderRegSpace;
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static bool OccupiesRootParam = true;
-        constexpr static bool BindBeforeRootSignature = false;
-        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-        constexpr static UniResourceStates DefaultStates() {
-            return UniResourceStates::CONSTANT_BUFFER;
-        }
 
-        struct RuntimeBinding {
-            VirtualResourceHandle res_handle;
-            uint64_t offset { 0 };
-            UniResourceStates required_states { UniResourceStates::UNDEFINED };
-        } binding;
-
-        ConstantBufferBinding(VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates required_states = UniResourceStates::UNDEFINED)
-            : binding { handle, offset, required_states } {}
-        ConstantBufferBinding(const ConstantBufferBinding&) = delete;
-        ConstantBufferBinding(ConstantBufferBinding&& other) noexcept : binding(std::move(other.binding)) {
-            other.binding.res_handle = nullptr;
-        }
-        NO_COPY_MOVE_ASSIGNOP(ConstantBufferBinding);
-
-        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
-            rp.push_back({
-                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV,
-                .Descriptor = {
-                    .ShaderRegister = BaseShaderReg,
-                    .RegisterSpace = ShaderRegSpace
-                },
-                .ShaderVisibility = ShaderVisibility
-            });
-        }
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ConstantBufferBinding& real) {
-            cmdlist.BindConstantBuffer(rpi, real.binding.res_handle, real.binding.offset,
-                real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
-        }
-    };
-
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
-    struct ReadOnlySSBOBinding {
-        constexpr static uint32_t BaseReg = BaseShaderReg;
-        constexpr static uint32_t RegSpace = ShaderRegSpace;
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static bool OccupiesRootParam = true;
-        constexpr static bool BindBeforeRootSignature = false;
-        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-        constexpr static UniResourceStates DefaultStates() {
-            if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
-                return UniResourceStates::PIXEL_SHADER_RESOURCES;
-            } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
-                return UniResourceStates::PIXEL_SHADER_RESOURCES | UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
-            } else {
-                return UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
-            }
-        }
-
-        struct RuntimeBinding {
-            VirtualResourceHandle res_handle;
-            UniResourceStates required_states;
-        } binding;
-
-        ReadOnlySSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
-        ReadOnlySSBOBinding(const ReadOnlySSBOBinding&) = delete;
-        ReadOnlySSBOBinding(ReadOnlySSBOBinding&& other) noexcept : binding(std::move(other.binding)) {
-            other.binding.res_handle = nullptr;
-        }
-        NO_COPY_MOVE_ASSIGNOP(ReadOnlySSBOBinding);
-
-        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
-            rp.push_back({
-                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
-                .Descriptor = {
-                    .ShaderRegister = BaseShaderReg,
-                    .RegisterSpace = ShaderRegSpace
-                },
-                .ShaderVisibility = ShaderVisibility
-            });
-        }
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ReadOnlySSBOBinding& real) {
-            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
-        }
-    };
-
-    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
-    struct ReadWriteSSBOBinding {
-        constexpr static uint32_t BaseReg = BaseShaderReg;
-        constexpr static uint32_t RegSpace = ShaderRegSpace;
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static bool OccupiesRootParam = true;
-        constexpr static bool BindBeforeRootSignature = false;
-        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-        constexpr static UniResourceStates DefaultStates() {
-            return UniResourceStates::GRAPHICS_UAV;
-        }
-
-        struct RuntimeBinding {
-            VirtualResourceHandle res_handle;
-            UniResourceStates required_states;
-        } binding;
-
-        ReadWriteSSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
-        ReadWriteSSBOBinding(const ReadWriteSSBOBinding&) = delete;
-        ReadWriteSSBOBinding(ReadWriteSSBOBinding&& other) noexcept : binding(std::move(other.binding)) {
-            other.binding.res_handle = nullptr;
-        }
-        NO_COPY_MOVE_ASSIGNOP(ReadWriteSSBOBinding);
-
-        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
-            rp.push_back({
-                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV,
-                .Descriptor = {
-                    .ShaderRegister = BaseShaderReg,
-                    .RegisterSpace = ShaderRegSpace
-                },
-                .ShaderVisibility = ShaderVisibility
-            });
-        }
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ReadWriteSSBOBinding& real) {
-            cmdlist.BindReadWriteSSBO(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
-        }
-    };
-
-    template<D3D12_SHADER_VISIBILITY ShaderVisibility>
-    struct BindlessHeapBinding {
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static bool OccupiesRootParam = false;
-        constexpr static bool BindBeforeRootSignature = true;
-        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-        constexpr static UniResourceStates DefaultStates() {
-            if constexpr (Visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
-                return UniResourceStates::PIXEL_SHADER_RESOURCES;
-            } else if constexpr (Visibility == D3D12_SHADER_VISIBILITY_ALL) {
-                return UniResourceStates::PIXEL_SHADER_RESOURCES | UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
-            } else {
-                return UniResourceStates::NON_PIXEL_SHADER_RESOURCES;
-            }
-        }
-
-        struct RuntimeBinding {
-            BindlessHeap* heap;
-            std::vector<BindlessHeap::Handle> ref_handles;
-            UniResourceStates required_states { UniResourceStates::UNDEFINED };
-        } binding;
-
-        template<typename... Args>
-        requires (!(sizeof...(Args) == 1 && (std::is_same_v<std::remove_cvref_t<Args>, BindlessHeapBinding> || ...)))
-        BindlessHeapBinding(Args&&... args) : binding{ std::forward<Args>(args)... } {}
-        BindlessHeapBinding(const BindlessHeapBinding&) = delete;
-        BindlessHeapBinding(BindlessHeapBinding&& other) noexcept : binding(std::move(other.binding)) {
-            other.binding.heap = nullptr;
-        }
-        NO_COPY_MOVE_ASSIGNOP(BindlessHeapBinding);
-
-        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>&) {}
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t, const BindlessHeapBinding& real) {
-            cmdlist.BindBindlessHeap(real.binding.heap, real.binding.ref_handles,
-                real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
-        }
-    };
-
-    template<typename T, uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
-    requires (sizeof(T) > 0 && sizeof(T) % 4 == 0 && std::is_trivially_copyable_v<T>)
-    struct Const32BitsBinding {
-        constexpr static uint32_t BaseReg = BaseShaderReg;
-        constexpr static uint32_t RegSpace = ShaderRegSpace;
-        constexpr static uint32_t Num32BitValues = static_cast<uint32_t>(sizeof(T) / 4);
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-        constexpr static bool OccupiesRootParam = true;
-        constexpr static bool BindBeforeRootSignature = false;
-        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-        struct RuntimeBinding {
-            T value {};
-            bool prefill { true };
-        } binding;
-
-        Const32BitsBinding() : binding { T{}, false } {}
-        Const32BitsBinding(const T& val) : binding { val, true } {}
-        Const32BitsBinding(const Const32BitsBinding&) = delete;
-        Const32BitsBinding(Const32BitsBinding&& other) noexcept : binding(std::move(other.binding)) {}
-        NO_COPY_MOVE_ASSIGNOP(Const32BitsBinding);
-
-        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
-            rp.push_back({
-                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                .Constants = {
-                    .ShaderRegister = BaseShaderReg,
-                    .RegisterSpace = ShaderRegSpace,
-                    .Num32BitValues = Num32BitValues
-                },
-                .ShaderVisibility = ShaderVisibility
-            });
-        }
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const Const32BitsBinding& real) {
-            if (real.binding.prefill) cmdlist.BindPushConstants(rpi, real.binding.value);
-        }
-    };
-
-    template<typename... ResourceBindings>
-    struct GraphicsPipelineResourceDependencies {
-        std::tuple<ResourceBindings...> storage;
-
-        GraphicsPipelineResourceDependencies(ResourceBindings&&... bindings) : storage { std::move(bindings)... } {}
-        GraphicsPipelineResourceDependencies(const GraphicsPipelineResourceDependencies&) = delete;
-        GraphicsPipelineResourceDependencies(GraphicsPipelineResourceDependencies&& other) noexcept : storage(std::move(other.storage)) {}
-        NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineResourceDependencies);
-
-        static std::vector<D3D12_ROOT_PARAMETER> BindRootParams() {
-            std::vector<D3D12_ROOT_PARAMETER> result;
-            (ResourceBindings::BindRootParams(result), ...);
-            return result;
-        }
-
-        static constexpr D3D12_ROOT_SIGNATURE_FLAGS CollectRootSignatureFlags() {
-            return (D3D12_ROOT_SIGNATURE_FLAG_NONE | ... | ResourceBindings::RootSignatureFlags);
-        }
-
-        template<typename Target>
-        consteval static uint32_t RootParamIndex() {
-            static_assert((std::is_same_v<Target, ResourceBindings> || ...), "Target binding is not declared in GraphicsPipelineResourceDependencies");
-            static_assert(Target::OccupiesRootParam, "Target binding does not occupy a root parameter slot");
-            constexpr std::array<bool, sizeof...(ResourceBindings)> matches { std::is_same_v<Target, ResourceBindings>... };
-            constexpr std::array<bool, sizeof...(ResourceBindings)> occupies { ResourceBindings::OccupiesRootParam... };
-            uint32_t rpi = 0;
-            for (uint32_t i = 0; i < sizeof...(ResourceBindings); ++i) {
-                if (matches[i]) return rpi;
-                if (occupies[i]) ++rpi;
-            }
-            return 0;
-        }
-
-        static void BindPrePipelineCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
-            auto bind = [&cmdlist]<typename Binding>(const Binding& binding) {
-                if constexpr (Binding::BindBeforeRootSignature) {
-                    Binding::BindGraphicsCommands(cmdlist, 0, binding);
-                }
-            };
-            std::apply([&](const auto&... values) {
-                (bind(values), ...);
-            }, real.storage);
-        }
-
-        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, const GraphicsPipelineResourceDependencies& real) {
-            uint32_t rpi {};
-            auto bind = [&cmdlist, &rpi]<typename Binding>(const Binding& binding) {
-                if constexpr (!Binding::BindBeforeRootSignature) {
-                    Binding::BindGraphicsCommands(cmdlist, rpi, binding);
-                }
-                if constexpr (Binding::OccupiesRootParam) ++rpi;
-            };
-            std::apply([&](const auto&... values) {
-                (bind(values), ...);
-            }, real.storage);
-        }
-    };
 
     template<fixed_string_view Semantic, DXGI_FORMAT Format, uint32_t SemanticIndex, uint32_t Offset>
     struct IAElement {
@@ -509,167 +243,32 @@ namespace Prism
         }
     };
 
-    struct StaticSamplerDesc {
-        D3D12_FILTER Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        D3D12_TEXTURE_ADDRESS_MODE AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        D3D12_TEXTURE_ADDRESS_MODE AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        D3D12_TEXTURE_ADDRESS_MODE AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        FLOAT MipLODBias = 0.0f;
-        UINT MaxAnisotropy = 16;
-        D3D12_COMPARISON_FUNC ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-        D3D12_STATIC_BORDER_COLOR BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
-        FLOAT MinLOD = 0.0f;
-        FLOAT MaxLOD = D3D12_FLOAT32_MAX;
-    };
-
-    template<size_t ShaderReg, size_t ShaderRegSpace, StaticSamplerDesc Config = {}, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    struct StaticSamplerBinding {
-        constexpr static size_t Reg = ShaderReg;
-        constexpr static size_t RegSpace = ShaderRegSpace;
-        constexpr static StaticSamplerDesc SamplerConfig = Config;
-        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
-
-        constexpr static D3D12_STATIC_SAMPLER_DESC MakeStaticSamplerDesc() {
-            return {
-                .Filter = Config.Filter,
-                .AddressU = Config.AddressU,
-                .AddressV = Config.AddressV,
-                .AddressW = Config.AddressW,
-                .MipLODBias = Config.MipLODBias,
-                .MaxAnisotropy = Config.MaxAnisotropy,
-                .ComparisonFunc = Config.ComparisonFunc,
-                .BorderColor = Config.BorderColor,
-                .MinLOD = Config.MinLOD,
-                .MaxLOD = Config.MaxLOD,
-                .ShaderRegister = static_cast<UINT>(ShaderReg),
-                .RegisterSpace = static_cast<UINT>(ShaderRegSpace),
-                .ShaderVisibility = ShaderVisibility
-            };
-        }
-    };
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using PointWrapSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        StaticSamplerDesc {
-            .Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
-            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP
-        },
-        ShaderVisibility
-    >;
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using PointClampSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        StaticSamplerDesc {
-            .Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
-            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-        },
-        ShaderVisibility
-    >;
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using LinearWrapSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        StaticSamplerDesc {
-            .Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP
-        },
-        ShaderVisibility
-    >;
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using LinearClampSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        StaticSamplerDesc {
-            .Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-        },
-        ShaderVisibility
-    >;
-
-    constexpr StaticSamplerDesc MakeAnisotropicSamplerDesc(
-        D3D12_TEXTURE_ADDRESS_MODE address,
-        UINT max_anisotropy
-    ) {
-        StaticSamplerDesc desc {};
-        desc.Filter = D3D12_FILTER_ANISOTROPIC;
-        desc.AddressU = address;
-        desc.AddressV = address;
-        desc.AddressW = address;
-        desc.MaxAnisotropy = max_anisotropy;
-        return desc;
-    }
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, UINT MaxAnisotropy = 16, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using AnisotropicWrapSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        MakeAnisotropicSamplerDesc(D3D12_TEXTURE_ADDRESS_MODE_WRAP, MaxAnisotropy),
-        ShaderVisibility
-    >;
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, UINT MaxAnisotropy = 16, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL>
-    using AnisotropicClampSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        MakeAnisotropicSamplerDesc(D3D12_TEXTURE_ADDRESS_MODE_CLAMP, MaxAnisotropy),
-        ShaderVisibility
-    >;
-
-    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL>
-    using ShadowComparisonSampler = StaticSamplerBinding<
-        ShaderReg, ShaderRegSpace,
-        StaticSamplerDesc {
-            .Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
-            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
-            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
-            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
-            .ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL,
-            .BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE
-        },
-        ShaderVisibility
-    >;
-
-    template<typename... StaticSamplerBindings>
-    struct GraphicsPipelineStaticSamplerDependencies {
-        static std::vector<D3D12_STATIC_SAMPLER_DESC> BindStaticSamplers() {
-            return { StaticSamplerBindings::MakeStaticSamplerDesc()... };
-        }
-    };
-
     template<typename DepthStencilBinding, typename RenderTargetBinding, typename... IABindings, typename... ResourceBindings, typename... StaticSamplerBindings>
     struct GraphicsPipelineBindings<
         GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>,
         GraphicsPipelineIADependencies<IABindings...>,
-        GraphicsPipelineResourceDependencies<ResourceBindings...>,
-        GraphicsPipelineStaticSamplerDependencies<StaticSamplerBindings...>
+        PipelineResourceDependencies<ResourceBindings...>,
+        PipelineStaticSamplerDependencies<StaticSamplerBindings...>
     > {
         using TargetDependencies = GraphicsPipelineTargetDependencies<DepthStencilBinding, RenderTargetBinding>;
         using IADependencies = GraphicsPipelineIADependencies<IABindings...>;
-        using ResourceDependencies = GraphicsPipelineResourceDependencies<ResourceBindings...>;
-        using StaticSamplerDependencies = GraphicsPipelineStaticSamplerDependencies<StaticSamplerBindings...>;
+        using ResourceDependencies = PipelineResourceDependencies<ResourceBindings...>;
+        using StaticSamplerDependencies = PipelineStaticSamplerDependencies<StaticSamplerBindings...>;
 
         static std::vector<D3D12_INPUT_ELEMENT_DESC> BindInputElements() {
             return GraphicsPipelineIADependencies<IABindings...>::BindInputElements();
         }
 
         static std::vector<D3D12_ROOT_PARAMETER> BindRootParams() {
-            return GraphicsPipelineResourceDependencies<ResourceBindings...>::BindRootParams();
+            return PipelineResourceDependencies<ResourceBindings...>::BindRootParams();
         }
 
         static constexpr D3D12_ROOT_SIGNATURE_FLAGS CollectRootSignatureFlags() {
-            return GraphicsPipelineResourceDependencies<ResourceBindings...>::CollectRootSignatureFlags();
+            return PipelineResourceDependencies<ResourceBindings...>::CollectRootSignatureFlags();
         }
 
         static std::vector<D3D12_STATIC_SAMPLER_DESC> BindStaticSamplers() {
-            return GraphicsPipelineStaticSamplerDependencies<StaticSamplerBindings...>::BindStaticSamplers();
+            return PipelineStaticSamplerDependencies<StaticSamplerBindings...>::BindStaticSamplers();
         }
 
         static auto CollectRTFormats() {
@@ -681,30 +280,30 @@ namespace Prism
         }
 
         GraphicsPipelineIADependencies<IABindings...> ia_dependencies;
-        GraphicsPipelineResourceDependencies<ResourceBindings...> resource_dependencies;
+        PipelineResourceDependencies<ResourceBindings...> resource_dependencies;
 
         const GraphicsPipelineIADependencies<IABindings...>& GetIADependencies() const & {
             return ia_dependencies;
         }
 
-        const GraphicsPipelineResourceDependencies<ResourceBindings...>& GetResourceDependencies() const & {
+        const PipelineResourceDependencies<ResourceBindings...>& GetResourceDependencies() const & {
             return resource_dependencies;
         }
 
         GraphicsPipelineBindings(
             GraphicsPipelineIADependencies<IABindings...>&& ia_dependencies,
-            GraphicsPipelineResourceDependencies<ResourceBindings...>&& resource_dependencies
+            PipelineResourceDependencies<ResourceBindings...>&& resource_dependencies
         ) : ia_dependencies(std::move(ia_dependencies)), resource_dependencies(std::move(resource_dependencies)) {}
         GraphicsPipelineBindings(const GraphicsPipelineBindings&) = delete;
         GraphicsPipelineBindings(GraphicsPipelineBindings&& other) noexcept : ia_dependencies(std::move(other.ia_dependencies)), resource_dependencies(std::move(other.resource_dependencies)) {}
         NO_COPY_MOVE_ASSIGNOP(GraphicsPipelineBindings);
 
         void PrefillPrePipelineBindingCommands(UniGraphicsCommandList& cmdlist) const {
-            GraphicsPipelineResourceDependencies<ResourceBindings...>::BindPrePipelineCommands(cmdlist, resource_dependencies);
+            PipelineResourceDependencies<ResourceBindings...>::BindGraphicsPrePipelineCommands(cmdlist, resource_dependencies);
         }
 
         void PrefillGraphicsResourceBindingCommands(UniGraphicsCommandList& cmdlist) const {
-            GraphicsPipelineResourceDependencies<ResourceBindings...>::BindGraphicsCommands(cmdlist, resource_dependencies);
+            PipelineResourceDependencies<ResourceBindings...>::BindGraphicsPipelineCommands(cmdlist, resource_dependencies);
         }
 
         void PrefillGraphicsIABindingCommands(UniGraphicsCommandList& cmdlist) const {
