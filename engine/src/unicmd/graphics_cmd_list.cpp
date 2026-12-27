@@ -232,6 +232,17 @@ namespace Prism {
         sync_scopes_.back().barriers[handle].push_back(states);
     }
 
+    void UniGraphicsCommandList::Draw(uint32_t vertices_per_instance, uint32_t instance_count, uint32_t start_vertex_location, uint32_t start_instance_location) {
+        if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::Draw call: must be inside a RenderPass");
+        UniGraphicsCommandDraw cmd {
+            .vertices_per_instance = vertices_per_instance,
+            .instance_count = instance_count,
+            .start_vertex_location = start_vertex_location,
+            .start_instance_location = start_instance_location
+        };
+        AppendCommand(cmd);
+    }
+
     void UniGraphicsCommandList::DrawIndexed(uint32_t indices_per_instance, uint32_t instance_count, uint32_t start_index_location, int32_t base_vertex_location, uint32_t start_instance_location) {
         UniGraphicsCommandDrawIndexed cmd {
             .indices_per_instance = indices_per_instance,

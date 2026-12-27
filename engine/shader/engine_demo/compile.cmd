@@ -8,4 +8,8 @@ if not exist "%DXC%" (
 set "DIR=%~dp0"
 "%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%gbuffer_vs.cso" "%DIR%gbuffer.hlsl" || exit /b 1
 "%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%gbuffer_ps.cso" "%DIR%gbuffer.hlsl" || exit /b 1
-echo Compiled gbuffer_vs.cso and gbuffer_ps.cso successfully.
+"%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%pbr_deferred_lighting_vs.cso" "%DIR%pbr_deferred_lighting.hlsl" || exit /b 1
+"%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%pbr_deferred_lighting_ps.cso" "%DIR%pbr_deferred_lighting.hlsl" || exit /b 1
+"%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%shadow_vs.cso" "%DIR%shadow.hlsl" || exit /b 1
+echo Compiled shaders successfully.
+pause

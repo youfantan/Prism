@@ -71,6 +71,7 @@ namespace Prism {
     struct DrawConsts {
         uint32_t primitive_id;
         uint32_t bindless_slot_start;
+        uint32_t _padding[2] {};
         Mat4DFP32 world_transform {
             1.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 1.0f, 0.0f, 0.0f,
@@ -78,6 +79,8 @@ namespace Prism {
             0.0f, 0.0f, 0.0f, 1.0f
         };
     };
+
+    static_assert(sizeof(DrawConsts) == 80);
 
     /* Model Serialization Structure */
     struct PrismModelSerialize {

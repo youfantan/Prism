@@ -212,7 +212,8 @@ namespace Prism {
                         break;
                     }
                     case UniGraphicsCommandPrefix_Draw: {
-                        // list->DrawInstanced(...);
+                        const auto cmd = TryFetchCmd<UniGraphicsCommandDraw>(prefix);
+                        list->DrawInstanced(cmd.vertices_per_instance, cmd.instance_count, cmd.start_vertex_location, cmd.start_instance_location);
                         break;
                     }
                     case UniGraphicsCommandPrefix_DrawIndexed: {

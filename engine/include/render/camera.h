@@ -144,6 +144,7 @@ namespace Prism {
 
         struct CameraInfo {
             XMFLOAT4X4 vp_matrix;
+            XMFLOAT4X4 inv_vp_matrix;
             float camera_pos[4];
             float lookat_pos[4];
             uint32_t screen_width;
@@ -158,6 +159,7 @@ namespace Prism {
             XMStoreFloat4(&look_at, XMVectorAdd(pos, ForwardVec()));
             CameraInfo info {
                 .vp_matrix = {},
+                .inv_vp_matrix = {},
                 .camera_pos = { position_.x, position_.y, position_.z, position_.w },
                 .lookat_pos = { look_at.x, look_at.y, look_at.z, 1.0f },
                 .screen_width = screen_width_,
@@ -165,7 +167,9 @@ namespace Prism {
                 .aspect = aspect_,
                 .fov = fov_
             };
-            XMStoreFloat4x4(&info.vp_matrix, MakeViewMatrix() * MakePerspectiveMatrix());
+            const XMMATRIX vp = MakeViewMatrix() * MakePerspectiveMatrix();
+            XMStoreFloat4x4(&info.vp_matrix, vp);
+            XMStoreFloat4x4(&info.inv_vp_matrix, XMMatrixInverse(nullptr, vp));
             return info;
         }
     };

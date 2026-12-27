@@ -50,11 +50,13 @@ struct MotionDesc {
 cbuffer DrawConstants : register(b0, space0) {
     uint primitive_id;
     uint bindless_slot_start;
+    uint2 _padding;
     float4x4 world_transform;
 };
 
 cbuffer CameraConstants : register(b1, space0) {
     float4x4 vp_matrix;
+    float4x4 inv_vp_matrix;
     float4 camera_pos;
     float4 lookat_pos;
     uint screen_width;
@@ -84,7 +86,7 @@ struct PSIn {
     nointerpolation uint material_index : MATERIAL_INDEX;
 };
 
-float TransformWorldNormal(float4x4 local_transform, float3 local_normal) {
+float3 TransformWorldNormal(float4x4 local_transform, float3 local_normal) {
     float3 lx = float3(local_transform[0][0], local_transform[1][0], local_transform[2][0]);
     float3 ly = float3(local_transform[0][1], local_transform[1][1], local_transform[2][1]);
     float3 lz = float3(local_transform[0][2], local_transform[1][2], local_transform[2][2]);
@@ -109,8 +111,6 @@ PSIn VSMain(uint vid : SV_VertexID) {
     float2 uv3 = p_desc.uv3_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load2(p_desc.uv3_offset + vid * 8)) : float2(0.0f, 0.0f);
     MotionDesc motion = motion_descs[primitive_id];
     float4x4 local_transform = mul(world_transform, motion.base_transform);
-    
-
     PSIn output;
     output.world_pos = mul(local_transform, float4(pos, 1.0f));
     output.pos = mul(vp_matrix, output.world_pos);

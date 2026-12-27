@@ -216,6 +216,13 @@ namespace Prism {
         VirtualResourceHandle handle;
     };
 
+    DECL_UNIGRAPCMD(Draw) {
+        uint32_t vertices_per_instance;
+        uint32_t instance_count;
+        uint32_t start_vertex_location;
+        uint32_t start_instance_location;
+    };
+
     DECL_UNIGRAPCMD(DrawIndexed) {
         uint32_t indices_per_instance;
         uint32_t instance_count;

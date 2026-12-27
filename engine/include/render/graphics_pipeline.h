@@ -623,6 +623,20 @@ namespace Prism
         ShaderVisibility
     >;
 
+    template<size_t ShaderReg, size_t ShaderRegSpace = 0, D3D12_SHADER_VISIBILITY ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL>
+    using ShadowComparisonSampler = StaticSamplerBinding<
+        ShaderReg, ShaderRegSpace,
+        StaticSamplerDesc {
+            .Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            .ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            .BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE
+        },
+        ShaderVisibility
+    >;
+
     template<typename... StaticSamplerBindings>
     struct GraphicsPipelineStaticSamplerDependencies {
         static std::vector<D3D12_STATIC_SAMPLER_DESC> BindStaticSamplers() {
