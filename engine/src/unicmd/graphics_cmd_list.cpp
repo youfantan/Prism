@@ -93,22 +93,14 @@ namespace Prism {
         scope.cmd_idx_begin = cmd_idx_;
         scope.cmd_idx_end = cmd_idx_;
         for (const auto& c : color_attachments) {
-            if (c.heap == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: color attachment RTVHeap is nullptr");
-            auto res = c.heap->GetResourceHandle(c.handle);
-            ref_handles_.insert(res);
-            scope.barriers[res].push_back(UniResourceStates::RENDER_TARGET);
-            instancing_heap_handles_.emplace_back([heap = c.heap, handle = c.handle] {
-                heap->InstancingHandle({ handle });
-            });
+            if (c.heap == nullptr || c.handle.res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid color attachment");
+            ref_handles_.insert(c.handle.res);
+            scope.barriers[c.handle.res].push_back(UniResourceStates::RENDER_TARGET);
         }
         if (depth_stencil != nullptr) {
-            if (depth_stencil->heap == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: depth stencil DSVHeap is nullptr");
-            auto res = depth_stencil->heap->GetResourceHandle(depth_stencil->handle);
-            ref_handles_.insert(res);
-            scope.barriers[res].push_back(depth_stencil->states);
-            instancing_heap_handles_.emplace_back([heap = depth_stencil->heap, handle = depth_stencil->handle]{
-                heap->InstancingHandle({ handle });
-            });
+            if (depth_stencil->heap == nullptr || depth_stencil->handle.res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid depth stencil attachment");
+            ref_handles_.insert(depth_stencil->handle.res);
+            scope.barriers[depth_stencil->handle.res].push_back(depth_stencil->states);
         }
         UniGraphicsCommandBeginRenderPass cmd {
             .color_attachment_count = static_cast<uint32_t>(color_attachments.size()),

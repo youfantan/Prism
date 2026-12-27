@@ -109,6 +109,9 @@ namespace microtrace
             std::string logstr = log_format_trait::template format_string<lv>(ctx);
             output_trait::template output_log_string<lv>(logstr);
             if constexpr(lv == log_level::FATAL) {
+#ifndef NDEBUG
+                __debugbreak();
+#endif
                 exit(EXIT_FAILURE);
             }
         }

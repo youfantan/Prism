@@ -71,6 +71,12 @@ namespace Prism {
     struct DrawConsts {
         uint32_t primitive_id;
         uint32_t bindless_slot_start;
+        Mat4DFP32 world_transform {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
     };
 
     /* Model Serialization Structure */
@@ -320,7 +326,7 @@ namespace Prism {
         }
 
         struct DrawInfo {
-            uint32_t indices_offset; // in uint32 indices (start_index_location)
+            uint32_t indices_offset;
             uint32_t indices_count;
             DrawConsts dc;
         };

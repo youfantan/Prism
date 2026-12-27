@@ -72,6 +72,8 @@ namespace Prism {
         TopGRAMAllocator gram_alloc_;
         ResourceManager res_mgr_;
         BindlessHeap bindless_heap_;
+        RTVHeap rtv_heap_;
+        DSVHeap dsv_heap_;
         ResidencyManager rsd_mgr_;
         RenderGraph graph_;
         GraphicsPipelineManager gp_mgr_;
@@ -109,9 +111,11 @@ namespace Prism {
         }),
         gram_alloc_(device_, gram_alloc_prof_),
         res_mgr_(fences_, render_ctx_, gram_alloc_, worker_group_, parameters_.resources_slots_hint, parameters_.persist_buffer_size, parameters_.persist_texture_size, parameters_.residency_buffer_limit, parameters_.residency_texture_limit),
-        bindless_heap_(device_, parameters_.bindless_heap_slots),
+        bindless_heap_(device_, render_ctx_, parameters_.bindless_heap_slots, parameters_.per_frame_bindless_transient_slots),
+        rtv_heap_(device_, render_ctx_, parameters_.rtv_heap_slots, parameters_.per_frame_rtv_transient_slots),
+        dsv_heap_(device_, render_ctx_, parameters_.dsv_heap_slots, parameters_.per_frame_dsv_transient_slots),
         rsd_mgr_(res_mgr_, bindless_heap_, worker_group_, copy_queue_, parameters_.residency_tlsf_alloc_size, parameters_.upload_ringbuffer_size, parameters_.residency_buffer_limit, parameters_.residency_texture_limit),
-        graph_(ram_alloc_, render_ctx_, res_mgr_, graphics_queue_, copy_queue_, parameters_.per_frame_transient_size, parameters_.per_frame_constant_buffer_size),
+        graph_(ram_alloc_, render_ctx_, res_mgr_, graphics_queue_, copy_queue_, rtv_heap_, dsv_heap_, bindless_heap_, parameters_.per_frame_transient_size, parameters_.per_frame_constant_buffer_size),
         gp_mgr_(device_),
         pm_loader_(buf_alloc_) {
 
@@ -199,6 +203,14 @@ namespace Prism {
 
         BindlessHeap& GetBindlessHeap() {
             return bindless_heap_;
+        }
+
+        RTVHeap& GetRTVHeap() {
+            return rtv_heap_;
+        }
+
+        DSVHeap& GetDSVHeap() {
+            return dsv_heap_;
         }
 
         ResidencyManager& GetResidencyManager() {

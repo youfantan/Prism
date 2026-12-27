@@ -70,7 +70,7 @@ namespace Prism {
 
     struct UniColorAttachment {
         RTVHeap* heap {};
-        uint64_t handle {};
+        RTVHeap::Handle handle {};
         UniLoadOp load_op { UniLoadOp::LOAD };
         UniStoreOp store_op { UniStoreOp::STORE };
         float clear_color[4] { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -78,7 +78,7 @@ namespace Prism {
 
     struct UniDepthStencilAttachment {
         DSVHeap* heap {};
-        uint64_t handle {};
+        DSVHeap::Handle handle {};
         UniLoadOp depth_load_op { UniLoadOp::LOAD };
         UniStoreOp depth_store_op { UniStoreOp::STORE };
         UniLoadOp stencil_load_op { UniLoadOp::DONT_CARE };

@@ -23,7 +23,11 @@ struct GBuffer {
 
     using GBufferTargetDeps = GraphicsPipelineTargetDependencies<
         DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>,
-        RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>
+        RenderTargetBinding<
+            DXGI_FORMAT_R8G8B8A8_UNORM, // RGB = Albedo, A = AO
+            DXGI_FORMAT_R16G16B16A16_FLOAT, // RGB = Normal, A = Roughness
+            DXGI_FORMAT_R16G16B16A16_FLOAT // RGB = Emissive, A = Metallic
+        >
     >;
 
     using GBufferStaticSamplerDeps = GraphicsPipelineStaticSamplerDependencies<
@@ -37,11 +41,7 @@ struct GBuffer {
 class Demo : public PrismEngine {
     FreeCamera camera_;
     PerformanceMonitor perf_monitor_;
-    RTVHeap rtv_heap_;
-    DSVHeap dsv_heap_;
-    VirtualResourceHandle depth_stencil_buffer_ { nullptr };
     RTVHeap::Handle backbuffer_rtv_ {};
-    DSVHeap::Handle depth_dsv_ {};
     ResidencyAssetsHandle<PrismModelResidencyAssets> showcase_pm_handle_;
     GraphicsPSOHandle gbuffer_pso_ { nullptr };
 
@@ -56,27 +56,11 @@ class Demo : public PrismEngine {
 public:
     explicit Demo(const BootstrapParameters& params)
         : PrismEngine(params),
-          camera_(params.width, params.height, XMConvertToRadians(60.0f)),
-          rtv_heap_(GetDevice(), GetRenderContext(), params.buffers + 8),
-          dsv_heap_(GetDevice(), GetRenderContext(), params.buffers + 4) {
+          camera_(params.width, params.height, XMConvertToRadians(60.0f)) {
         camera_.SetPosition(0.0f, 2.5f, 8.0f);
         camera_.SetLookAt(0.0f, 1.5f, 0.0f);
 
-        depth_stencil_buffer_ = GetResourceManager().DeclareResource("DepthStencilBuffer",
-            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_D32_FLOAT, 1,
-                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
-            ResourceLifetimeType::PERSIST, ResourceMemoryType::REMOTE, params.buffers, UniResourceStates::COMMON,
-            D3D12_CLEAR_VALUE {
-                .Format = DXGI_FORMAT_D32_FLOAT,
-                .DepthStencil = {
-                    .Depth = 1.0f,
-                    .Stencil = 0
-                }
-            });
-        GetResourceManager().InstancingResource(depth_stencil_buffer_);
-
-        backbuffer_rtv_ = rtv_heap_.BindHandle(GetRenderGraph().ImportBackBuffer());
-        depth_dsv_ = dsv_heap_.BindHandle(depth_stencil_buffer_);
+        backbuffer_rtv_ = GetRTVHeap().BindHandle(GetRenderGraph().ImportBackBuffer());
 
         showcase_pm_handle_ = GetResidencyManager().Register<PrismModelResidencyAssets>(GetPrismModelLoader().LoadModel("showcase.pm"));
 
@@ -141,11 +125,55 @@ public:
 
         auto showcase_pm_opt = GetResidencyManager().Acquire(showcase_pm_handle_);
         const auto& params = GetBootParams();
+        auto gbuffer_ds = rg.AllocateTransientResource("GBuffer/DepthStencilBuffer",
+            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+            ResourceMemoryType::REMOTE, 1, UniResourceStates::DEPTH_WRITE,
+            D3D12_CLEAR_VALUE {
+                .Format = DXGI_FORMAT_D32_FLOAT,
+                .DepthStencil = {
+                    .Depth = 1.0f,
+                    .Stencil = 0
+                }
+            }
+        );
+        auto gbuffer_rt_albedo_ao = rg.AllocateTransientResource("GBuffer/RenderTarget_Albedo_AO",
+            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+            D3D12_CLEAR_VALUE {
+                .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
+            }
+        );
+
+        auto gbuffer_rt_normal_roughness = rg.AllocateTransientResource("GBuffer/RenderTarget_Normal_Roughness",
+            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+            D3D12_CLEAR_VALUE {
+                .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
+            }
+        );
+
+        auto gbuffer_rt_emissive_metallic = rg.AllocateTransientResource("GBuffer/RenderTarget_Emissive_Metallic",
+            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+            D3D12_CLEAR_VALUE {
+                .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
+            }
+        );
+
+        auto gbuffer_depth_dsv = rg.BindTransientResource<DSVHeap>(gbuffer_ds);
+        auto gbuffer_rtv_albedo_ao = rg.BindTransientResource<RTVHeap>(gbuffer_rt_albedo_ao);
+        auto gbuffer_rtv_normal_roughness = rg.BindTransientResource<RTVHeap>(gbuffer_rt_normal_roughness);
+        auto gbuffer_rtv_emissive_metallic = rg.BindTransientResource<RTVHeap>(gbuffer_rt_emissive_metallic);
 
         rg.AddGraphicsPass(
             GBuffer::GBufferTargetDeps(
-                DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&dsv_heap_, depth_dsv_, UniLoadOp::CLEAR, UniStoreOp::STORE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE, 1.0f),
-                RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>(&rtv_heap_, std::array { backbuffer_rtv_ }, UniLoadOp::CLEAR, UniStoreOp::STORE, std::array { 0.1f, 0.12f, 0.16f, 1.0f })
+                DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&GetDSVHeap(), gbuffer_depth_dsv, UniLoadOp::CLEAR, UniStoreOp::STORE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE, 1.0f),
+                RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT>(
+                    &GetRTVHeap(), std::array { gbuffer_rtv_albedo_ao, gbuffer_rtv_normal_roughness, gbuffer_rtv_emissive_metallic }, UniLoadOp::CLEAR, UniStoreOp::STORE, std::array { 0.0f, 0.0f, 0.0f, 0.0f }
+                )
             ),
             [this, showcase_pm_opt, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<GBuffer::GBufferTargetDeps>& rec) {
                 rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
@@ -224,22 +252,27 @@ int main() {
     BootstrapParameters params {
         .width = 1920,
         .height = 1080,
-        .buffers = 2,
+        .buffers = 3,
         .fps_limit = 0,
         .parallel_threads_count = 1,
         .graphics_queue_lists = 32,
         .copy_queue_lists = 32,
-        .bindless_heap_slots = 64,
+        .bindless_heap_slots = 256,
+        .per_frame_bindless_transient_slots = 16,
+        .rtv_heap_slots = 64,
+        .per_frame_rtv_transient_slots = 16,
+        .dsv_heap_slots = 32,
+        .per_frame_dsv_transient_slots = 8,
         .resources_slots_hint = 128,
-        .main_tlsf_alloc_size = 256 * 1024 * 1024,
+        .main_tlsf_alloc_size = 128 * 1024 * 1024,
         .residency_tlsf_alloc_size = 128 * 1024 * 1024,
         .upload_ringbuffer_size = 96 * 1024 * 1024,
         .residency_buffer_limit = 96 * 1024 * 1024,
         .residency_texture_limit = 96 * 1024 * 1024,
         .per_frame_constant_buffer_size = 4 * 1024 * 1024,
-        .per_frame_transient_size = 32 * 1024 * 1024,
+        .per_frame_transient_size = 64 * 1024 * 1024,
         .persist_buffer_size = 64 * 1024 * 1024,
-        .persist_texture_size = 64 * 1024 * 1024,
+        .persist_texture_size = 256 * 1024 * 1024,
         .readback_buffer_size = 32 * 1024 * 1024,
     };
     Demo demo(params);

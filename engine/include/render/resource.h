@@ -245,17 +245,46 @@ namespace Prism
         void Build(uint64_t passes);
     };
 
+    constexpr DXGI_FORMAT ToDSVFormat(DXGI_FORMAT fmt) noexcept {
+        switch (fmt) {
+            case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_D32_FLOAT;
+            case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_D16_UNORM;
+            case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+            case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            default: return fmt;
+        }
+    }
+
+    constexpr DXGI_FORMAT ToDepthSRVFormat(DXGI_FORMAT fmt) noexcept {
+        switch (fmt) {
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+            case DXGI_FORMAT_R24G8_TYPELESS:
+            case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            case DXGI_FORMAT_R32G8X24_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            default: return fmt;
+        }
+    }
+
     class BindlessHeap {
         DXDevice& device_;
+        RenderContext& ctx_;
         ComPtr<ID3D12DescriptorHeap> heap_;
         uint32_t total_;
+        uint32_t reserved_for_transient_;
+        uint32_t persist_limit_;
         uint32_t increment_;
         uint32_t alloc_index_ {};
+        std::array<uint32_t, kMaxLayers> transient_alloc_indices_ {};
         mutable std::mutex mtx_;
 
         enum class HandleState {
             Unbound,
             Bound,
+            TransientPending,
         };
 
         struct PlacedHandle {
@@ -268,11 +297,24 @@ namespace Prism
 
     public:
         using Handle = uint64_t;
+        using DescType = D3D12_SHADER_RESOURCE_VIEW_DESC;
 
-        BindlessHeap(DXDevice& device, uint32_t size);
+        static D3D12_SHADER_RESOURCE_VIEW_DESC MakeDefaultDesc(const D3D12_RESOURCE_DESC& rdesc);
+
+        BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t size, uint32_t reserved_for_transient);
         Handle AllocateHandle(VirtualResourceHandle res);
         Handle AllocateRange(uint32_t count);
-        Handle BindHandle(Handle h, VirtualResourceHandle res);
+        Handle BindHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
+        template<std::invocable<D3D12_SHADER_RESOURCE_VIEW_DESC&> Fn>
+        Handle BindHandle(Handle h, VirtualResourceHandle res, Fn&& pred) {
+            RUNTIME_ASSERT(res != nullptr && res->Instanced());
+            auto desc = MakeDefaultDesc(res->desc);
+            std::forward<Fn>(pred)(desc);
+            return BindHandle(h, res, &desc);
+        }
+        Handle AllocateTransientHandle(VirtualResourceHandle res);
+        void BindTransientHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = nullptr);
+        void ResetTransient(uint32_t frame_idx);
         void EvictHandle(Handle h);
         VirtualResourceHandle GetResourceHandle(Handle h) const;
         uint32_t GetDescriptorIndex(Handle h, uint32_t layer = 0) const;
@@ -284,95 +326,166 @@ namespace Prism
     };
 
     template<D3D12_DESCRIPTOR_HEAP_TYPE Type>
+    requires (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
     class DescriptorsHeap {
+    public:
+        using DescType = std::conditional_t<Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            D3D12_RENDER_TARGET_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC>;
+
+        struct Handle {
+            VirtualResourceHandle res {};
+            uint32_t offset {};
+            uint32_t n {};
+        };
+
+        static DescType MakeDefaultDesc(const D3D12_RESOURCE_DESC& rdesc) {
+            DescType desc {};
+            if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+                desc.Format = rdesc.Format;
+                if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                    if (rdesc.SampleDesc.Count > 1) {
+                        desc.ViewDimension = rdesc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DMS;
+                        if (rdesc.DepthOrArraySize > 1) desc.Texture2DMSArray.ArraySize = rdesc.DepthOrArraySize;
+                    } else if (rdesc.DepthOrArraySize > 1) {
+                        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                        desc.Texture2DArray.ArraySize = rdesc.DepthOrArraySize;
+                    } else {
+                        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                    }
+                } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                    desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                    desc.Texture3D.WSize = rdesc.DepthOrArraySize;
+                } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+                    desc.ViewDimension = rdesc.DepthOrArraySize > 1 ? D3D12_RTV_DIMENSION_TEXTURE1DARRAY : D3D12_RTV_DIMENSION_TEXTURE1D;
+                    if (rdesc.DepthOrArraySize > 1) desc.Texture1DArray.ArraySize = rdesc.DepthOrArraySize;
+                } else {
+                    desc.ViewDimension = D3D12_RTV_DIMENSION_BUFFER;
+                }
+            } else {
+                desc.Format = ToDSVFormat(rdesc.Format);
+                desc.Flags = D3D12_DSV_FLAG_NONE;
+                if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                    if (rdesc.SampleDesc.Count > 1) {
+                        desc.ViewDimension = rdesc.DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DMS;
+                        if (rdesc.DepthOrArraySize > 1) desc.Texture2DMSArray.ArraySize = rdesc.DepthOrArraySize;
+                    } else if (rdesc.DepthOrArraySize > 1) {
+                        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                        desc.Texture2DArray.ArraySize = rdesc.DepthOrArraySize;
+                    } else {
+                        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                    }
+                } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+                    desc.ViewDimension = rdesc.DepthOrArraySize > 1 ? D3D12_DSV_DIMENSION_TEXTURE1DARRAY : D3D12_DSV_DIMENSION_TEXTURE1D;
+                    if (rdesc.DepthOrArraySize > 1) desc.Texture1DArray.ArraySize = rdesc.DepthOrArraySize;
+                }
+            }
+            return desc;
+        }
+
+    private:
         DXDevice& device_;
         RenderContext& ctx_;
         ComPtr<ID3D12DescriptorHeap> heap_;
-        uint64_t size_;
+        uint32_t size_;
+        uint32_t reserved_for_transient_;
+        uint32_t persist_limit_;
         uint64_t increment_;
-        uint64_t alloc_index_;
-        struct InternalHandle {
-            VirtualResourceHandle vrs;
-            uint64_t real_offset;
-            ID3D12Resource* instanced_ptr { nullptr };
-        };
-        std::vector<InternalHandle> handles_;
-    public:
-        using Handle = uint64_t;
+        uint32_t alloc_index_ {};
+        std::array<uint32_t, kMaxLayers> transient_alloc_indices_ {};
 
-        DescriptorsHeap(DXDevice& device, RenderContext& ctx, uint64_t size)
-        : device_(device), ctx_(ctx), size_(size), alloc_index_() {
+        void CreateView(ID3D12Resource* res, const D3D12_RESOURCE_DESC& rdesc, const DescType* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+            if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+                device_->CreateRenderTargetView(res, desc, h);
+            } else {
+                DescType fallback_desc {};
+                if (desc == nullptr && ToDSVFormat(rdesc.Format) != rdesc.Format) {
+                    fallback_desc = MakeDefaultDesc(rdesc);
+                    desc = &fallback_desc;
+                }
+                device_->CreateDepthStencilView(res, desc, h);
+            }
+        }
+
+    public:
+        DescriptorsHeap(DXDevice& device, RenderContext& ctx, uint32_t size, uint32_t reserved_for_transient)
+        : device_(device), ctx_(ctx), size_(size), reserved_for_transient_(reserved_for_transient) {
+            const uint64_t total_transient = static_cast<uint64_t>(reserved_for_transient_) * ctx_.GetBufferCount();
+            if (total_transient > size_) {
+                LFATAL("DescriptorsHeap transient reservation ({} * {} = {}) exceeds total size ({})",
+                    reserved_for_transient_, ctx_.GetBufferCount(), total_transient, size_);
+            }
+            persist_limit_ = size_ - static_cast<uint32_t>(total_transient);
             D3D12_DESCRIPTOR_HEAP_DESC desc {
                 .Type = Type,
-                .NumDescriptors = static_cast<uint32_t>(size),
-                .Flags = (Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
-                    ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                    : D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                .NumDescriptors = size_,
+                .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 .NodeMask = 0
             };
             DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
             increment_ = device_->GetDescriptorHandleIncrementSize(Type);
         }
 
-        Handle BindHandle(VirtualResourceHandle handle) {
-            handles_.push_back({ handle, alloc_index_, nullptr });
+        Handle BindHandle(VirtualResourceHandle handle, const DescType* desc = nullptr) {
+            RUNTIME_ASSERT(handle != nullptr && handle->Instanced());
+            if (alloc_index_ + handle->layers > persist_limit_) {
+                LFATAL("Cannot bind handle for resource(alias '{}') because persist heap region is out of range. Required {} / Persist Limit {}",
+                    handle->alias, alloc_index_ + handle->layers, persist_limit_);
+            }
+            const auto result = alloc_index_;
+            D3D12_CPU_DESCRIPTOR_HANDLE h = heap_->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += result * increment_;
+            for (uint32_t i = 0; i < handle->layers; ++i, h.ptr += increment_) {
+                CreateView(handle->d3d12_resources[i], handle->desc, desc, h);
+            }
             alloc_index_ += handle->layers;
-            return handles_.size() - 1;
+            return { handle, result, handle->layers };
         }
 
-        void InstancingHandle(const std::vector<Handle>& handles) {
-            for (auto handle : handles) {
-                auto& ih = handles_[handle];
-                if (ih.vrs == nullptr) {
-                    LFATAL("cannot instancing descriptor because its virtual resource handle is null");
-                }
-                if (!ih.vrs->Instanced()) {
-                    LFATAL("cannot instancing descriptor(resource aliasing '{}') because its real handle not instanced yet", ih.vrs->alias);
-                }
-                if (ih.instanced_ptr == ih.vrs->GetResourcePtr(0)) continue;
-                D3D12_CPU_DESCRIPTOR_HANDLE ch = heap_->GetCPUDescriptorHandleForHeapStart();
-                ch.ptr += ih.real_offset * increment_;
-                for (uint32_t i = 0; i < ih.vrs->layers; ++i, ch.ptr += increment_) {
-                    if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                        device_->CreateShaderResourceView(ih.vrs->GetResourcePtr(i), nullptr, ch);
-                    } else if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
-                        device_->CreateRenderTargetView(ih.vrs->GetResourcePtr(i), nullptr, ch);
-                    } else if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
-                        device_->CreateDepthStencilView(ih.vrs->GetResourcePtr(i), nullptr, ch);
-                    } else {
-                        static_assert(Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-                            || Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV
-                            || Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                            "unsupported descriptor heap type for InstancingHandle");
-                    }
-                }
-                ih.instanced_ptr = ih.vrs->GetResourcePtr(0);
+        template<std::invocable<DescType&> Fn>
+        Handle BindHandle(VirtualResourceHandle handle, Fn&& pred) {
+            RUNTIME_ASSERT(handle != nullptr && handle->Instanced());
+            auto desc = MakeDefaultDesc(handle->desc);
+            std::forward<Fn>(pred)(desc);
+            return BindHandle(handle, &desc);
+        }
+
+        Handle AllocateTransientHandle(VirtualResourceHandle handle) {
+            RUNTIME_ASSERT(handle != nullptr);
+            const uint32_t frame_idx = static_cast<uint32_t>(ctx_.GetBufferIndex());
+            auto& used = transient_alloc_indices_[frame_idx];
+            if (used >= reserved_for_transient_) {
+                LFATAL("Cannot allocate transient handle for resource(alias '{}'): frame {} out of range ({}/{})",
+                    handle->alias, frame_idx, used, reserved_for_transient_);
             }
+            const uint32_t slot = persist_limit_ + frame_idx * reserved_for_transient_ + used++;
+            return { handle, slot, 1 };
+        }
+
+        void BindTransientHandle(Handle handle, const DescType* desc = nullptr) {
+            RUNTIME_ASSERT(handle.res != nullptr && handle.res->Instanced());
+            if (handle.offset < persist_limit_ || handle.offset >= size_) {
+                LFATAL("Cannot bind transient handle at slot {} (alias '{}'): out of transient range [{}, {})",
+                    handle.offset, handle.res->alias, persist_limit_, size_);
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE h = heap_->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += handle.offset * increment_;
+            const uint32_t layer = handle.res->layers == 1 ? 0 : static_cast<uint32_t>(ctx_.GetBufferIndex());
+            CreateView(handle.res->GetResourcePtr(layer), handle.res->desc, desc, h);
+        }
+
+        void ResetTransient(uint32_t frame_idx) {
+            transient_alloc_indices_[frame_idx] = 0;
         }
 
         uint32_t GetDescriptorIndex(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
-            const InternalHandle& ih = handles_[handle];
-            uint64_t real_offset = ih.real_offset;
-            if (ih.vrs->layers > 1) {
-                real_offset += (n == std::numeric_limits<uint64_t>::max()) ? ctx_.GetBufferIndex() : n;
-            }
-            return static_cast<uint32_t>(real_offset);
+            if (handle.n == 1) return handle.offset;
+            return handle.offset + static_cast<uint32_t>(n == std::numeric_limits<uint64_t>::max() ? ctx_.GetBufferIndex() : n);
         }
 
         D3D12_CPU_DESCRIPTOR_HANDLE GetCPUHandle(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
             auto h = heap_->GetCPUDescriptorHandleForHeapStart();
             h.ptr += increment_ * GetDescriptorIndex(handle, n);
             return h;
-        }
-
-        D3D12_GPU_DESCRIPTOR_HANDLE GetGPUHandle(Handle handle, uint64_t n = std::numeric_limits<uint64_t>::max()) const {
-            auto h = heap_->GetGPUDescriptorHandleForHeapStart();
-            h.ptr += increment_ * GetDescriptorIndex(handle, n);
-            return h;
-        }
-
-        VirtualResourceHandle GetResourceHandle(Handle h) {
-            return handles_[h].vrs;
         }
 
         ID3D12DescriptorHeap* operator->() const {

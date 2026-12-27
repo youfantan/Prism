@@ -41,9 +41,6 @@ namespace Prism {
             stream_.ReadPosition() = 0;
             cmd_idx_ = 0;
             bound_srv_heap_ = nullptr;
-            for (const auto& instancing_handle_fn : list_.instancing_heap_handles_) {
-                instancing_handle_fn();
-            }
             std::ranges::sort(injected_barriers_, [](const auto& a, const auto& b) {
                 return a.cmd_idx < b.cmd_idx;
             });

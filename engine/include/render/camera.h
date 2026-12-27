@@ -143,7 +143,6 @@ namespace Prism {
         }
 
         struct CameraInfo {
-            XMFLOAT4X4 world_matrix;
             XMFLOAT4X4 vp_matrix;
             float camera_pos[4];
             float lookat_pos[4];
@@ -158,7 +157,6 @@ namespace Prism {
             XMFLOAT4 look_at {};
             XMStoreFloat4(&look_at, XMVectorAdd(pos, ForwardVec()));
             CameraInfo info {
-                .world_matrix = {},
                 .vp_matrix = {},
                 .camera_pos = { position_.x, position_.y, position_.z, position_.w },
                 .lookat_pos = { look_at.x, look_at.y, look_at.z, 1.0f },

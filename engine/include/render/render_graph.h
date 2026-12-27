@@ -93,6 +93,28 @@ namespace Prism {
         CommandQueue<UniGraphicsCommandList>& graphics_queue_;
         CommandQueue<UniCopyCommandList>& copy_queue_;
         VirtualResourceHandle backbuffer_handle {};
+        RTVHeap& rtv_heap_;
+        DSVHeap& dsv_heap_;
+        BindlessHeap& bindless_heap_;
+
+        struct DeferredTransientBinding {
+            VirtualResourceHandle res {};
+            enum class BindingType : uint8_t {
+                RTV, DSV, Bindless
+            } type {};
+            bool have_desc { false };
+            bool instanced { false };
+            union {
+                RTVHeap::DescType rtv_desc {};
+                DSVHeap::DescType dsv_desc;
+                BindlessHeap::DescType bindless_desc;
+            } desc {};
+            union {
+                RTVHeap::Handle rtv_handle;
+                DSVHeap::Handle dsv_handle;
+                BindlessHeap::Handle bindless_handle {};
+            } handle {};
+        };
 
         struct FrameResource {
             Synchronizer graphics_sync_;
@@ -100,6 +122,7 @@ namespace Prism {
             TransientResourceMap transient_resource_map_;
             ConstantResourceMap constant_resource_map_;
             std::vector<VirtualResourceHandle> transient_resources_ {};
+            std::vector<DeferredTransientBinding> deferred_instance_transient_bindings_ {};
             std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers {};
             std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos {};
             std::deque<std::variant<GraphicsPassInstance, CopyPassInstance> > passes_ {};
@@ -134,8 +157,10 @@ namespace Prism {
 
         RenderGraph(TLSFAllocator<HeapAllocator>& allocator, RenderContext& rc, ResourceManager& res_mgr,
             CommandQueue<UniGraphicsCommandList>& gqueue, CommandQueue<UniCopyCommandList>& cpqueue,
+            RTVHeap& rtv_heap, DSVHeap& dsv_heap, BindlessHeap& bindless_heap,
             uint64_t per_frame_transient_size, uint64_t per_frame_cbuffer_size)
-            : tlsf_alloc_(allocator), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue) {
+            : tlsf_alloc_(allocator), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue),
+              rtv_heap_(rtv_heap), dsv_heap_(dsv_heap), bindless_heap_(bindless_heap) {
             graphics_queue_.BindContext(render_ctx_);
             copy_queue_.BindContext(render_ctx_);
             auto& top_gram = res_mgr_.GetTopGRAMAllocator();
@@ -207,6 +232,50 @@ namespace Prism {
             return t;
         }
 
+        template<typename Heap>
+        requires (std::is_same_v<Heap, RTVHeap> || std::is_same_v<Heap, DSVHeap> || std::is_same_v<Heap, BindlessHeap>)
+        typename Heap::Handle BindTransientResource(VirtualResourceHandle res, const typename Heap::DescType* desc = nullptr) {
+            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
+                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientResource");
+            }
+            DeferredTransientBinding binding {};
+            binding.res = res;
+            binding.have_desc = desc != nullptr;
+            if constexpr (std::is_same_v<Heap, RTVHeap>) {
+                auto h = rtv_heap_.AllocateTransientHandle(res);
+                binding.type = DeferredTransientBinding::BindingType::RTV;
+                if (desc != nullptr) binding.desc.rtv_desc = *desc;
+                binding.handle.rtv_handle = h;
+                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
+                return h;
+            } else if constexpr (std::is_same_v<Heap, DSVHeap>) {
+                auto h = dsv_heap_.AllocateTransientHandle(res);
+                binding.type = DeferredTransientBinding::BindingType::DSV;
+                if (desc != nullptr) binding.desc.dsv_desc = *desc;
+                binding.handle.dsv_handle = h;
+                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
+                return h;
+            } else {
+                auto h = bindless_heap_.AllocateTransientHandle(res);
+                binding.type = DeferredTransientBinding::BindingType::Bindless;
+                if (desc != nullptr) binding.desc.bindless_desc = *desc;
+                binding.handle.bindless_handle = h;
+                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
+                return h;
+            }
+        }
+
+        template<typename Heap, std::invocable<typename Heap::DescType&> Fn>
+        requires (std::is_same_v<Heap, RTVHeap> || std::is_same_v<Heap, DSVHeap> || std::is_same_v<Heap, BindlessHeap>)
+        typename Heap::Handle BindTransientResource(VirtualResourceHandle res, Fn&& pred) {
+            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
+                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientResource");
+            }
+            auto desc = Heap::MakeDefaultDesc(res->desc);
+            std::forward<Fn>(pred)(desc);
+            return BindTransientResource<Heap>(res, &desc);
+        }
+
         uint64_t CopyMaskAll(VirtualResourceHandle vrh) const {
             return vrh->layers == 1u ? 1ull : ((1ull << render_ctx_.GetBufferCount()) - 1ull);
         }
@@ -268,6 +337,17 @@ namespace Prism {
                         for (auto& ai : transient_alloc_infos[graphics_pass_id]) {
                             transient_map.CreatePlacedResource(ai);
                         }
+                        for (auto& b : fr.deferred_instance_transient_bindings_) {
+                            if (b.instanced || !b.res->Instanced()) continue;
+                            if (b.type == DeferredTransientBinding::BindingType::RTV) {
+                                rtv_heap_.BindTransientHandle(b.handle.rtv_handle, b.have_desc ? &b.desc.rtv_desc : nullptr);
+                            } else if (b.type == DeferredTransientBinding::BindingType::DSV) {
+                                dsv_heap_.BindTransientHandle(b.handle.dsv_handle, b.have_desc ? &b.desc.dsv_desc : nullptr);
+                            } else {
+                                bindless_heap_.BindTransientHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_desc : nullptr);
+                            }
+                            b.instanced = true;
+                        }
                         UniGraphicsCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
                         for (const auto& b : pass_aliasing_barriers) transpiler.InjectBarrier(0, b);
                         fr.graphics_sync_ = graphics_queue_.Commit(&transpiler);
@@ -305,6 +385,10 @@ namespace Prism {
                 }
             }
             fr.transient_resources_.clear();
+            fr.deferred_instance_transient_bindings_.clear();
+            rtv_heap_.ResetTransient(static_cast<uint32_t>(i));
+            dsv_heap_.ResetTransient(static_cast<uint32_t>(i));
+            bindless_heap_.ResetTransient(static_cast<uint32_t>(i));
             fr.transient_resource_map_.Reset();
             fr.constant_resource_map_.Reset();
             fr.transient_aliasing_barriers.clear();

@@ -218,14 +218,18 @@ namespace Prism {
         if (res->mem_type == ResourceMemoryType::UPLOAD) {
             for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = upload_buffer_map_.Allocate(res->desc, D3D12_RESOURCE_STATE_GENERIC_READ);
         } else if (res->mem_type == ResourceMemoryType::REMOTE) {
+            if (res->lifetime_type == ResourceLifetimeType::TRANSIENT) {
+                LFATAL("Cannot instance transient REMOTE resource (alias '{}') via ResourceManager: use RenderGraph::AllocateTransientResource", res->alias);
+            }
             const bool is_residency = res->lifetime_type == ResourceLifetimeType::RESIDENCY;
+            const auto d3d_init_state = TranslateStateD3D12(res->init_state);
             if (res->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 auto& map = is_residency ? residency_buffer_map_ : persist_buffer_map_;
-                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, D3D12_RESOURCE_STATE_COMMON);
+                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, d3d_init_state);
             } else {
                 auto& map = is_residency ? residency_texture_map_ : persist_texture_map_;
                 const D3D12_CLEAR_VALUE* cv = res->clear_value.has_value() ? &res->clear_value.value() : nullptr;
-                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, D3D12_RESOURCE_STATE_COMMON, cv);
+                for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = map.Allocate(res->desc, d3d_init_state, cv);
             }
         } else if (res->mem_type == ResourceMemoryType::READBACK) {
             for (uint64_t i = 0; i < res->layers; ++i) res_ptrs[i] = readback_buffer_map_.Allocate(res->desc, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -235,6 +239,7 @@ namespace Prism {
         res->instanced = true;
         for (uint32_t i = 0; i < res->layers; ++i) {
             res->d3d12_resources[i] = res_ptrs[i];
+            DXASSERT(res->d3d12_resources[i]->SetName(StringToWString(std::format("{} #{}", res->alias, i)).c_str()));
             if (res->mem_type == ResourceMemoryType::UPLOAD) {
                 constexpr D3D12_RANGE read_range { 0, 0 };
                 DXASSERT(res_ptrs[i]->Map(0, &read_range, &res->mapped[i]));
@@ -410,6 +415,7 @@ namespace Prism {
         DXASSERT(device_->CreatePlacedResource(heap_, ai.offset, &ai.resource->desc,
             TranslateStateD3D12(ai.resource->init_state),
             ai.resource->clear_value.has_value() ? &ai.resource->clear_value.value() : nullptr, IID_PPV_ARGS(&res)));
+        DXASSERT(res->SetName(StringToWString(ai.resource->alias).c_str()));
         ai.resource->d3d12_resources[0] = res;
         ai.resource->instanced = true;
         return res;
@@ -530,9 +536,14 @@ namespace Prism {
         }
     }
 
-    /* BindlessHeap */
-
-    BindlessHeap::BindlessHeap(DXDevice& device, uint32_t size) : device_(device), total_(size), handles_(size) {
+    BindlessHeap::BindlessHeap(DXDevice& device, RenderContext& ctx, uint32_t size, uint32_t reserved_for_transient)
+        : device_(device), ctx_(ctx), total_(size), reserved_for_transient_(reserved_for_transient), handles_(size) {
+        const uint64_t total_transient = static_cast<uint64_t>(reserved_for_transient_) * ctx_.GetBufferCount();
+        if (total_transient > total_) {
+            LFATAL("BindlessHeap transient reservation ({} * {} = {}) exceeds total size ({})",
+                reserved_for_transient_, ctx_.GetBufferCount(), total_transient, total_);
+        }
+        persist_limit_ = total_ - static_cast<uint32_t>(total_transient);
         increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_DESCRIPTOR_HEAP_DESC desc {
             .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -545,8 +556,8 @@ namespace Prism {
 
     BindlessHeap::Handle BindlessHeap::AllocateHandle(VirtualResourceHandle res) {
         std::lock_guard lock(mtx_);
-        if (alloc_index_ + res->layers > total_) {
-            LFATAL("Cannot allocate handle in bindless heap, there is no slot available. Total {}", total_);
+        if (alloc_index_ + res->layers > persist_limit_) {
+            LFATAL("Cannot allocate handle in bindless heap, no persist slot available. Used {} / Persist Limit {}", alloc_index_ + res->layers, persist_limit_);
         }
         const Handle h = alloc_index_;
         handles_[h] = {
@@ -560,8 +571,8 @@ namespace Prism {
 
     BindlessHeap::Handle BindlessHeap::AllocateRange(uint32_t count) {
         std::lock_guard lock(mtx_);
-        if (alloc_index_ + count > total_) {
-            LFATAL("Cannot allocate range ({}) in bindless heap, there is no slot available. Total {}", count, total_);
+        if (alloc_index_ + count > persist_limit_) {
+            LFATAL("Cannot allocate range ({}) in bindless heap, no persist slot available. Used {} / Persist Limit {}", count, alloc_index_ + count, persist_limit_);
         }
         const Handle base = alloc_index_;
         for (uint32_t i = 0; i < count; ++i) {
@@ -575,10 +586,71 @@ namespace Prism {
         return base;
     }
 
-    BindlessHeap::Handle BindlessHeap::BindHandle(Handle h, VirtualResourceHandle res) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC BindlessHeap::MakeDefaultDesc(const D3D12_RESOURCE_DESC& rdesc) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc {
+            .Format = ToDepthSRVFormat(rdesc.Format),
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        };
+        if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            if (rdesc.SampleDesc.Count > 1) {
+                desc.ViewDimension = rdesc.DepthOrArraySize > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                if (rdesc.DepthOrArraySize > 1) desc.Texture2DMSArray.ArraySize = rdesc.DepthOrArraySize;
+            } else if (rdesc.DepthOrArraySize > 1) {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                desc.Texture2DArray = {
+                    .MostDetailedMip = 0,
+                    .MipLevels = rdesc.MipLevels,
+                    .FirstArraySlice = 0,
+                    .ArraySize = rdesc.DepthOrArraySize
+                };
+            } else {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                desc.Texture2D = {
+                    .MostDetailedMip = 0,
+                    .MipLevels = rdesc.MipLevels
+                };
+            }
+        } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Texture3D = {
+                .MostDetailedMip = 0,
+                .MipLevels = rdesc.MipLevels
+            };
+        } else if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            if (rdesc.DepthOrArraySize > 1) {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                desc.Texture1DArray = {
+                    .MostDetailedMip = 0,
+                    .MipLevels = rdesc.MipLevels,
+                    .FirstArraySlice = 0,
+                    .ArraySize = rdesc.DepthOrArraySize
+                };
+            } else {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                desc.Texture1D = {
+                    .MostDetailedMip = 0,
+                    .MipLevels = rdesc.MipLevels
+                };
+            }
+        } else {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        }
+        return desc;
+    }
+
+    BindlessHeap::Handle BindlessHeap::BindHandle(Handle h, VirtualResourceHandle res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+        RUNTIME_ASSERT(res != nullptr && res->Instanced());
         std::lock_guard lock(mtx_);
+        if (h >= persist_limit_) {
+            LFATAL("Cannot bind persist handle {} in transient region of BindlessHeap (persist limit {})", h, persist_limit_);
+        }
         if (handles_[h].state == HandleState::Bound) {
             LWARN("Bindless Heap slot {} is already placed", h);
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC fallback_desc {};
+        if (desc == nullptr && ToDepthSRVFormat(res->desc.Format) != res->desc.Format) {
+            fallback_desc = MakeDefaultDesc(res->desc);
+            desc = &fallback_desc;
         }
         auto& handle = handles_[h];
         handle.state = HandleState::Bound;
@@ -586,14 +658,68 @@ namespace Prism {
         auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
         desc_handle.ptr += increment_ * handle.heap_offset_;
         FORI(handle.res->layers) {
-            device_->CreateShaderResourceView(handle.res->GetResourcePtr(i), nullptr, desc_handle);
+            device_->CreateShaderResourceView(handle.res->GetResourcePtr(i), desc, desc_handle);
             desc_handle.ptr += increment_;
         }
         return h;
     }
 
+    BindlessHeap::Handle BindlessHeap::AllocateTransientHandle(VirtualResourceHandle res) {
+        RUNTIME_ASSERT(res != nullptr);
+        std::lock_guard lock(mtx_);
+        const uint32_t frame_idx = static_cast<uint32_t>(ctx_.GetBufferIndex());
+        auto& used = transient_alloc_indices_[frame_idx];
+        if (used >= reserved_for_transient_) {
+            LFATAL("Cannot allocate transient handle for resource(alias '{}') in BindlessHeap: frame {} out of range ({}/{})",
+                res->alias, frame_idx, used, reserved_for_transient_);
+        }
+        const Handle slot = persist_limit_ + frame_idx * reserved_for_transient_ + used++;
+        handles_[slot] = {
+            .state = HandleState::TransientPending,
+            .res = res,
+            .heap_offset_ = slot
+        };
+        return slot;
+    }
+
+    void BindlessHeap::BindTransientHandle(Handle h, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+        std::lock_guard lock(mtx_);
+        if (h < persist_limit_ || h >= total_) {
+            LFATAL("Cannot bind transient handle {} in BindlessHeap: out of transient range [{}, {})", h, persist_limit_, total_);
+        }
+        auto& handle = handles_[h];
+        RUNTIME_ASSERT(handle.res != nullptr && handle.res->Instanced());
+        D3D12_SHADER_RESOURCE_VIEW_DESC fallback_desc {};
+        if (desc == nullptr && ToDepthSRVFormat(handle.res->desc.Format) != handle.res->desc.Format) {
+            fallback_desc = MakeDefaultDesc(handle.res->desc);
+            desc = &fallback_desc;
+        }
+        auto desc_handle = heap_->GetCPUDescriptorHandleForHeapStart();
+        desc_handle.ptr += increment_ * handle.heap_offset_;
+        const uint32_t layer = handle.res->layers == 1 ? 0 : static_cast<uint32_t>(ctx_.GetBufferIndex());
+        device_->CreateShaderResourceView(handle.res->GetResourcePtr(layer), desc, desc_handle);
+        handle.state = HandleState::Bound;
+    }
+
+    void BindlessHeap::ResetTransient(uint32_t frame_idx) {
+        std::lock_guard lock(mtx_);
+        const uint32_t base = persist_limit_ + frame_idx * reserved_for_transient_;
+        const uint32_t used = transient_alloc_indices_[frame_idx];
+        for (uint32_t i = 0; i < used; ++i) {
+            handles_[base + i] = {
+                .state = HandleState::Unbound,
+                .res = nullptr,
+                .heap_offset_ = kInvalidU64
+            };
+        }
+        transient_alloc_indices_[frame_idx] = 0;
+    }
+
     void BindlessHeap::EvictHandle(Handle h) {
         std::lock_guard lock(mtx_);
+        if (h >= persist_limit_) {
+            LFATAL("Cannot evict transient handle {} in BindlessHeap (persist limit {})", h, persist_limit_);
+        }
         if (handles_[h].state == HandleState::Unbound) {
             LFATAL("Cannot evict a handle in bindless heap because it is unbound");
         }
@@ -603,7 +729,7 @@ namespace Prism {
 
     VirtualResourceHandle BindlessHeap::GetResourceHandle(Handle h) const {
         std::lock_guard lock(mtx_);
-        return handles_[h].state == HandleState::Bound ? handles_[h].res : nullptr;
+        return handles_[h].state != HandleState::Unbound ? handles_[h].res : nullptr;
     }
 
     uint32_t BindlessHeap::GetDescriptorIndex(Handle h, uint32_t layer) const {
@@ -622,7 +748,7 @@ namespace Prism {
     std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> BindlessHeap::GetCPUHandle(Handle h, uint64_t i) {
         std::lock_guard lock(mtx_);
         const auto& handle = handles_[h];
-        if (handle.state == HandleState::Unbound) {
+        if (handle.state != HandleState::Bound) {
             return std::nullopt;
         }
         if (i >= handle.res->layers) {
@@ -636,7 +762,7 @@ namespace Prism {
     std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> BindlessHeap::GetGPUHandle(Handle h, uint64_t i) const {
         std::lock_guard lock(mtx_);
         const auto& handle = handles_[h];
-        if (handle.state == HandleState::Unbound) {
+        if (handle.state != HandleState::Bound) {
             return std::nullopt;
         }
         if (i >= handle.res->layers) {

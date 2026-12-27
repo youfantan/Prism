@@ -69,6 +69,7 @@ namespace Prism {
 
 
     template<D3D12_DESCRIPTOR_HEAP_TYPE Type>
+    requires (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
     class DescriptorsHeap;
     using RTVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_RTV>;
     using DSVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_DSV>;

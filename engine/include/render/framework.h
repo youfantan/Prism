@@ -17,6 +17,11 @@ namespace Prism
         uint32_t graphics_queue_lists;
         uint32_t copy_queue_lists;
         uint32_t bindless_heap_slots;
+        uint32_t per_frame_bindless_transient_slots;
+        uint32_t rtv_heap_slots;
+        uint32_t per_frame_rtv_transient_slots;
+        uint32_t dsv_heap_slots;
+        uint32_t per_frame_dsv_transient_slots;
         uint32_t resources_slots_hint;
         uint64_t main_tlsf_alloc_size;
         uint64_t residency_tlsf_alloc_size;

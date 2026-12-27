@@ -50,10 +50,10 @@ struct MotionDesc {
 cbuffer DrawConstants : register(b0, space0) {
     uint primitive_id;
     uint bindless_slot_start;
+    float4x4 world_transform;
 };
 
 cbuffer CameraConstants : register(b1, space0) {
-    float4x4 world_matrix;
     float4x4 vp_matrix;
     float4 camera_pos;
     float4 lookat_pos;
@@ -84,6 +84,18 @@ struct PSIn {
     nointerpolation uint material_index : MATERIAL_INDEX;
 };
 
+float TransformWorldNormal(float4x4 local_transform, float3 local_normal) {
+    float3 lx = float3(local_transform[0][0], local_transform[1][0], local_transform[2][0]);
+    float3 ly = float3(local_transform[0][1], local_transform[1][1], local_transform[2][1]);
+    float3 lz = float3(local_transform[0][2], local_transform[1][2], local_transform[2][2]);
+    float3 cross_yz = cross(ly, lz);
+    float3 cross_zx = cross(lz, lx);
+    float3 cross_xy = cross(lx, ly);
+    float3 world_normal = local_normal.x * cross_yz + local_normal.y * cross_zx + local_normal.z * cross_xy;
+    float det_sign = dot(lx, cross_yz) < 0.0f ? -1.0f : 1.0f;
+    return normalize(world_normal * det_sign);
+}
+
 PSIn VSMain(uint vid : SV_VertexID) {
     PrimitiveDesc p_desc = primitive_descs[primitive_id];
     float3 pos = asfloat(vertex_buffer.Load3(p_desc.pos_offset + vid * 12));
@@ -96,11 +108,15 @@ PSIn VSMain(uint vid : SV_VertexID) {
     float2 uv2 = p_desc.uv2_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load2(p_desc.uv2_offset + vid * 8)) : float2(0.0f, 0.0f);
     float2 uv3 = p_desc.uv3_offset != INVALID_OFFSET ? asfloat(vertex_buffer.Load2(p_desc.uv3_offset + vid * 8)) : float2(0.0f, 0.0f);
     MotionDesc motion = motion_descs[primitive_id];
+    float4x4 local_transform = mul(world_transform, motion.base_transform);
+    
+
     PSIn output;
-    output.world_pos = mul(motion.base_transform, float4(pos, 1.0f));
+    output.world_pos = mul(local_transform, float4(pos, 1.0f));
     output.pos = mul(vp_matrix, output.world_pos);
-    output.normal = normal;
-    output.tan = tan;
+    output.normal = TransformWorldNormal(local_transform, normal);
+    float3 t_world = mul((float3x3) local_transform, tan.xyz);
+    output.tan = float4(length(t_world) > 1e-6f ? normalize(t_world) : float3(1.0f, 0.0f, 0.0f), tan.w);
     output.uv0 = uv0;
     output.uv1 = uv1;
     output.uv2 = uv2;
@@ -123,15 +139,78 @@ float2 PickUV(uint idx, float2 uv0, float2 uv1, float2 uv2, float2 uv3) {
     return uv0;
 }
 
-float4 PSMain(PSIn i) : SV_Target {
-    if (i.material_index == INVALID_OFFSET) return i.color0;
-    MaterialDesc material_desc = material_descs[i.material_index];
-    float4 color = material_desc.base_color_factor * i.color0;
-    if (material_desc.base_color_image_index != INVALID_OFFSET) {
-        Texture2D tex = ResourceDescriptorHeap[bindless_slot_start + material_desc.base_color_image_index];
-        float2 uv = PickUV(material_desc.base_color_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
-        color *= tex.Sample(default_sampler, uv);
+struct GBufferOut {
+    float4 rt0 : SV_Target0; // RGB: Albedo, A: AO
+    float4 rt1 : SV_Target1; // RGB: World Normal, A: Roughness
+    float4 rt2 : SV_Target2; // RGB: Emissive, A: Metallic
+};
+
+GBufferOut PSMain(PSIn i, bool is_front_face : SV_IsFrontFace)
+{
+    GBufferOut go;
+    float3 N = normalize(i.normal);
+    if (!is_front_face)
+        N = -N;
+    if (i.material_index == INVALID_OFFSET)
+    {
+        go.rt0 = float4(i.color0.rgb, 1.0f);
+        go.rt1 = float4(N, 0.5f);
+        go.rt2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return go;
     }
-    if (material_desc.alpha_mode == 1 && color.a < material_desc.alpha_cutoff) discard;
-    return color;
+
+    MaterialDesc mat = material_descs[i.material_index];
+    if (mat.alpha_mode == 2)
+        discard;
+    float4 base_color = mat.base_color_factor * i.color0;
+    if (mat.base_color_image_index != INVALID_OFFSET)
+    {
+        Texture2D tex = ResourceDescriptorHeap[bindless_slot_start + mat.base_color_image_index];
+        float2 uv = PickUV(mat.base_color_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        base_color *= tex.Sample(default_sampler, uv);
+    }
+    if (mat.alpha_mode == 1 && base_color.a < mat.alpha_cutoff)
+        discard;
+    if (mat.normal_image_index != INVALID_OFFSET)
+    {
+        Texture2D norm_tex = ResourceDescriptorHeap[bindless_slot_start + mat.normal_image_index];
+        float2 uv = PickUV(mat.normal_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        float2 norm_xy = (norm_tex.Sample(default_sampler, uv).rg * 2.0f - 1.0f) * mat.normal_scale;
+        float norm_z = sqrt(saturate(1.0f - dot(norm_xy, norm_xy)));
+        float3 T = normalize(i.tan.xyz - dot(i.tan.xyz, N) * N);
+        float3 B = cross(N, T) * i.tan.w;
+        N = normalize(norm_xy.x * T + norm_xy.y * B + norm_z * N);
+    }
+    
+    float roughness = mat.roughness_factor;
+    float metallic = mat.metallic_factor;
+    if (mat.metallic_roughness_image_index != INVALID_OFFSET)
+    {
+        Texture2D mr_tex = ResourceDescriptorHeap[bindless_slot_start + mat.metallic_roughness_image_index];
+        float2 uv = PickUV(mat.metallic_roughness_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        float4 mr = mr_tex.Sample(default_sampler, uv);
+        roughness *= mr.g;
+        metallic *= mr.b;
+    }
+    roughness = clamp(roughness, 0.04f, 1.0f);
+
+    float ao = 1.0f;
+    if (mat.occlusion_image_index != INVALID_OFFSET)
+    {
+        Texture2D ao_tex = ResourceDescriptorHeap[bindless_slot_start + mat.occlusion_image_index];
+        float2 uv = PickUV(mat.occlusion_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        ao = lerp(1.0f, ao_tex.Sample(default_sampler, uv).r, mat.occlusion_strength);
+    }
+
+    float3 emissive = mat.emissive_factor * mat.emissive_strength;
+    if (mat.emissive_image_index != INVALID_OFFSET)
+    {
+        Texture2D em_tex = ResourceDescriptorHeap[bindless_slot_start + mat.emissive_image_index];
+        float2 uv = PickUV(mat.emissive_texcoord_index, i.uv0, i.uv1, i.uv2, i.uv3);
+        emissive *= em_tex.Sample(default_sampler, uv).rgb;
+    }
+    go.rt0 = float4(base_color.rgb, ao);
+    go.rt1 = float4(N, roughness);
+    go.rt2 = float4(emissive, metallic);
+    return go;
 }
