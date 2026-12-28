@@ -83,14 +83,14 @@ namespace Prism {
     public:
         PrismEngine(const BootstrapParameters& boot_params, HINSTANCE hinst = nullptr) : parameters_(boot_params),
         ticker_(parameters_.fps_limit == 0 ? 0.0f : 1.0f / static_cast<float>(parameters_.fps_limit)),
-        window_(hinst, boot_params.width, boot_params.height, this),
+        window_(hinst, boot_params.width, boot_params.height, this, boot_params.full_screen),
         ram_alloc_(TLSFAllocatorProfile{ .Total = parameters_.main_tlsf_alloc_size }),
         worker_group_(ram_alloc_, parameters_.parallel_threads_count),
         buf_alloc_(ram_alloc_),
         fences_(device_),
         graphics_queue_(device_, fences_, parameters_.graphics_queue_lists),
         copy_queue_(device_, fences_, parameters_.copy_queue_lists),
-        render_ctx_(device_, graphics_queue_, [&](DXGI_SWAP_CHAIN_DESC& desc) {
+        render_ctx_(device_, graphics_queue_, parameters_.allow_vsync != 0, [&](DXGI_SWAP_CHAIN_DESC& desc) {
             desc.BufferCount = parameters_.buffers;
             desc.BufferDesc.Width = parameters_.width;
             desc.BufferDesc.Height = parameters_.height;
@@ -100,7 +100,11 @@ namespace Prism {
             desc.SampleDesc.Count = 1;
             desc.Windowed = TRUE;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-            desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            if (parameters_.full_screen == WindowMode::FULL_SCREEN) {
+                desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+            } else if (!parameters_.allow_vsync && device_.IsTearingSupported()) {
+                desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            }
             gram_alloc_prof_ = {
                 .persist_buffer_size = parameters_.persist_buffer_size + parameters_.residency_buffer_limit,
                 .persist_texture_size = parameters_.persist_texture_size + parameters_.residency_texture_limit,
@@ -126,6 +130,9 @@ namespace Prism {
         void Start() {
             stop_flag_ = false;
             window_.Show();
+            if (parameters_.full_screen == WindowMode::FULL_SCREEN) {
+                render_ctx_.SetFullscreenState(true);
+            }
             worker_group_.Start();
             ticker_.BindTask([this](Ticker& ticker) {
                 while (window_.FetchMessage()) {}

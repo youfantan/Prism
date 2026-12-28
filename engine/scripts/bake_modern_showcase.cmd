@@ -1,0 +1,1 @@
+.\prism-tools-glb-to-pm.exe --input modern_showcase_hall.glb --output showcase.pm --export-name modern_showcase

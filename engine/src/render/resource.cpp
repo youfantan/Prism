@@ -331,9 +331,10 @@ namespace Prism {
           mapped_ptr_(std::exchange(other.mapped_ptr_, nullptr)),
           cursor_(std::exchange(other.cursor_, 0)) {}
 
-    ConstantResourceMap::Allocation ConstantResourceMap::Allocate(uint64_t bytes) {
-        const uint64_t aligned_offset = (cursor_ + 255ull) & ~255ull;
-        const uint64_t aligned_size = (bytes + 255ull) & ~255ull;
+    ConstantResourceMap::Allocation ConstantResourceMap::Allocate(uint64_t bytes, uint64_t alignment) {
+        const uint64_t mask = alignment - 1ull;
+        const uint64_t aligned_offset = (cursor_ + mask) & ~mask;
+        const uint64_t aligned_size = (bytes + mask) & ~mask;
         if (aligned_offset + aligned_size > capacity_) {
             LFATAL("ConstantResourceMap out of memory (capacity {} bytes, requested {} bytes)", capacity_, aligned_size);
         }

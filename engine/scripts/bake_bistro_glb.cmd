@@ -1,0 +1,1 @@
+.\prism-tools-glb-to-pm.exe --input BistroInterior_Wine.glb --output BistroInterior_Wine.pm --export-name BistroInterior_Wine

@@ -180,7 +180,7 @@ namespace Prism
         ConstantResourceMap(ConstantResourceMap&& other) noexcept;
         NO_COPY_MOVE_ASSIGNOP(ConstantResourceMap);
 
-        Allocation Allocate(uint64_t bytes);
+        Allocation Allocate(uint64_t bytes, uint64_t alignment = 256);
         void Reset();
         uint64_t Used() const;
         uint64_t Capacity() const;

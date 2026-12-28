@@ -128,11 +128,12 @@ namespace Prism {
         sync_scopes_.back().barriers[handle].push_back(states);
     }
 
-    void UniGraphicsCommandList::BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states) {
+    void UniGraphicsCommandList::BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states, uint64_t offset) {
         if (!in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::BindReadOnlySSBO call: must be inside a RenderPass");
         UniGraphicsCommandBindReadOnlySSBO cmd {
             .index = index,
-            .handle = handle
+            .handle = handle,
+            .offset = offset
         };
         AppendCommand(cmd);
         ref_handles_.insert(handle);

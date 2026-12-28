@@ -1,13 +1,14 @@
 static const uint INVALID_OFFSET = 0xFFFFFFFFu;
 static const float PI = 3.14159265359f;
-static const uint MAX_POINT_LIGHTS = 16;
+static const uint LIGHT_TYPE_DIRECTIONAL = 0u;
+static const uint LIGHT_TYPE_POINT       = 1u;
+static const uint LIGHT_TYPE_SPOT        = 2u;
 
 cbuffer GBufferOutput : register(b0, space0) {
     uint albedo_ao_tex_offset;
     uint normal_roughness_tex_offset;
     uint emissive_metal_tex_offset;
     uint depth_stencil_tex_offset;
-    uint shadow_map_tex_offset;
 };
 
 cbuffer CameraConstants : register(b1, space0) {
@@ -19,35 +20,41 @@ cbuffer CameraConstants : register(b1, space0) {
     uint screen_height;
     float aspect;
     float fov;
+    float ev100;
+    float exposure;
+    float shutter_time;
+    float iso;
+    float aperture;
+    float focal_length;
+    float focus_distance;
+    float sensor_height;
 };
 
-struct DirectionalLight {
-    float4x4 light_vp;
-    float3 direction;
-    float intensity;
+struct LightDesc {
     float3 color;
+    float intensity;
+    float3 direction;
+    uint bindless_shadow_map_index;
+    float3 position;
+    float range;
+    float4x4 shadow_vp;
     float shadow_bias;
     float shadow_normal_bias;
     float shadow_texel_size;
-    float2 _pad;
-};
-
-struct PointLight {
-    float3 position;
-    float radius;
-    float3 color;
-    float intensity;
+    float inner_cone_angle;
+    float outer_cone_angle;
+    uint type;
+    float2 _padding;
 };
 
 cbuffer LightConstants : register(b2, space0) {
-    DirectionalLight sun;
     float3 ambient_color;
     float ambient_intensity;
     float3 sky_color;
-    uint point_light_count;
-    PointLight point_lights[MAX_POINT_LIGHTS];
+    uint light_count;
 };
 
+StructuredBuffer<LightDesc> light_descs : register(t0, space0);
 SamplerComparisonState shadow_sampler : register(s0, space0);
 
 struct PSIn {
@@ -112,20 +119,12 @@ float3 EvaluateDirectBRDF(float3 N, float3 V, float3 L, float3 albedo, float rou
     return (diffuse + specular) * NdotL;
 }
 
-float3 ACESFilm(float3 x) {
-    return saturate((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f));
-}
-
-float3 LinearToSRGB(float3 c) {
-    return pow(max(c, 0.0f), 1.0f / 2.2f);
-}
-
-float SampleDirectionalShadow(Texture2D<float> shadow_map, float3 world_pos, float3 N, float3 L) {
+float SampleDirectionalShadow(Texture2D<float> shadow_map, LightDesc light, float3 world_pos, float3 N, float3 L) {
     float NdotL = saturate(dot(N, L));
-    float normal_offset = sun.shadow_normal_bias * (1.0f - NdotL * 0.5f);
+    float normal_offset = light.shadow_normal_bias * (1.0f - NdotL * 0.5f);
     float3 biased_pos = world_pos + N * normal_offset;
 
-    float4 light_clip = mul(sun.light_vp, float4(biased_pos, 1.0f));
+    float4 light_clip = mul(light.shadow_vp, float4(biased_pos, 1.0f));
     float3 light_ndc = light_clip.xyz / light_clip.w;
     float2 shadow_uv = float2(light_ndc.x * 0.5f + 0.5f, 0.5f - light_ndc.y * 0.5f);
 
@@ -133,13 +132,13 @@ float SampleDirectionalShadow(Texture2D<float> shadow_map, float3 world_pos, flo
         return 1.0f;
     }
 
-    float compare_depth = light_ndc.z - sun.shadow_bias;
+    float compare_depth = light_ndc.z - light.shadow_bias;
     float shadow = 0.0f;
     [unroll]
     for (int y = -1; y <= 1; ++y) {
         [unroll]
         for (int x = -1; x <= 1; ++x) {
-            float2 offset = float2(x, y) * sun.shadow_texel_size;
+            float2 offset = float2(x, y) * light.shadow_texel_size;
             shadow += shadow_map.SampleCmpLevelZero(shadow_sampler, shadow_uv + offset, compare_depth);
         }
     }
@@ -156,7 +155,7 @@ float4 PSMain(PSIn i) : SV_Target0 {
     float depth = depth_tex.Load(pixel);
 
     if (depth >= 1.0f) {
-        return float4(LinearToSRGB(ACESFilm(sky_color)), 1.0f);
+        return float4(sky_color * exposure, 1.0f);
     }
 
     float4 rt0 = rt0_tex.Load(pixel);
@@ -176,36 +175,48 @@ float4 PSMain(PSIn i) : SV_Target0 {
 
     float3 Lo = float3(0.0f, 0.0f, 0.0f);
 
-    if (sun.intensity > 0.0f) {
-        float3 L = normalize(-sun.direction);
-        float shadow = 1.0f;
-        if (shadow_map_tex_offset != INVALID_OFFSET) {
-            Texture2D<float> shadow_map = ResourceDescriptorHeap[shadow_map_tex_offset];
-            shadow = SampleDirectionalShadow(shadow_map, world_pos, N, L);
+    for (uint idx = 0; idx < light_count; ++idx) {
+        LightDesc light = light_descs[idx];
+        if (light.intensity <= 0.0f) continue;
+
+        if (light.type == LIGHT_TYPE_DIRECTIONAL) {
+            float3 L = normalize(-light.direction);
+            float shadow = 1.0f;
+            if (light.bindless_shadow_map_index != INVALID_OFFSET) {
+                Texture2D<float> shadow_map = ResourceDescriptorHeap[light.bindless_shadow_map_index];
+                shadow = SampleDirectionalShadow(shadow_map, light, world_pos, N, L);
+            }
+            Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (light.color * light.intensity) * shadow;
+        } else {
+            float3 to_light = light.position - world_pos;
+            float dist_sq = dot(to_light, to_light);
+            float attenuation = 1.0f / max(dist_sq, 0.01f);
+            if (light.range > 0.0f) {
+                float range_sq = light.range * light.range;
+                if (dist_sq >= range_sq) continue;
+                float ratio2 = dist_sq / range_sq;
+                float window = saturate(1.0f - ratio2 * ratio2);
+                attenuation *= window * window;
+            }
+            float dist = sqrt(max(dist_sq, 1e-6f));
+            float3 L = to_light / dist;
+
+            if (light.type == LIGHT_TYPE_SPOT) {
+                float3 spot_dir = normalize(light.direction);
+                float cos_theta = dot(-L, spot_dir);
+                float cos_outer = cos(light.outer_cone_angle);
+                float cos_inner = cos(light.inner_cone_angle);
+                float spot_atten = saturate((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4f));
+                attenuation *= spot_atten * spot_atten;
+                if (attenuation <= 0.0f) continue;
+            }
+            Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (light.color * light.intensity * attenuation);
         }
-        Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (sun.color * sun.intensity) * shadow;
-    }
-
-    uint count = min(point_light_count, MAX_POINT_LIGHTS);
-    for (uint idx = 0; idx < count; ++idx) {
-        PointLight pl = point_lights[idx];
-        float3 to_light = pl.position - world_pos;
-        float dist_sq = dot(to_light, to_light);
-        float radius_sq = pl.radius * pl.radius;
-        if (dist_sq >= radius_sq) continue;
-
-        float dist = sqrt(max(dist_sq, 1e-6f));
-        float3 L = to_light / dist;
-        float ratio2 = dist_sq / radius_sq;
-        float window = saturate(1.0f - ratio2 * ratio2);
-        float attenuation = (window * window) / (dist_sq + 1.0f);
-
-        Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (pl.color * pl.intensity * attenuation);
     }
 
     float3 ambient_diff = ambient_color * ambient_intensity * albedo * (1.0f - metallic) * ao;
     float3 ambient_spec = ambient_color * ambient_intensity * F0 * (1.0f - roughness) * 0.25f * ao;
-    float3 hdr_color = Lo + ambient_diff + ambient_spec + emissive;
+    float3 luminance = Lo + ambient_diff + ambient_spec + emissive;
 
-    return float4(LinearToSRGB(ACESFilm(hdr_color)), 1.0f);
+    return float4(luminance * exposure, 1.0f);
 }

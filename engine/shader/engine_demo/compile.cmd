@@ -10,6 +10,8 @@ set "DIR=%~dp0"
 "%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%gbuffer_ps.cso" "%DIR%gbuffer.hlsl" || exit /b 1
 "%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%pbr_deferred_lighting_vs.cso" "%DIR%pbr_deferred_lighting.hlsl" || exit /b 1
 "%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%pbr_deferred_lighting_ps.cso" "%DIR%pbr_deferred_lighting.hlsl" || exit /b 1
+"%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%tone_mapping_vs.cso" "%DIR%tone_mapping.hlsl" || exit /b 1
+"%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%tone_mapping_ps.cso" "%DIR%tone_mapping.hlsl" || exit /b 1
 "%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%shadow_vs.cso" "%DIR%shadow.hlsl" || exit /b 1
 echo Compiled shaders successfully.
 pause

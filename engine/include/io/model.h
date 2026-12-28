@@ -60,18 +60,41 @@ namespace Prism {
         float _padding[2] {};
     };
 
+    struct LightDesc {
+        Vec3DFP32 color { 1.0f, 1.0f, 1.0f };
+        float intensity { 1.0f };
+        Vec3DFP32 direction { 0.0f, 0.0f, -1.0f };
+        uint32_t bindless_shadow_map_index { kInvalidU32 };
+        Vec3DFP32 position { 0.0f, 0.0f, 0.0f };
+        float range { 0.0f };
+        Mat4DFP32 shadow_vp {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        float shadow_bias { 0.0005f };
+        float shadow_normal_bias { 0.04f };
+        float shadow_texel_size { 0.0f };
+        float inner_cone_angle { 0.0f };
+        float outer_cone_angle { XM_PIDIV4 };
+        uint32_t type { 0 };
+        float _padding[2] {};
+    };
+
     struct MotionDesc {
         Mat4DFP32 base_transform;
     };
 
-    static_assert(sizeof(PrimitiveDesc) == 48 && sizeof(MaterialDesc) == 128 && sizeof(MotionDesc) == 64);
+    static_assert(sizeof(PrimitiveDesc) == 48 && sizeof(MaterialDesc) == 128 && sizeof(MotionDesc) == 64 && sizeof(LightDesc) == 144);
 
     /* CPU side constant bindings */
 
     struct DrawConsts {
         uint32_t primitive_id;
         uint32_t bindless_slot_start;
-        uint32_t _padding[2] {};
+        uint32_t light_count;
+        uint32_t _padding[1] {};
         Mat4DFP32 world_transform {
             1.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 1.0f, 0.0f, 0.0f,
@@ -91,6 +114,7 @@ namespace Prism {
             uint32_t image_desc_count;
             uint32_t sampler_desc_count;
             uint32_t material_desc_count;
+            uint32_t light_desc_count;
             uint32_t drawable_primitive_count;
             uint32_t drawable_instance_count;
             uint32_t image_buffer_offset;
@@ -147,6 +171,23 @@ namespace Prism {
             uint64_t instance_id;
             uint32_t primitives_count;
         };
+
+        using PrismModelLightDesc = struct {
+            uint64_t uid;
+            float color[3];
+            float intensity;
+            float direction[3]; // Directional & Spot
+            float range;
+            float position[3]; // Point & Spot
+            enum class Type : uint32_t {
+                DIRECTIONAL_CAST,
+                POINT_CAST,
+                SPOT_CAST,
+            } type;
+            float inner_cone_angle; // Spot only
+            float outer_cone_angle; // Spot only
+            uint32_t cast_shadow;
+        };
     };
 
     struct PrismModelResidencyAssets {
@@ -201,6 +242,7 @@ namespace Prism {
             PrismModelSerialize::PrismModelDesc model_desc {};
             std::vector<PrismModelSerialize::PrismModelImageDesc> image_desc;
             std::vector<PrismModelSerialize::PrismModelSamplerDesc> sampler_desc;
+            std::vector<PrismModelSerialize::PrismModelLightDesc> light_desc;
             std::vector<PrismModelSerialize::PrismModelPrimitiveDesc> primitive_desc;
             std::vector<PrismModelSerialize::PrismModelInstanceDesc> instance_desc;
 
@@ -220,6 +262,7 @@ namespace Prism {
                 : model_desc(other.model_desc),
                   image_desc(std::move(other.image_desc)),
                   sampler_desc(std::move(other.sampler_desc)),
+                  light_desc(std::move(other.light_desc)),
                   primitive_desc(std::move(other.primitive_desc)),
                   instance_desc(std::move(other.instance_desc)),
                   material_desc_buffer(std::move(other.material_desc_buffer)),
@@ -236,6 +279,7 @@ namespace Prism {
                 model_desc = desc;
                 image_desc.resize(desc.image_desc_count);
                 sampler_desc.resize(desc.sampler_desc_count);
+                light_desc.resize(desc.light_desc_count);
                 primitive_desc.resize(desc.drawable_primitive_count);
                 instance_desc.resize(desc.drawable_instance_count);
             }
@@ -328,11 +372,63 @@ namespace Prism {
             return result;
         }
 
+        std::vector<uint64_t> GetDrawableLightIds() const {
+            std::vector<uint64_t> result(meta.light_desc.size());
+            for (size_t i = 0; i < meta.light_desc.size(); ++i) {
+                result[i] = meta.light_desc[i].uid;
+            }
+            return result;
+        }
+
         struct DrawInfo {
             uint32_t indices_offset;
             uint32_t indices_count;
             DrawConsts dc;
         };
+
+        LightDesc GetDrawableLightDescOfInstance(uint64_t light_id) const {
+            using LightType = PrismModelSerialize::PrismModelLightDesc::Type;
+            for (const auto& light : meta.light_desc) {
+                if (light.uid == light_id) {
+                    LightDesc desc {
+                        .color = { light.color[0], light.color[1], light.color[2] },
+                        .intensity = light.intensity,
+                        .direction = {},
+                        .bindless_shadow_map_index = kInvalidU32,
+                        .position = {},
+                        .range = 0.0f,
+                        .shadow_vp = {},
+                        .shadow_bias = 0.0f,
+                        .shadow_normal_bias = 0.0f,
+                        .shadow_texel_size = 0.0f,
+                        .inner_cone_angle = 0.0f,
+                        .outer_cone_angle = 0.0f,
+                        .type = static_cast<uint32_t>(light.type)
+                    };
+                    switch (light.type) {
+                        case LightType::DIRECTIONAL_CAST:
+                            desc.direction = { light.direction[0], light.direction[1], light.direction[2] };
+                            break;
+                        case LightType::POINT_CAST:
+                            desc.position = { light.position[0], light.position[1], light.position[2] };
+                            desc.range = light.range;
+                            break;
+                        case LightType::SPOT_CAST:
+                            desc.direction = { light.direction[0], light.direction[1], light.direction[2] };
+                            desc.position = { light.position[0], light.position[1], light.position[2] };
+                            desc.range = light.range;
+                            desc.inner_cone_angle = light.inner_cone_angle;
+                            desc.outer_cone_angle = light.outer_cone_angle;
+                            break;
+                        default:
+                            LFATAL("Unsupported light type {} for light id {} in model {}", static_cast<uint32_t>(light.type), light_id, name);
+                    }
+                    return desc;
+                }
+            }
+            LFATAL("Cannot get drawable light desc by light id {}, light not exists in model {}", light_id, name);
+            return {};
+        }
 
         std::vector<DrawInfo> GetDrawableInfoOfInstance(uint64_t inst_id) {
             for (const auto& inst : meta.instances) {
@@ -343,6 +439,7 @@ namespace Prism {
                         di[j].indices_count = prim.indices_count;
                         di[j].dc.bindless_slot_start = static_cast<uint32_t>(bindless_slot_start);
                         di[j].dc.primitive_id = prim.primitive_id;
+                        di[j].dc.light_count = static_cast<uint32_t>(meta.light_desc.size());
                     }
                     return di;
                 }
@@ -481,6 +578,7 @@ namespace Prism {
                 if (!in) LFATAL("Failed to parse model {}: failed reading material_desc", path);
             }
 
+            streaming_fetch_vector(assets.meta.light_desc);
             streaming_fetch_vector(assets.meta.primitive_desc);
             streaming_fetch_vector(assets.meta.instance_desc);
 

@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <d3d11.h>
+#include <wrl/client.h>
 #include <DirectXPackedVector.h>
 #include <DirectXTex.h>
 #include <png.h>
@@ -52,6 +54,20 @@ using namespace Prism;
 
     uint32_t Align4(uint32_t d) { return std::max(4u, (d + 2u) & ~3u); }
 
+    ID3D11Device* GetBC7ComputeDevice() {
+        static Microsoft::WRL::ComPtr<ID3D11Device> device = [] {
+            Microsoft::WRL::ComPtr<ID3D11Device> dev;
+            constexpr D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, nullptr))) {
+                LDEBUG("CompressBC: initialized D3D11 hardware device for GPU BC7 compression");
+            } else {
+                LWARN("CompressBC: failed to create D3D11 hardware device, falling back to CPU compression");
+            }
+            return dev;
+        }();
+        return device.Get();
+    }
+
     EncodedPixels CompressBC(BufferAllocator& allocator, RawPixels&& raw_in,
         DXGI_FORMAT dst_fmt, UniDataFormat out_fmt, bool srgb) {
         RawPixels raw(std::move(raw_in));
@@ -81,12 +97,22 @@ using namespace Prism;
         if (FAILED(DirectX::GenerateMipMaps(*base, filter, 0, mip_chain))) {
             LFATAL("CompressBC: DirectXTex mipmap generation failed ({}x{})", target_w, target_h);
         }
-        const auto compress_flags = DirectX::TEX_COMPRESS_PARALLEL |
-            (srgb ? DirectX::TEX_COMPRESS_SRGB : DirectX::TEX_COMPRESS_DEFAULT);
+        const bool is_bc7 = dst_fmt == DXGI_FORMAT_BC7_UNORM || dst_fmt == DXGI_FORMAT_BC7_UNORM_SRGB;
         DirectX::ScratchImage compressed;
-        if (FAILED(DirectX::Compress(mip_chain.GetImages(), mip_chain.GetImageCount(), mip_chain.GetMetadata(),
-            dst_fmt, compress_flags, DirectX::TEX_THRESHOLD_DEFAULT, compressed))) {
-            LFATAL("CompressBC: DirectXTex compression failed (dst_fmt={})", static_cast<uint32_t>(dst_fmt));
+        HRESULT hr = E_FAIL;
+        if (is_bc7) {
+            if (ID3D11Device* gpu = GetBC7ComputeDevice()) {
+                const auto gpu_flags = srgb ? DirectX::TEX_COMPRESS_SRGB : DirectX::TEX_COMPRESS_DEFAULT;
+                hr = DirectX::Compress(gpu, mip_chain.GetImages(), mip_chain.GetImageCount(), mip_chain.GetMetadata(),
+                    dst_fmt, gpu_flags, DirectX::TEX_ALPHA_WEIGHT_DEFAULT, compressed);
+                if (FAILED(hr)) LWARN("CompressBC: GPU BC7 compression failed (hr=0x{:08X}), falling back to CPU", static_cast<uint32_t>(hr));
+            }
+        }
+        if (FAILED(hr)) {
+            const auto cpu_flags = DirectX::TEX_COMPRESS_PARALLEL | (srgb ? DirectX::TEX_COMPRESS_SRGB : DirectX::TEX_COMPRESS_DEFAULT);
+            hr = DirectX::Compress(mip_chain.GetImages(), mip_chain.GetImageCount(), mip_chain.GetMetadata(),
+                dst_fmt, cpu_flags, DirectX::TEX_THRESHOLD_DEFAULT, compressed);
+            if (FAILED(hr)) LFATAL("CompressBC: DirectXTex compression failed (dst_fmt={})", static_cast<uint32_t>(dst_fmt));
         }
         const size_t out_size = compressed.GetPixelsSize();
         FixedByteBuffer pixels(allocator, out_size);

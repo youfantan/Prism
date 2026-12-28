@@ -228,6 +228,7 @@ namespace Prism {
     DECL_UNIGRAPCMD(BindReadOnlySSBO) {
         uint32_t index;
         VirtualResourceHandle handle;
+        uint64_t offset { 0 };
     };
 
     DECL_UNIGRAPCMD(BindReadWriteSSBO) {

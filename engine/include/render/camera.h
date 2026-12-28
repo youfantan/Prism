@@ -6,16 +6,65 @@
 #include "../base.h"
 
 namespace Prism {
-    class FreeCamera {
+    class CineCamera {
+    protected:
+        float aspect_ { 3.0f / 2.0f };
+        float sensor_width_ { 36.0f };
+        float aperture_ { 4.0f };
+        float shutter_time_ { 1.0f / 200.0f };
+        float iso_ { 100.0f };
+        float focal_length_ { 50.0f };
+        float focus_distance_ { 5.0f };
+        float exposure_compensation_ { 0.0f };
+
+    public:
+        CineCamera() noexcept = default;
+        explicit CineCamera(float aspect) noexcept : aspect_(aspect) {}
+
+        float& Aspect() noexcept { return aspect_; }
+        float& SensorWidth() noexcept { return sensor_width_; }
+        float& Aperture() noexcept { return aperture_; }
+        float& ShutterTime() noexcept { return shutter_time_; }
+        float& ISO() noexcept { return iso_; }
+        float& FocalLength() noexcept { return focal_length_; }
+        float& FocusDistance() noexcept { return focus_distance_; }
+        float& ExposureCompensation() noexcept { return exposure_compensation_; }
+
+        float Aspect() const noexcept { return aspect_; }
+        float SensorWidth() const noexcept { return sensor_width_; }
+        float SensorHeight() const noexcept { return sensor_width_ / aspect_; }
+        float Aperture() const noexcept { return aperture_; }
+        float ShutterTime() const noexcept { return shutter_time_; }
+        float ISO() const noexcept { return iso_; }
+        float FocalLength() const noexcept { return focal_length_; }
+        float FocusDistance() const noexcept { return focus_distance_; }
+        float ExposureCompensation() const noexcept { return exposure_compensation_; }
+
+        void SetFov(float vertical_fov) noexcept {
+            focal_length_ = SensorHeight() / (2.0f * std::tan(vertical_fov * 0.5f));
+        }
+
+        float Fov() const noexcept {
+            return 2.0f * std::atan(SensorHeight() / (2.0f * focal_length_));
+        }
+
+        float EV100() const noexcept {
+            return std::log2((aperture_ * aperture_) / shutter_time_ * (100.0f / iso_));
+        }
+
+        float Exposure() const noexcept {
+            return 1.0f / (1.2f * std::exp2(EV100() - exposure_compensation_));
+        }
+    };
+
+    class FreeCamera : public CineCamera {
         static constexpr float kMaxPitch = 1.55334303f; // ~89 deg
 
-        float fov_;
         uint32_t screen_width_;
         uint32_t screen_height_;
-        float aspect_;
         XMFLOAT4 position_ { 0.0f, 0.0f, 0.0f, 1.0f };
-        float yaw_ { 0.0f };   // radians; 0 looks along -Z, +yaw turns right (+X)
-        float pitch_ { 0.0f }; // radians; +pitch looks up (+Y)
+        float yaw_ { 0.0f };
+        float pitch_ { 0.0f };
 
         float move_speed_ { 4.5f };
         float boost_multiplier_ { 2.5f };
@@ -37,9 +86,14 @@ namespace Prism {
         }
 
     public:
-        FreeCamera(uint64_t screen_width, uint64_t screen_height, float fov)
-            : fov_(fov), screen_width_(static_cast<uint32_t>(screen_width)), screen_height_(static_cast<uint32_t>(screen_height)),
-              aspect_(static_cast<float>(screen_width_) / static_cast<float>(screen_height_)) {}
+        FreeCamera(uint64_t screen_width, uint64_t screen_height) noexcept
+            : CineCamera(static_cast<float>(screen_width) / static_cast<float>(screen_height)),
+              screen_width_(static_cast<uint32_t>(screen_width)), screen_height_(static_cast<uint32_t>(screen_height)) {}
+
+        FreeCamera(uint64_t screen_width, uint64_t screen_height, float fov) noexcept
+            : FreeCamera(screen_width, screen_height) {
+            SetFov(fov);
+        }
 
         void SetScreenSize(uint32_t width, uint32_t height) noexcept {
             screen_width_ = width;
@@ -47,7 +101,6 @@ namespace Prism {
             aspect_ = static_cast<float>(screen_width_) / static_cast<float>(screen_height_);
         }
 
-        void SetFov(float fov) noexcept { fov_ = fov; }
         void SetMoveSpeed(float speed) noexcept { move_speed_ = std::max(speed, 0.1f); }
         void SetMouseSensitivity(float sens) noexcept { mouse_sensitivity_ = sens; }
 
@@ -139,7 +192,7 @@ namespace Prism {
         }
 
         XMMATRIX MakePerspectiveMatrix() const noexcept {
-            return XMMatrixPerspectiveFovRH(fov_, aspect_, 0.1f, 200.0f);
+            return XMMatrixPerspectiveFovRH(Fov(), aspect_, 0.1f, 200.0f);
         }
 
         struct CameraInfo {
@@ -151,12 +204,23 @@ namespace Prism {
             uint32_t screen_height;
             float aspect;
             float fov;
+            float ev100;
+            float exposure;
+            float shutter_time;
+            float iso;
+            float aperture;
+            float focal_length;
+            float focus_distance;
+            float sensor_height;
         };
 
         CameraInfo BuildCameraInfo() const noexcept {
             const XMVECTOR pos = XMLoadFloat4(&position_);
             XMFLOAT4 look_at {};
             XMStoreFloat4(&look_at, XMVectorAdd(pos, ForwardVec()));
+            const float fov = Fov();
+            const float ev100 = EV100();
+            const float exposure = 1.0f / (1.2f * std::exp2(ev100 - exposure_compensation_));
             CameraInfo info {
                 .vp_matrix = {},
                 .inv_vp_matrix = {},
@@ -165,7 +229,15 @@ namespace Prism {
                 .screen_width = screen_width_,
                 .screen_height = screen_height_,
                 .aspect = aspect_,
-                .fov = fov_
+                .fov = fov,
+                .ev100 = ev100,
+                .exposure = exposure,
+                .shutter_time = shutter_time_,
+                .iso = iso_,
+                .aperture = aperture_,
+                .focal_length = focal_length_,
+                .focus_distance = focus_distance_,
+                .sensor_height = SensorHeight()
             };
             const XMMATRIX vp = MakeViewMatrix() * MakePerspectiveMatrix();
             XMStoreFloat4x4(&info.vp_matrix, vp);

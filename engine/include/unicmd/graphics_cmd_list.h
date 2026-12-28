@@ -29,7 +29,7 @@ namespace Prism {
         }
         void BindBindlessHeap(BindlessHeap* heap, const std::vector<BindlessHeap::Handle>& ref_handles = {}, UniResourceStates states = UniResourceStates::PIXEL_SHADER_RESOURCES);
         void BindConstantBuffer(uint32_t index, VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates states = UniResourceStates::CONSTANT_BUFFER);
-        void BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);
+        void BindReadOnlySSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states, uint64_t offset = 0);
         void BindReadWriteSSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states);
         void Draw(uint32_t vertices_per_instance, uint32_t instance_count = 1, uint32_t start_vertex_location = 0, uint32_t start_instance_location = 0);
         void DrawIndexed(uint32_t indices_per_instance, uint32_t instance_count, uint32_t start_index_location, int32_t base_vertex_location, uint32_t start_instance_location);

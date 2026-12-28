@@ -8,11 +8,19 @@
 
 namespace Prism
 {
+    enum class WindowMode : uint16_t {
+        WINDOWED,
+        FULL_SCREEN,
+        BORDERLESS_FULL_SCREEN,
+    };
+
     struct BootstrapParameters {
         uint32_t width;
         uint32_t height;
         uint32_t buffers;
         uint32_t fps_limit;
+        uint16_t allow_vsync;
+        WindowMode full_screen;
         uint32_t parallel_threads_count;
         uint32_t graphics_queue_lists;
         uint32_t copy_queue_lists;
@@ -130,17 +138,26 @@ namespace Prism
             return DefWindowProc(hwnd, uMsg, wParam, lParam);
         }
 
-        Window(HINSTANCE hinstance, uint32_t width, uint32_t height, Engine* app) {
+        Window(HINSTANCE hinstance, uint32_t width, uint32_t height, Engine* app, WindowMode mode = WindowMode::WINDOWED) {
             std::wstring class_name = L"Prism Renderer";
             WNDCLASS wc {};
             wc.lpfnWndProc = RenderWindowProcess;
             wc.hInstance = hinstance;
             wc.lpszClassName = class_name.c_str();
             RegisterClass(&wc);
-            RECT rect { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-            AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
-            hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, hinstance, app);
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if (mode == WindowMode::BORDERLESS_FULL_SCREEN) {
+                MONITORINFO mi { .cbSize = sizeof(MONITORINFO) };
+                GetMonitorInfoW(MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
+                hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_POPUP,
+                    mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    nullptr, nullptr, hinstance, app);
+            } else {
+                RECT rect { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+                AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+                hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                    rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, hinstance, app);
+            }
             if (hwnd_ == nullptr) {
                 LFATAL("Cannot create Win32 window");
             }
@@ -222,6 +239,11 @@ namespace Prism
 
         IDXGIFactory* GetFactory() const {
             return factory_.Get();
+        }
+
+        bool IsTearingSupported() const {
+            BOOL allow_tearing = FALSE;
+            return factory_ && SUCCEEDED(factory_->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing))) && allow_tearing == TRUE;
         }
     };
 }

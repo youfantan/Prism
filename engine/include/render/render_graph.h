@@ -110,6 +110,30 @@ namespace Prism {
         uint64_t GetOffset() const { return offset_; }
     };
 
+    template<typename T>
+    requires std::is_trivially_copyable_v<T>
+    class StructuredUploadArrayView {
+        VirtualResourceHandle vrh_;
+        uint64_t offset_;
+        T* mapped_;
+        uint32_t count_;
+    public:
+        StructuredUploadArrayView(const ConstantResourceMap::Allocation& alloc, uint32_t count)
+            : vrh_(alloc.resource), offset_(alloc.offset), mapped_(static_cast<T*>(alloc.ptr)), count_(count) {}
+
+        T& operator[](uint32_t index) { return mapped_[index]; }
+        const T& operator[](uint32_t index) const { return mapped_[index]; }
+        T* Data() { return mapped_; }
+        const T* Data() const { return mapped_; }
+        uint32_t Count() const { return count_; }
+        T* begin() { return mapped_; }
+        T* end() { return mapped_ + count_; }
+        const T* begin() const { return mapped_; }
+        const T* end() const { return mapped_ + count_; }
+        VirtualResourceHandle GetResource() const { return vrh_; }
+        uint64_t GetOffset() const { return offset_; }
+    };
+
     class RenderGraph {
         TLSFAllocator<HeapAllocator>& tlsf_alloc_;
         BufferAllocatorAdapter<TLSFAllocator<HeapAllocator>> buf_alloc_ { tlsf_alloc_ };
@@ -151,6 +175,7 @@ namespace Prism {
             std::vector<DeferredTransientBinding> deferred_instance_transient_bindings_ {};
             std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers {};
             std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos {};
+            std::map<std::string, VirtualResourceHandle> cached_transient_resources_;
             std::deque<std::variant<GraphicsPassInstance, ComputePassInstance, CopyPassInstance>> passes_ {};
             std::deque<PreExecuteInstance> pre_instances_ {};
             std::deque<std::variant<UniGraphicsCommandList, UniComputeCommandList, UniCopyCommandList>> compiled_passes_ {};
@@ -213,6 +238,16 @@ namespace Prism {
         requires std::is_trivially_copyable_v<T>
         StructuredConstantBufferView<T> AllocateConstantBuffer() {
             return StructuredConstantBufferView<T>(GetCurrentFrameResource().constant_resource_map_.Allocate(sizeof(T)));
+        }
+
+        template<typename T>
+        requires std::is_trivially_copyable_v<T>
+        StructuredUploadArrayView<T> AllocateUploadArray(uint32_t count) {
+            constexpr uint64_t align = alignof(T) > 16 ? alignof(T) : 16;
+            return StructuredUploadArrayView<T>(
+                GetCurrentFrameResource().constant_resource_map_.Allocate(sizeof(T) * count, align),
+                count
+            );
         }
 
         void Reset() {
@@ -408,6 +443,7 @@ namespace Prism {
             auto& transient_map = fr.transient_resource_map_;
             auto& transient_barriers = fr.transient_aliasing_barriers;
             auto& transient_alloc_infos = fr.transient_alloc_infos;
+            auto& cached_transient_resources = fr.cached_transient_resources_;
             for (auto& i : fr.pre_instances_) i();
             auto prepare_direct_pass = [&](uint64_t pass_id) {
                 for (auto& ai : transient_alloc_infos[pass_id]) {

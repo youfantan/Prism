@@ -189,6 +189,7 @@ struct GLBNode {
     Mat4DFP32 trs {};
     std::vector<uint64_t> children {};
     GLBMesh* mesh { nullptr };
+    uint32_t light { kInvalidU32 };
 };
 
 struct GLBInstance {
@@ -214,6 +215,8 @@ struct GLBContext {
     std::vector<GLBTexture> textures;
     std::vector<PrismModelSerialize::PrismModelSamplerDesc> sampler_descs;
     std::vector<MaterialDesc> material_descs;
+    std::vector<PrismModelSerialize::PrismModelLightDesc> lights;
+    std::vector<PrismModelSerialize::PrismModelLightDesc> light_descs;
 };
 
 std::string ParseName(const json& obj, const std::string& name_key) {
@@ -231,6 +234,7 @@ void ParseAccessors(const json& accessors, GLBContext& context);
 void ParseTextures(const json& root, GLBContext& context);
 void ParseMeshes(const json& meshes, GLBContext& context);
 void ParseMaterials(const json& materials, GLBContext& context);
+void ParseExtensions(const json& extensions, GLBContext& context);
 void BuildPM(GLBContext& context, const std::string& output_path);
 
 int main(int argc, char** argv) {
@@ -248,7 +252,7 @@ int main(int argc, char** argv) {
     std::ofstream output(output_path, std::ios::out | std::ios::binary);
     RUNTIME_ASSERT(input.good());
     RUNTIME_ASSERT(output.good());
-    TLSFAllocator<HeapAllocator> tlsf_allocator(TLSFAllocatorProfile{ .Total = 128 * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
+    TLSFAllocator<HeapAllocator> tlsf_allocator(TLSFAllocatorProfile{ .Total = 2048ull * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
     BufferAllocatorAdapter allocator(tlsf_allocator);
     auto opbuffer = ReadFileIntoBuffer(allocator, input_path);
     RUNTIME_ASSERT(opbuffer.has_value());
@@ -290,6 +294,10 @@ int main(int argc, char** argv) {
     if (json.contains("meshes")) {
         RUNTIME_ASSERT(json["meshes"].is_array());
         ParseMeshes(json["meshes"], context);
+    }
+    if (json.contains("extensions")) {
+        RUNTIME_ASSERT(json["extensions"].is_object());
+        ParseExtensions(json["extensions"], context);
     }
     if (json.contains("nodes")) {
         RUNTIME_ASSERT(json["nodes"].is_array());
@@ -466,6 +474,11 @@ std::vector<MaterialDesc> BuildPMMaterials(GLBContext& context, PrismModelSerial
     return std::move(context.material_descs);
 }
 
+std::vector<PrismModelSerialize::PrismModelLightDesc> BuildPMLights(GLBContext& context, PrismModelSerialize::PrismModelDesc& desc) {
+    desc.light_desc_count = context.light_descs.size();
+    return std::move(context.light_descs);
+}
+
 void BuildPM(GLBContext& context, const std::string& output_path) {
     LDEBUG("Begin to build Prism Model '{}'", output_path);
     PrismModelSerialize::PrismModelDesc desc {};
@@ -475,12 +488,14 @@ void BuildPM(GLBContext& context, const std::string& output_path) {
     auto [image_buffer, image_desc] = BuildPMImages(context, desc);
     auto samplers = BuildPMSamplers(context, desc);
     auto materials = BuildPMMaterials(context, desc);
+    auto lights = BuildPMLights(context, desc);
     FlexibleByteBuffer model_buffer(context.allocator, 32 * 1024 * 1024);
     ByteBufferOutputStream model_view(model_buffer, 0, output_path);
     model_view.Append(desc);
     for (auto& image : image_desc) model_view.Append(image);
     for (auto& sampler : samplers) model_view.Append(sampler);
     for (auto& material : materials) model_view.Append(material);
+    for (auto& light : lights) model_view.Append(light);
     for (auto& primitive : primitives) model_view.Append(primitive);
     for (auto& instance : instances) model_view.Append(instance);
     LDEBUG("Finished Prism Model Description building");
@@ -633,6 +648,13 @@ void ParseNodes(const json& nodes, GLBContext& context) {
             RUNTIME_ASSERT(node["mesh"].is_number_unsigned() && node["mesh"].get<uint64_t>() < context.meshes.size());
             context.nodes[i].mesh = &context.meshes[node["mesh"].get<uint64_t>()];
         }
+        if (node.contains("extensions") && node["extensions"].is_object() && node["extensions"].contains("KHR_lights_punctual")) {
+            const auto& ext = node["extensions"]["KHR_lights_punctual"];
+            RUNTIME_ASSERT(ext.is_object() && ext.contains("light") && ext["light"].is_number_unsigned());
+            const uint64_t light_idx = ext["light"].get<uint64_t>();
+            RUNTIME_ASSERT(light_idx < context.lights.size());
+            context.nodes[i].light = static_cast<uint32_t>(light_idx);
+        }
         if (node.contains("children")) {
             const auto& children = node["children"];
             RUNTIME_ASSERT(children.is_array());
@@ -726,6 +748,23 @@ void ParseScenes(const json& scenes, GLBContext& context) {
                         .mesh = node.mesh
                     });
                 }
+                if (node.light != kInvalidU32) {
+                    using LightType = PrismModelSerialize::PrismModelLightDesc::Type;
+                    PrismModelSerialize::PrismModelLightDesc light = context.lights[node.light];
+                    light.uid = GenerateUID();
+                    XMMATRIX M = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(&current.world_trs));
+                    XMVECTOR pos = XMVector3TransformCoord(XMVectorZero(), M);
+                    XMVECTOR dir = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f), M));
+                    if (light.type == LightType::DIRECTIONAL_CAST) {
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(light.direction), dir);
+                    } else if (light.type == LightType::POINT_CAST) {
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(light.position), pos);
+                    } else if (light.type == LightType::SPOT_CAST) {
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(light.position), pos);
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(light.direction), dir);
+                    }
+                    context.light_descs.push_back(light);
+                }
                 for (uint64_t c = 0; c < node.children.size(); ++c) {
                     const uint64_t child_idx = node.children[c];
                     RUNTIME_ASSERT(child_idx < context.nodes.size() && !visited[child_idx]);
@@ -799,6 +838,17 @@ FixedByteBuffer NormalizeColor4(const FixedByteBuffer& origin) {
 }
 
 void ParseMeshes(const json& meshes, GLBContext& context) {
+    constexpr uint32_t kAttrPosExistsMask = 0b1;
+    constexpr uint32_t kAttrNormalExistsMask = 0b10;
+    constexpr uint32_t kAttrTangentExistsMask = 0b1000;
+    constexpr uint32_t kAttrTexcoord0ExistsMask = 0b10000;
+    constexpr uint32_t kAttrTexcoord1ExistsMask = 0b100000;
+    constexpr uint32_t kAttrTexcoord2ExistsMask = 0b1000000;
+    constexpr uint32_t kAttrTexcoord3ExistsMask = 0b10000000;
+    constexpr uint32_t kAttrColor0ExistsMask = 0b100000000;
+    constexpr uint32_t kAttrColor1ExistsMask = 0b1000000000;
+    constexpr uint32_t kAttrIndexExistsMask = 0b10000000000;
+
     context.meshes.resize(meshes.size());
     auto place_normalized_uv = [&](GLBAccessor& accessor, lazy<FixedByteBuffer>& target) {
         RUNTIME_ASSERT(!target.available());
@@ -842,9 +892,11 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
         context.meshes[i].primitives.resize(primitives.size());
         for (uint64_t p = 0; p < primitives.size(); ++p) {
             const auto& primitive = primitives[p];
+            uint32_t attr_exists_info {};
             RUNTIME_ASSERT(primitive.is_object());
             LDEBUG("Parsing primitive #{} of model {}", p, context.path);
             if (primitive.contains("indices")) {
+                attr_exists_info |= kAttrIndexExistsMask;
                 LDEBUG("\tFound primitive indices");
                 RUNTIME_ASSERT(primitive["indices"].is_number_unsigned() && primitive["indices"].get<uint64_t>() < context.accessors.size());
                 auto& accessor = context.accessors[primitive["indices"].get<uint64_t>()];
@@ -889,26 +941,35 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].position.available());
                     RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
                     context.meshes[i].primitives[p].position.construct(accessor.buffer.Clone());
+                    attr_exists_info |= kAttrPosExistsMask;
                 } else if (key == "NORMAL") {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].normal.available());
                     RUNTIME_ASSERT(accessor.type == "VEC3" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
                     context.meshes[i].primitives[p].normal.construct(accessor.buffer.Clone());
+                    attr_exists_info |= kAttrNormalExistsMask;
                 } else if (key == "TANGENT") {
                     RUNTIME_ASSERT(!context.meshes[i].primitives[p].tangent.available());
                     RUNTIME_ASSERT(accessor.type == "VEC4" && accessor.component == GLBAccessor::ComponentType::FLOAT && accessor.normalized == false);
                     context.meshes[i].primitives[p].tangent.construct(accessor.buffer.Clone());
+                    attr_exists_info |= kAttrTangentExistsMask;
                 } else if (key == "TEXCOORD_0") {
                     place_normalized_uv(accessor, context.meshes[i].primitives[p].uv0);
+                    attr_exists_info |= kAttrTexcoord0ExistsMask;
                 } else if (key == "TEXCOORD_1") {
                     place_normalized_uv(accessor, context.meshes[i].primitives[p].uv1);
+                    attr_exists_info |= kAttrTexcoord1ExistsMask;
                 } else if (key == "COLOR_0") {
                     place_normalized_color(accessor, context.meshes[i].primitives[p].color0);
+                    attr_exists_info |= kAttrColor0ExistsMask;
                 } else if (key == "COLOR_1") {
                     place_normalized_color(accessor, context.meshes[i].primitives[p].color1);
+                    attr_exists_info |= kAttrColor1ExistsMask;
                 } else if (key == "TEXCOORD_2") {
                     place_normalized_uv(accessor, context.meshes[i].primitives[p].uv2);
+                    attr_exists_info |= kAttrTexcoord2ExistsMask;
                 } else if (key == "TEXCOORD_3") {
                     place_normalized_uv(accessor, context.meshes[i].primitives[p].uv3);
+                    attr_exists_info |= kAttrTexcoord3ExistsMask;
                 } else {
                     LWARN("Unsupported vertex attr {}, ignored", key);
                     continue;
@@ -917,13 +978,67 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                 else RUNTIME_ASSERT(accessor.count == expected_vertex_count);
                 LDEBUG("\t\tType: {} | Component: {}", accessor.type, GLBAccessor::ParseComponentTypeToString(accessor.component));
             }
-            RUNTIME_ASSERT(context.meshes[i].primitives[p].position.available());
-            if (!context.meshes[i].primitives[p].index.available()) {
+            auto& cur_prim = context.meshes[i].primitives[p];
+            RUNTIME_ASSERT(attr_exists_info & kAttrPosExistsMask);
+            if (!(attr_exists_info & kAttrIndexExistsMask)) {
                 LDEBUG("\tGenerating sequential indices ({} vertices)", expected_vertex_count);
                 FixedByteBuffer u32_buffer(context.allocator, sizeof(uint32_t) * expected_vertex_count);
                 ByteBufferArrayView<uint32_t> u32_view(u32_buffer);
                 for (uint32_t e = 0; e < expected_vertex_count; ++e) u32_view[e] = e;
                 context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
+            }
+            constexpr uint32_t kTangentReqMask = kAttrPosExistsMask | kAttrNormalExistsMask | kAttrTexcoord0ExistsMask;
+            if (cur_prim.topology == GLBMesh::GLBPrimitive::Topology::TRIANGLES && (attr_exists_info & (kTangentReqMask | kAttrTangentExistsMask)) == kTangentReqMask) {
+                ByteBufferArrayView<uint32_t> indices(cur_prim.index.get(), 0, cur_prim.index.get().GetReadLimit() / sizeof(uint32_t));
+                ByteBufferArrayView<float> positions(cur_prim.position.get(), 0, cur_prim.position.get().GetReadLimit() / sizeof(float));
+                ByteBufferArrayView<float> uv0(cur_prim.uv0.get(), 0, cur_prim.uv0.get().GetReadLimit() / sizeof(float));
+                ByteBufferArrayView<float> normal(cur_prim.normal.get(), 0, cur_prim.normal.get().GetReadLimit() / sizeof(float));
+                RUNTIME_ASSERT(indices.GetLength() % 3 == 0);
+                cur_prim.tangent.construct(context.allocator, sizeof(XMFLOAT4) * expected_vertex_count);
+                ByteBufferArrayView<XMFLOAT4> tangent(cur_prim.tangent.get(), 0, expected_vertex_count);
+                std::vector<XMVECTOR> tan_sum(expected_vertex_count, XMVectorZero());
+                std::vector<XMVECTOR> bitan_sum(expected_vertex_count, XMVectorZero());
+                for (uint32_t k = 0; k < indices.GetLength(); k += 3) {
+                    uint32_t ia = indices[k], ib = indices[k + 1], ic = indices[k + 2];
+                    XMVECTOR a = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&positions[ia * 3]));
+                    XMVECTOR b = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&positions[ib * 3]));
+                    XMVECTOR c = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&positions[ic * 3]));
+                    float du0 = uv0[ib * 2] - uv0[ia * 2], dv0 = uv0[ib * 2 + 1] - uv0[ia * 2 + 1];
+                    float du1 = uv0[ic * 2] - uv0[ia * 2], dv1 = uv0[ic * 2 + 1] - uv0[ia * 2 + 1];
+                    float D = du0 * dv1 - du1 * dv0;
+                    if (std::abs(D) < 1e-8f) continue;
+                    float inv_D = 1.0f / D;
+                    XMVECTOR e0 = XMVectorSubtract(b, a);
+                    XMVECTOR e1 = XMVectorSubtract(c, a);
+                    XMVECTOR T = XMVectorScale(XMVectorSubtract(XMVectorScale(e0, dv1), XMVectorScale(e1, dv0)), inv_D);
+                    XMVECTOR B = XMVectorScale(XMVectorSubtract(XMVectorScale(e1, du0), XMVectorScale(e0, du1)), inv_D);
+                    tan_sum[ia] = XMVectorAdd(tan_sum[ia], T);
+                    tan_sum[ib] = XMVectorAdd(tan_sum[ib], T);
+                    tan_sum[ic] = XMVectorAdd(tan_sum[ic], T);
+                    bitan_sum[ia] = XMVectorAdd(bitan_sum[ia], B);
+                    bitan_sum[ib] = XMVectorAdd(bitan_sum[ib], B);
+                    bitan_sum[ic] = XMVectorAdd(bitan_sum[ic], B);
+                }
+                for (uint32_t v = 0; v < expected_vertex_count; ++v) {
+                    XMVECTOR N = XMVector3Normalize(XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&normal[v * 3])));
+                    XMVECTOR T = tan_sum[v];
+                    XMVECTOR ortho_T = XMVectorSubtract(T, XMVectorMultiply(XMVector3Dot(T, N), N));
+                    XMFLOAT4 out_tan {};
+                    if (XMVectorGetX(XMVector3LengthSq(ortho_T)) > 1e-12f) {
+                        XMVECTOR T1 = XMVector3Normalize(ortho_T);
+                        float r = XMVectorGetX(XMVector3Dot(XMVector3Cross(N, T1), bitan_sum[v]));
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(&out_tan), T1);
+                        out_tan.w = (r < 0.0f) ? 1.0f : -1.0f;
+                    } else {
+                        XMFLOAT3 nf;
+                        XMStoreFloat3(&nf, N);
+                        XMVECTOR ref = (std::abs(nf.x) < 0.9f) ? XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f) : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+                        XMVECTOR fallback_T = XMVector3Normalize(XMVector3Cross(N, ref));
+                        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(&out_tan), fallback_T);
+                        out_tan.w = 1.0f;
+                    }
+                    tangent[v] = out_tan;
+                }
             }
         }
     }
@@ -1108,6 +1223,66 @@ void ParseMaterials(const json& materials, GLBContext& context) {
         if (material.contains("doubleSided")) {
             RUNTIME_ASSERT(material["doubleSided"].is_boolean());
             material_desc.double_sided = material["doubleSided"].get<bool>() ? 1u : 0u;
+        }
+    }
+}
+
+void ParseExtensions(const json& extensions, GLBContext& context) {
+    if (!extensions.contains("KHR_lights_punctual")) return;
+    RUNTIME_ASSERT(extensions["KHR_lights_punctual"].is_object());
+    const auto& khr_lights_punctual = extensions["KHR_lights_punctual"];
+    if (!khr_lights_punctual.contains("lights")) return;
+    RUNTIME_ASSERT(khr_lights_punctual["lights"].is_array());
+    const auto& lights = khr_lights_punctual["lights"];
+    using LightType = PrismModelSerialize::PrismModelLightDesc::Type;
+    context.lights.resize(lights.size());
+    for (auto [i, light] : JointForEach(lights)) {
+        RUNTIME_ASSERT(light.is_object() && light.contains("type") && light["type"].is_string());
+        context.lights[i] = {
+            .uid = 0,
+            .color = { 1.0f, 1.0f, 1.0f },
+            .intensity = 1.0f,
+            .direction = { 0.0f, 0.0f, -1.0f },
+            .range = 0.0f,
+            .position = { 0.0f, 0.0f, 0.0f },
+            .type = LightType::DIRECTIONAL_CAST,
+            .inner_cone_angle = 0.0f,
+            .outer_cone_angle = XM_PIDIV4,
+            .cast_shadow = 1u
+        };
+        const std::string& type = light["type"];
+        if (type == "directional") context.lights[i].type = LightType::DIRECTIONAL_CAST;
+        else if (type == "point") context.lights[i].type = LightType::POINT_CAST;
+        else if (type == "spot") context.lights[i].type = LightType::SPOT_CAST;
+        else LFATAL("Unsupported KHR_lights_punctual type {}", type);
+        if (light.contains("color")) {
+            const auto& color = light["color"];
+            RUNTIME_ASSERT(color.is_array() && color.size() == 3 && color[0].is_number() && color[1].is_number() && color[2].is_number());
+            context.lights[i].color[0] = color[0];
+            context.lights[i].color[1] = color[1];
+            context.lights[i].color[2] = color[2];
+        }
+        if (light.contains("intensity")) {
+            const auto& intensity = light["intensity"];
+            RUNTIME_ASSERT(intensity.is_number());
+            context.lights[i].intensity = intensity;
+        }
+        if (light.contains("range") && context.lights[i].type != LightType::DIRECTIONAL_CAST) {
+            const auto& range = light["range"];
+            RUNTIME_ASSERT(range.is_number());
+            context.lights[i].range = range;
+        }
+        if (type == "spot" && light.contains("spot")) {
+            RUNTIME_ASSERT(light["spot"].is_object());
+            const auto& spot = light["spot"];
+            if (spot.contains("innerConeAngle")) {
+                RUNTIME_ASSERT(spot["innerConeAngle"].is_number());
+                context.lights[i].inner_cone_angle = spot["innerConeAngle"];
+            }
+            if (spot.contains("outerConeAngle")) {
+                RUNTIME_ASSERT(spot["outerConeAngle"].is_number());
+                context.lights[i].outer_cone_angle = spot["outerConeAngle"];
+            }
         }
     }
 }

@@ -80,10 +80,12 @@ namespace Prism {
 
         struct RuntimeBinding {
             VirtualResourceHandle res_handle;
-            UniResourceStates required_states;
+            uint64_t offset { 0 };
+            UniResourceStates required_states { UniResourceStates::UNDEFINED };
         } binding;
 
-        ReadOnlySSBOBinding(VirtualResourceHandle handle, UniResourceStates required_states = UniResourceStates::UNDEFINED) : binding { handle, required_states } {}
+        ReadOnlySSBOBinding(VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates required_states = UniResourceStates::UNDEFINED)
+            : binding { handle, offset, required_states } {}
         ReadOnlySSBOBinding(const ReadOnlySSBOBinding&) = delete;
         ReadOnlySSBOBinding(ReadOnlySSBOBinding&& other) noexcept : binding(std::move(other.binding)) {
             other.binding.res_handle = nullptr;
@@ -102,12 +104,13 @@ namespace Prism {
         }
 
         static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const ReadOnlySSBOBinding& real) {
-            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle, real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states);
+            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle,
+                real.binding.required_states == UniResourceStates::UNDEFINED ? DefaultStates() : real.binding.required_states, real.binding.offset);
         }
 
         static void BindComputeCommands(UniComputeCommandList& cmdlist, uint32_t rpi, const ReadOnlySSBOBinding& real) {
             cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle,
-                real.binding.required_states == UniResourceStates::UNDEFINED ? UniResourceStates::COMPUTE_SHADER_RESOURCE : real.binding.required_states);
+                real.binding.required_states == UniResourceStates::UNDEFINED ? UniResourceStates::COMPUTE_SHADER_RESOURCE : real.binding.required_states, real.binding.offset);
         }
     };
 

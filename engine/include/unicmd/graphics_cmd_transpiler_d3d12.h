@@ -203,7 +203,7 @@ namespace Prism {
                     }
                     case UniGraphicsCommandPrefix_BindReadOnlySSBO: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandBindReadOnlySSBO>(prefix);
-                        list->SetGraphicsRootShaderResourceView(cmd.index, ResolveResource(cmd.handle, "BindReadOnlySSBO")->GetGPUVirtualAddress());
+                        list->SetGraphicsRootShaderResourceView(cmd.index, ResolveResource(cmd.handle, "BindReadOnlySSBO")->GetGPUVirtualAddress() + cmd.offset);
                         break;
                     }
                     case UniGraphicsCommandPrefix_BindReadWriteSSBO: {
