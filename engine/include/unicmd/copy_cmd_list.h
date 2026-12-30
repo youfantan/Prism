@@ -15,11 +15,11 @@ namespace Prism {
         void CopyTexture(const UniTextureCopyRegion& region);
         void Close();
     private:
-        constexpr static uint64_t COPY_MASK_CURRENT_BIT = 1ull << 63;
         std::map<VirtualResourceHandle, uint64_t> ref_layer_masks_;
 
         template<typename> friend struct UniCommandTranspilerD3D12;
         friend UniCopyCommandTranspilerD3D12;
         friend class RenderGraph;
+        friend class DMACopyEngine;
     };
 }

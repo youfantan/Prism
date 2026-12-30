@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <source_location>
 #include <string>
@@ -31,6 +32,16 @@ namespace Prism {
         explicit BufferAllocatorAdapter(Alloc& alloc) noexcept : alloc_(alloc) {}
         void* Allocate(uint64_t size) override { return alloc_.Allocate(size); }
         void Reclaim(void* ptr, uint64_t size) override { alloc_.Reclaim(ptr, size); }
+    };
+
+    template<typename Alloc>
+    class LockedBufferAllocatorAdapter final : public BufferAllocator {
+        Alloc& alloc_;
+        std::mutex mtx_;
+    public:
+        explicit LockedBufferAllocatorAdapter(Alloc& alloc) noexcept : alloc_(alloc) {}
+        void* Allocate(uint64_t size) override { std::lock_guard lock(mtx_); return alloc_.Allocate(size); }
+        void Reclaim(void* ptr, uint64_t size) override { if (ptr == nullptr) return; std::lock_guard lock(mtx_); alloc_.Reclaim(ptr, size); }
     };
 
     class FlexibleByteBuffer;

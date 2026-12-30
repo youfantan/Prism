@@ -1,11 +1,19 @@
 #pragma once
 
+#include <condition_variable>
 #include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "sync.h"
 #include "../base.h"
+#include "../io/gram_alloc.h"
 #include "../unicmd/compute_cmd_transpiler_d3d12.h"
 #include "../unicmd/copy_cmd_transpiler_d3d12.h"
 #include "../unicmd/graphics_cmd_transpiler_d3d12.h"
@@ -14,205 +22,340 @@
 
 namespace Prism
 {
-
-    template<typename UniCommandListType>
-    requires (std::is_same_v<UniCommandListType, UniGraphicsCommandList> ||
-        std::is_same_v<UniCommandListType, UniCopyCommandList> ||
-        std::is_same_v<UniCommandListType, UniComputeCommandList>)
-    class CommandQueue {
-        using CommandListTrait = UniCommandListTrait<UniCommandListType>;
+    template<typename D3DListType, D3D12_COMMAND_LIST_TYPE Type, bool Sync>
+    class InflightListQueue {
         DXDevice& device_;
         FenceSet& fences_;
-        RenderContext* rctx_ { nullptr };
-        struct Recorder {
-            ComPtr<ID3D12GraphicsCommandList> list;
-            ComPtr<ID3D12CommandAllocator> alloc;
-            uint64_t fence_value {};
-        };
-        std::vector<Recorder> recorders_;
-        ComPtr<ID3D12CommandQueue> queue_;
+        Fence* ref_fence_ = [&]() {
+            if constexpr (Type == D3D12_COMMAND_LIST_TYPE_DIRECT) return &fences_.GetRenderFence();
+            else if constexpr (Type == D3D12_COMMAND_LIST_TYPE_COPY) return &fences_.GetCopyFence();
+            else if constexpr (Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) return &fences_.GetComputeFence();
+        }();
+        uint64_t initial_size_;
+        uint64_t max_size_;
         std::mutex mtx_;
 
-        uint64_t last_sync_ {};
-        Recorder* AcquireRecorderUnlocked(Fence& qfence) {
-            if (recorders_.empty()) LFATAL("CommandQueue has no recorders");
-            Recorder* oldest = &recorders_[0];
-            for (auto& recorder : recorders_) {
-                if (qfence.IsCompleted(recorder.fence_value)) return &recorder;
-                if (recorder.fence_value < oldest->fence_value) oldest = &recorder;
-            }
-            if (!qfence.IsCompleted(oldest->fence_value)) {
-                DXASSERT(qfence->SetEventOnCompletion(oldest->fence_value, nullptr));
-            }
-            return oldest;
+        struct DummyLock {};
+
+        auto Guard() {
+            if constexpr (Sync) return std::unique_lock<std::mutex>(mtx_);
+            else return DummyLock {};
         }
+
     public:
-        CommandQueue(DXDevice& device, FenceSet& fences, uint64_t max_commandlist_size)
-            : device_(device), fences_(fences), recorders_(max_commandlist_size) {
-            const D3D12_COMMAND_QUEUE_DESC desc {
-                .Type = CommandListTrait::ListType,
-                .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-                .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
-                .NodeMask = 0
-            };
-            DXASSERT(device_->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue_)));
-            std::wstring name;
-            if constexpr (std::is_same_v<UniCommandListType, UniGraphicsCommandList>) {
-                name = L"Graphics Queue";
-            } else if constexpr (std::is_same_v<UniCommandListType, UniCopyCommandList>) {
-                name = L"Copy Queue";
-            } else if constexpr (std::is_same_v<UniCommandListType, UniComputeCommandList>) {
-                name = L"Compute Queue";
+        struct InflightList {
+            Fence* ref_fence_ {};
+            D3DListType* list {};
+            ID3D12CommandAllocator* alloc {};
+            uint64_t fence_value {};
+
+            InflightList(DXDevice& device, Fence* ref_fence) : ref_fence_(ref_fence) {
+                DXASSERT(device->CreateCommandAllocator(Type, IID_PPV_ARGS(&alloc)));
+                DXASSERT(device->CreateCommandList(0, Type, alloc, nullptr, IID_PPV_ARGS(&list)));
+                DXASSERT(list->Close());
             }
-            DXASSERT(queue_->SetName(name.c_str()));
-            for (auto& recorder : recorders_) {
-                DXASSERT(device_->CreateCommandAllocator(CommandListTrait::ListType, IID_PPV_ARGS(&recorder.alloc)));
-                DXASSERT(device_->CreateCommandList(0, CommandListTrait::ListType, recorder.alloc.Get(), nullptr, IID_PPV_ARGS(&recorder.list)));
-                DXASSERT(recorder.list->Close());
-                recorder.fence_value = 0;
+            InflightList(const InflightList&) = delete;
+            InflightList(InflightList&& other) noexcept
+                : ref_fence_(other.ref_fence_),
+                  list(std::exchange(other.list, nullptr)),
+                  alloc(std::exchange(other.alloc, nullptr)),
+                  fence_value(std::exchange(other.fence_value, 0)) {}
+            NO_COPY_MOVE_ASSIGNOP(InflightList);
+
+            D3DListType* GetList() { return list; }
+            ID3D12CommandAllocator* GetAllocator() { return alloc; }
+
+            void Reset() {
+                DXASSERT(alloc->Reset());
+                DXASSERT(list->Reset(alloc, nullptr));
             }
-        }
 
-        void BindContext(RenderContext& rctx) {
-            rctx_ = &rctx;
-        }
+            uint64_t& FenceValue() { return fence_value; }
 
-        DXDevice& GetDevice() const {
-            return device_;
-        }
-
-        UniCommandListType CreateCommandList(BufferAllocator& cmd_alloc) {
-            if (rctx_ == nullptr) LFATAL("CommandQueue::CreateCommandList requires RenderContext to be bound via BindContext");
-            return UniCommandListType(cmd_alloc, *rctx_);
-        }
-
-        Fence& GetQueueFence() {
-            if constexpr (std::is_same_v<UniCommandListType, UniGraphicsCommandList>) return fences_.GetRenderFence();
-            if constexpr (std::is_same_v<UniCommandListType, UniCopyCommandList>) return fences_.GetCopyFence();
-            if constexpr (std::is_same_v<UniCommandListType, UniComputeCommandList>) return fences_.GetComputeFence();
-        }
-
-        template<typename Transpiler>
-        Synchronizer Commit(Transpiler* transpiler) {
-            std::lock_guard lock(mtx_);
-            auto& qfence = GetQueueFence();
-            uint64_t fv = qfence.AssignAndIncrease();
-            Recorder* select = AcquireRecorderUnlocked(qfence);
-            DXASSERT(select->alloc->Reset());
-            DXASSERT(select->list->Reset(select->alloc.Get(), nullptr));
-            uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
-            auto [gfv, cpfv, cmfv] = transpiler->template SynchronizeResources<UniCommandListType>(fv);
-            if (gfv > graphics_fv) graphics_fv = gfv;
-            if (cpfv > copy_fv) copy_fv = cpfv;
-            if (cmfv > compute_fv) compute_fv = cmfv;
-            if constexpr (!std::is_same_v<UniCommandListType, UniGraphicsCommandList>) {
-                if (graphics_fv > 0) DXASSERT(queue_->Wait(fences_.GetRenderFence(), graphics_fv));
+            ~InflightList() {
+                if (alloc != nullptr) {
+                    if (fence_value > 0 && !ref_fence_->IsCompleted(fence_value)) {
+                        Synchronizer sync(*ref_fence_);
+                        sync.GetFenceValue() = fence_value;
+                        sync.CPUSync();
+                    }
+                    if (list != nullptr) list->Release();
+                    alloc->Release();
+                }
             }
-            if constexpr (!std::is_same_v<UniCommandListType, UniCopyCommandList>) {
-                if (copy_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), copy_fv));
+        };
+
+    private:
+        std::deque<InflightList> inf_lists_;
+
+    public:
+        InflightListQueue(DXDevice& device, FenceSet& fences, uint64_t initial_size, uint64_t max_size)
+            : device_(device), fences_(fences), initial_size_(initial_size), max_size_(max_size) {
+            RUNTIME_ASSERT(max_size_ > 0 && initial_size_ <= max_size_);
+            FORI(initial_size_) inf_lists_.emplace_back(device_, ref_fence_);
+        }
+        InflightListQueue(const InflightListQueue&) = delete;
+        InflightListQueue(InflightListQueue&& other) noexcept
+            : device_(other.device_), fences_(other.fences_), initial_size_(other.initial_size_), max_size_(other.max_size_),
+              inf_lists_(std::move(other.inf_lists_)) {}
+        NO_COPY_MOVE_ASSIGNOP(InflightListQueue);
+
+        InflightList& FetchList() {
+            auto lock = Guard();
+            if (!inf_lists_.empty() && ref_fence_->IsCompleted(inf_lists_.front().fence_value)) {
+                InflightList moved(std::move(inf_lists_.front()));
+                inf_lists_.pop_front();
+                auto& selected = inf_lists_.emplace_back(std::move(moved));
+                selected.Reset();
+                return selected;
             }
-            if constexpr (!std::is_same_v<UniCommandListType, UniComputeCommandList>) {
-                if (compute_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), compute_fv));
+            if (inf_lists_.size() < max_size_) {
+                auto& created = inf_lists_.emplace_back(device_, ref_fence_);
+                created.Reset();
+                return created;
             }
-            transpiler->Translate(select->list.Get());
-            DXASSERT(select->list->Close());
-            ID3D12CommandList* lists[1] = { select->list.Get() };
-            queue_->ExecuteCommandLists(1, lists);
-            select->fence_value = fv;
-            queue_->Signal(qfence, fv);
-            Synchronizer sync(qfence);
-            sync.GetFenceValue() = fv;
-            last_sync_ = fv;
-            return sync;
+            InflightList oldest(std::move(inf_lists_.front()));
+            inf_lists_.pop_front();
+            Synchronizer sync(*ref_fence_);
+            sync.GetFenceValue() = oldest.fence_value;
+            sync.CPUSync();
+            auto& selected = inf_lists_.emplace_back(std::move(oldest));
+            selected.Reset();
+            return selected;
         }
 
-        Synchronizer Commit(UniCommandListType& cmdlist) {
-            if (rctx_ == nullptr) LFATAL("CommandQueue::Commit requires RenderContext to be bound via BindContext");
-            typename CommandListTrait::TranspilerType transpiler(cmdlist, *rctx_);
-            return Commit(&transpiler);
-        }
-
-        template<typename Transpiler>
-        Synchronizer BatchedCommit(std::vector<Transpiler*>& transpilers) {
-            std::lock_guard lock(mtx_);
-            auto& qfence = GetQueueFence();
-            uint64_t fv = qfence.AssignAndIncrease();
-            Recorder* select = AcquireRecorderUnlocked(qfence);
-            DXASSERT(select->alloc->Reset());
-            DXASSERT(select->list->Reset(select->alloc.Get(), nullptr));
-            uint64_t graphics_fv {}, copy_fv {}, compute_fv {};
-            for (auto& transpiler : transpilers) {
-                auto [gfv, cpfv, cmfv] = transpiler->template SynchronizeResources<UniCommandListType>(fv);
-                if (gfv > graphics_fv) graphics_fv = gfv;
-                if (cpfv > copy_fv) copy_fv = cpfv;
-                if (cmfv > compute_fv) compute_fv = cmfv;
-            }
-            if constexpr (!std::is_same_v<UniCommandListType, UniGraphicsCommandList>) {
-                if (graphics_fv > 0) DXASSERT(queue_->Wait(fences_.GetRenderFence(), graphics_fv));
-            }
-            if constexpr (!std::is_same_v<UniCommandListType, UniCopyCommandList>) {
-                if (copy_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), copy_fv));
-            }
-            if constexpr (!std::is_same_v<UniCommandListType, UniComputeCommandList>) {
-                if (compute_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), compute_fv));
-            }
-            for (auto& transpiler : transpilers) {
-                transpiler->Translate(select->list.Get());
-            }
-            DXASSERT(select->list->Close());
-            ID3D12CommandList* lists[1] = { select->list.Get() };
-            queue_->ExecuteCommandLists(1, lists);
-            select->fence_value = fv;
-            queue_->Signal(qfence, fv);
-            Synchronizer sync(qfence);
-            sync.GetFenceValue() = fv;
-            last_sync_ = fv;
-            return sync;
-        }
-
-        Synchronizer BatchedCommit(const std::vector<UniCommandListType*>& cmdlists) {
-            if (rctx_ == nullptr) LFATAL("CommandQueue::BatchedCommit requires RenderContext to be bound via BindContext");
-            std::vector<typename CommandListTrait::TranspilerType> transpilers;
-            transpilers.reserve(cmdlists.size());
-            for (auto* cmd : cmdlists) transpilers.emplace_back(*cmd, *rctx_);
-            std::vector<typename CommandListTrait::TranspilerType*> ptrs;
-            ptrs.reserve(transpilers.size());
-            for (auto& t : transpilers) ptrs.push_back(&t);
-            return BatchedCommit(ptrs);
-        }
-
-        Synchronizer Signal() {
-            std::lock_guard lock(mtx_);
-            auto& qfence = GetQueueFence();
-            uint64_t fv = qfence.AssignAndIncrease();
-            DXASSERT(queue_->Signal(qfence, fv));
-            last_sync_ = fv;
-            Synchronizer sync(qfence);
-            sync.GetFenceValue() = fv;
-            return sync;
-        }
-
-        void Flush() {
-            Signal().CPUSync();
-        }
-
-        Synchronizer CreateSynchronizer() {
-            return Synchronizer { GetQueueFence() };
-        }
-
-        ID3D12CommandQueue* operator->() const {
-            return queue_.Get();
-        }
-
-        operator ID3D12CommandQueue*() const {
-            return queue_.Get();
-        }
-
-        ~CommandQueue() {
-            Flush();
-        }
+        uint64_t Size() const { return inf_lists_.size(); }
+        Fence& GetReferenceFence() { return *ref_fence_; }
     };
 
+    class GraphicsEngine {
+        DXDevice& device_;
+        FenceSet& fences_;
+        ComPtr<ID3D12CommandQueue> queue_;
+        InflightListQueue<ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_DIRECT, false> inflight_list_queue_;
+    public:
+        using Handle = uint64_t;
+        using TranspilerVariant = std::variant<UniGraphicsCommandTranspilerD3D12, UniComputeCommandTranspilerD3D12>;
 
+        GraphicsEngine(DXDevice& device, FenceSet& fences, uint64_t initial_list_size, uint64_t max_list_size);
+        NO_COPY_MOVE(GraphicsEngine);
 
+        Handle Commit(UniGraphicsCommandTranspilerD3D12& transpiler);
+        Handle CommitBatch(std::deque<TranspilerVariant>& transpilers);
+        Handle Signal();
+        bool IsCompleted(Handle h) const;
+        void Sync(Handle h) const;
+        void Flush();
+        ID3D12CommandQueue* operator->() const;
+        operator ID3D12CommandQueue*() const;
+        ~GraphicsEngine();
+    };
+
+    class DMACopyEngine {
+    public:
+        struct CopyBufferRegionInfo {
+            uint64_t src_offset {};
+            uint64_t dst_offset {};
+            uint32_t src_layer {};
+            uint32_t dst_layer {};
+            uint64_t bytes {};
+
+            static CopyBufferRegionInfo UploadInfo(uint32_t dst_layer = 0, uint64_t bytes = 0, uint64_t dst_offset = 0, uint64_t src_offset = 0);
+            static CopyBufferRegionInfo CopyInfo(uint32_t src_layer = 0, uint32_t dst_layer = 0, uint64_t bytes = 0, uint64_t src_offset = 0, uint64_t dst_offset = 0);
+            static CopyBufferRegionInfo DownloadInfo(uint32_t src_layer = 0, uint64_t bytes = 0, uint64_t src_offset = 0, uint64_t dst_offset = 0);
+        };
+
+        struct CopyTextureRegionInfo {
+            uint64_t buffer_offset {};
+            uint32_t src_subresource {};
+            uint32_t dst_subresource {};
+            uint32_t src_left {};
+            uint32_t src_top {};
+            uint32_t src_front {};
+            uint32_t src_right {};
+            uint32_t src_bottom {};
+            uint32_t src_back {};
+            uint32_t dst_x {};
+            uint32_t dst_y {};
+            uint32_t dst_z {};
+            uint32_t src_layer {};
+            uint32_t dst_layer {};
+
+            bool HasSrcBox() const noexcept;
+            D3D12_BOX ToSrcBox() const noexcept;
+            static CopyTextureRegionInfo UploadInfo(uint32_t dst_layer = 0, uint32_t dst_subresource = 0,
+                uint64_t buffer_offset = 0, uint32_t dst_x = 0, uint32_t dst_y = 0, uint32_t dst_z = 0);
+            static CopyTextureRegionInfo CopyInfo(uint32_t src_layer = 0, uint32_t dst_layer = 0,
+                uint32_t src_subresource = 0, uint32_t dst_subresource = 0,
+                uint32_t dst_x = 0, uint32_t dst_y = 0, uint32_t dst_z = 0,
+                uint32_t src_left = 0, uint32_t src_top = 0, uint32_t src_front = 0,
+                uint32_t src_right = 0, uint32_t src_bottom = 0, uint32_t src_back = 0);
+            static CopyTextureRegionInfo DownloadInfo(uint32_t src_layer = 0, uint32_t src_subresource = 0,
+                uint64_t buffer_offset = 0,
+                uint32_t src_left = 0, uint32_t src_top = 0, uint32_t src_front = 0,
+                uint32_t src_right = 0, uint32_t src_bottom = 0, uint32_t src_back = 0);
+        };
+
+        using Handle = uint64_t;
+
+    private:
+        DXDevice& device_;
+        TopGRAMAllocator& ga_;
+        FenceSet& fences_;
+        RenderContext& rctx_;
+        WorkerGroup& wg_;
+        TLSFRAMAllocator<HeapAllocator> tlsf_ram_alloc_;
+        LockedBufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>> buf_alloc_;
+        uint64_t initial_list_size_;
+        uint64_t max_list_size_;
+        uint64_t upload_ringbuffer_size_;
+        uint64_t download_ringbuffer_size_;
+
+        struct UploadTask {
+            Handle handle {};
+            FixedByteBuffer src;
+            VirtualResourceHandle dst;
+            std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info;
+
+            UploadTask(Handle handle, FixedByteBuffer&& src, VirtualResourceHandle dst, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info);
+            UploadTask(const UploadTask&) = delete;
+            UploadTask(UploadTask&& other) noexcept;
+            NO_COPY_MOVE_ASSIGNOP(UploadTask);
+        };
+
+        struct CopyTask {
+            Handle handle {};
+            VirtualResourceHandle src;
+            VirtualResourceHandle dst;
+            std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info;
+
+            CopyTask(Handle handle, VirtualResourceHandle src, VirtualResourceHandle dst, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info);
+            CopyTask(const CopyTask&) = delete;
+            CopyTask(CopyTask&& other) noexcept;
+            NO_COPY_MOVE_ASSIGNOP(CopyTask);
+        };
+
+        struct DownloadTask {
+            VirtualResourceHandle src;
+            std::promise<FixedByteBuffer> promise;
+            std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info;
+
+            DownloadTask(VirtualResourceHandle src, std::promise<FixedByteBuffer>&& promise, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info);
+            DownloadTask(const DownloadTask&) = delete;
+            DownloadTask(DownloadTask&& other) noexcept;
+            NO_COPY_MOVE_ASSIGNOP(DownloadTask);
+        };
+
+        struct TaskStatus {
+            bool submitted { false };
+            uint64_t fence_value { 0 };
+        };
+
+        std::mutex mtx_;
+        std::vector<UploadTask> upload_tasks_;
+        std::vector<CopyTask> copy_tasks_;
+        std::vector<DownloadTask> download_tasks_;
+
+        std::mutex status_mtx_;
+        std::condition_variable status_cv_;
+        uint64_t next_handle_ { 1 };
+        std::unordered_map<Handle, TaskStatus> task_status_;
+
+        struct RingBuffer {
+            TopGRAMAllocator& gram_alloc_;
+            VirtualRingBufferAllocator upload_vra_;
+            VirtualRingBufferAllocator download_vra_;
+            uint64_t upload_capacity_;
+            uint64_t download_capacity_;
+            ID3D12Heap* upload_heap_ {};
+            ID3D12Heap* download_heap_ {};
+            ID3D12Resource* upload_buf_ {};
+            ID3D12Resource* download_buf_ {};
+            uint8_t* upload_mapping_ {};
+            uint8_t* download_mapping_ {};
+            std::unique_ptr<VirtualResource> upload_vres_;
+            std::unique_ptr<VirtualResource> download_vres_;
+        public:
+            using AllocInfo = VirtualRingBufferAllocator::AllocInfo;
+
+            RingBuffer(TopGRAMAllocator& ga, uint64_t upload_capacity, uint64_t download_capacity);
+            RingBuffer(const RingBuffer&) = delete;
+            RingBuffer(RingBuffer&& other) noexcept;
+            NO_COPY_MOVE_ASSIGNOP(RingBuffer);
+
+            std::optional<AllocInfo> TryAssignUpload(uint64_t size);
+            std::optional<AllocInfo> TryAssignDownload(uint64_t size);
+            void ReleaseUpload(const AllocInfo& ai);
+            void ReleaseDownload(const AllocInfo& ai);
+            uint64_t UploadCapacity() const;
+            uint64_t UploadAvailable() const;
+            uint8_t* GetUploadMapped() const;
+            uint8_t* GetDownloadMapped() const;
+            VirtualResourceHandle GetUploadResource() const;
+            VirtualResourceHandle GetDownloadResource() const;
+            ~RingBuffer();
+        };
+
+        struct InflightUpload {
+            RingBuffer::AllocInfo alloc;
+            uint64_t fence_value;
+        };
+
+        struct InflightDownload {
+            RingBuffer::AllocInfo alloc;
+            std::promise<FixedByteBuffer> promise;
+            uint64_t fence_value { 0 };
+            bool is_texture { false };
+            uint64_t byte_size { 0 };
+            UINT num_rows { 0 };
+            UINT64 row_size_bytes { 0 };
+            UINT row_pitch { 0 };
+        };
+
+        struct CopyWorker {
+            DMACopyEngine& self_;
+            ComPtr<ID3D12CommandQueue> copy_queue_;
+            RingBuffer ring_buffer_;
+            InflightListQueue<ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_COPY, false> inflight_lists_;
+
+            explicit CopyWorker(DMACopyEngine* self);
+            CopyWorker(const CopyWorker&) = delete;
+            CopyWorker(CopyWorker&& other) noexcept;
+            NO_COPY_MOVE_ASSIGNOP(CopyWorker);
+
+            void ReclaimCompleted();
+            void Flush();
+            void Dispatch();
+        private:
+            std::deque<InflightUpload> inflight_uploads_;
+            std::deque<InflightDownload> inflight_downloads_;
+            std::deque<UploadTask> local_upload_;
+            std::vector<CopyTask> local_copy_;
+            std::deque<DownloadTask> local_download_;
+        };
+
+        WorkerGroup::DispatchableHandle<CopyWorker> worker_handle_;
+        Handle AllocTaskHandle();
+
+    public:
+        DMACopyEngine(DXDevice& device, TopGRAMAllocator& ga, FenceSet& fences, RenderContext& rctx,
+            WorkerGroup& wg, uint64_t tlsf_alloc_size,
+            uint64_t initial_list_size, uint64_t max_list_size,
+            uint64_t upload_ringbuffer_size, uint64_t download_ringbuffer_size);
+        NO_COPY_MOVE(DMACopyEngine);
+
+        BufferAllocator& GetBufferAllocator() noexcept;
+
+        Handle UploadBuffer(FixedByteBuffer&& src, VirtualResourceHandle dst, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::UploadInfo());
+        Handle UploadTexture(FixedByteBuffer&& src, VirtualResourceHandle dst, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::UploadInfo());
+        Handle CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::CopyInfo());
+        Handle CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::CopyInfo());
+        std::future<FixedByteBuffer> DownloadBuffer(VirtualResourceHandle src, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::DownloadInfo());
+        std::future<FixedByteBuffer> DownloadTexture(VirtualResourceHandle src, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::DownloadInfo());
+        bool IsCompleted(Handle h);
+        void Sync(Handle h);
+        void Flush();
+        uint64_t GetUploadRingBufferCapacity() const noexcept;
+        ~DMACopyEngine();
+    };
 }

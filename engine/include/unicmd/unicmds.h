@@ -13,6 +13,7 @@
 #include "../types.h"
 #include "../render/context.h"
 #include "../render/resource.h"
+#include "../render/descriptor.h"
 
 namespace Prism {
     template<uint16_t Prefix>
@@ -130,18 +131,42 @@ namespace Prism {
         uint64_t src_offset {};
         uint64_t dst_offset {};
         uint64_t size {};
-        uint64_t copy_mask {};
+        uint32_t src_layer {};
+        uint32_t dst_layer {};
     };
 
     struct UniTextureCopyRegion {
         VirtualResourceHandle src {};
         VirtualResourceHandle dst {};
-        uint32_t src_subresource {}, dst_subresource {};
-        uint32_t src_x {}, src_y {}, src_z {};
-        uint32_t dst_x {}, dst_y {}, dst_z {};
-        uint32_t width {}, height {}, depth {};
         uint64_t buffer_offset {};
-        uint64_t copy_mask {};
+        uint32_t src_subresource {};
+        uint32_t dst_subresource {};
+        uint32_t src_left {};
+        uint32_t src_top {};
+        uint32_t src_front {};
+        uint32_t src_right {};
+        uint32_t src_bottom {};
+        uint32_t src_back {};
+        uint32_t dst_x {};
+        uint32_t dst_y {};
+        uint32_t dst_z {};
+        uint32_t src_layer {};
+        uint32_t dst_layer {};
+
+        bool HasSrcBox() const noexcept {
+            return src_right != 0 || src_bottom != 0 || src_back != 0;
+        }
+
+        D3D12_BOX ToSrcBox() const noexcept {
+            return D3D12_BOX {
+                .left = src_left,
+                .top = src_top,
+                .front = src_front,
+                .right = src_right,
+                .bottom = src_bottom,
+                .back = src_back
+            };
+        }
     };
 
 
@@ -624,11 +649,7 @@ namespace Prism {
                         sync_layer(r, 0);
                     } else {
                         auto it = list_.ref_layer_masks_.find(h);
-                        const uint64_t raw = it != list_.ref_layer_masks_.end() ? it->second : 0;
-                        uint64_t mask = raw & ~CommandListType::COPY_MASK_CURRENT_BIT;
-                        if (raw == 0 || (raw & CommandListType::COPY_MASK_CURRENT_BIT) != 0) {
-                            mask |= (1ull << list_.GetBufferIndex());
-                        }
+                        const uint64_t mask = it != list_.ref_layer_masks_.end() ? it->second : (1ull << list_.GetBufferIndex());
                         const uint64_t valid_bits = layers >= 64 ? ~0ull : ((1ull << layers) - 1);
                         ApplyCopyMask(mask & valid_bits, [&](uint64_t layer) { sync_layer(r, layer); });
                     }

@@ -113,6 +113,59 @@ namespace Prism {
     }
 
 
+    inline uint64_t GetResourceSubOffset(VirtualResourceHandle h) noexcept {
+        if (h != nullptr && h->lifetime_type == ResourceLifetimeType::TRANSIENT && !IsRemoteMemory(h->mem_type)) {
+            return static_cast<const TransientResource*>(h)->offset;
+        }
+        return 0;
+    }
+
+    inline void TranslateCopyBufferD3D12(ID3D12GraphicsCommandList* list, const UniBufferCopyRegion& r, ID3D12Resource* src_res, ID3D12Resource* dst_res) {
+        const uint64_t src_off = GetResourceSubOffset(r.src) + r.src_offset;
+        const uint64_t dst_off = GetResourceSubOffset(r.dst) + r.dst_offset;
+        const uint64_t copy_size = r.size ? r.size : (r.src->desc.Width - r.src_offset);
+        list->CopyBufferRegion(dst_res, dst_off, src_res, src_off, copy_size);
+    }
+
+    inline void TranslateCopyTextureD3D12(ID3D12GraphicsCommandList* list, DXDevice& device, const UniTextureCopyRegion& r, ID3D12Resource* src_res, ID3D12Resource* dst_res) {
+        const bool src_is_buf = r.src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        const bool dst_is_buf = r.dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        D3D12_TEXTURE_COPY_LOCATION src_loc {};
+        D3D12_TEXTURE_COPY_LOCATION dst_loc {};
+        if (src_is_buf != dst_is_buf) {
+            const auto& tex_desc = src_is_buf ? r.dst->desc : r.src->desc;
+            const uint32_t sub = src_is_buf ? r.dst_subresource : r.src_subresource;
+            const uint64_t buf_off = GetResourceSubOffset(src_is_buf ? r.src : r.dst) + r.buffer_offset;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
+            device->GetCopyableFootprints(&tex_desc, sub, 1, buf_off, &footprint, nullptr, nullptr, nullptr);
+            D3D12_TEXTURE_COPY_LOCATION buf_loc {
+                .pResource = src_is_buf ? src_res : dst_res,
+                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                .PlacedFootprint = footprint
+            };
+            D3D12_TEXTURE_COPY_LOCATION tex_loc {
+                .pResource = src_is_buf ? dst_res : src_res,
+                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                .SubresourceIndex = sub
+            };
+            src_loc = src_is_buf ? buf_loc : tex_loc;
+            dst_loc = src_is_buf ? tex_loc : buf_loc;
+        } else {
+            src_loc = {
+                .pResource = src_res,
+                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                .SubresourceIndex = r.src_subresource
+            };
+            dst_loc = {
+                .pResource = dst_res,
+                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                .SubresourceIndex = r.dst_subresource
+            };
+        }
+        D3D12_BOX src_box = r.ToSrcBox();
+        list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, r.HasSrcBox() ? &src_box : nullptr);
+    }
+
     template<typename UniCommandListType>
     struct UniCommandListTrait {
         static_assert(!sizeof(UniCommandListType*), "Illegal UniCommandListType");

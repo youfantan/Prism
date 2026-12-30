@@ -1,7 +1,5 @@
 #pragma once
 
-#include <array>
-
 #include "base.h"
 #include "utils.h"
 
@@ -16,6 +14,12 @@ namespace Prism {
 
     struct VirtualResource;
     using VirtualResourceHandle = VirtualResource*;
+    struct PersistResource;
+    using PersistResourceHandle = PersistResource*;
+    struct TransientResource;
+    using TransientResourceHandle = TransientResource*;
+    struct ResidentResource;
+    using ResidentResourceHandle = ResidentResource*;
 
     enum class UniResourceStates : uint32_t {
         UNDEFINED = 0,
@@ -58,7 +62,14 @@ namespace Prism {
     constexpr UniResourceStates& operator|=(UniResourceStates& a, UniResourceStates b) noexcept { return a = a | b; }
     constexpr bool HasAnyState(UniResourceStates s, UniResourceStates mask) noexcept { return (static_cast<uint32_t>(s) & static_cast<uint32_t>(mask)) != 0; }
 
-    class ResourceManager;
+    class PersistResourceManager;
+    class TransientResourceManager;
+    class ResidentResourceManager;
+
+    class GraphicsEngine;
+    class DMACopyEngine;
+    class FileSource;
+    class StreamingAssetsManager;
 
     struct UploadRingBuffer;
     enum class ResidencyState : uint8_t;
@@ -70,9 +81,9 @@ namespace Prism {
 
     template<D3D12_DESCRIPTOR_HEAP_TYPE Type>
     requires (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
-    class DescriptorsHeap;
-    using RTVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_RTV>;
-    using DSVHeap = DescriptorsHeap<D3D12_DESCRIPTOR_HEAP_TYPE_DSV>;
+    class DescriptorHeap;
+    using RTVHeap = DescriptorHeap<D3D12_DESCRIPTOR_HEAP_TYPE_RTV>;
+    using DSVHeap = DescriptorHeap<D3D12_DESCRIPTOR_HEAP_TYPE_DSV>;
 
     class BindlessHeap;
 

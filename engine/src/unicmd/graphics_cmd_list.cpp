@@ -11,14 +11,16 @@ namespace Prism {
         scope.cmd_idx_begin = cmd_idx_;
         scope.cmd_idx_end = cmd_idx_;
         for (const auto& c : color_attachments) {
-            if (c.heap == nullptr || c.handle.res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid color attachment");
-            ref_handles_.insert(c.handle.res);
-            scope.barriers[c.handle.res].push_back(UniResourceStates::RENDER_TARGET);
+            auto* res = c.heap != nullptr ? c.heap->GetResourceHandle(c.handle) : nullptr;
+            if (res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid color attachment");
+            ref_handles_.insert(res);
+            scope.barriers[res].push_back(UniResourceStates::RENDER_TARGET);
         }
         if (depth_stencil != nullptr) {
-            if (depth_stencil->heap == nullptr || depth_stencil->handle.res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid depth stencil attachment");
-            ref_handles_.insert(depth_stencil->handle.res);
-            scope.barriers[depth_stencil->handle.res].push_back(depth_stencil->states);
+            auto* ds_res = depth_stencil->heap != nullptr ? depth_stencil->heap->GetResourceHandle(depth_stencil->handle) : nullptr;
+            if (ds_res == nullptr) LFATAL("Illegal UniGraphicsCommandList::BeginRenderPass: invalid depth stencil attachment");
+            ref_handles_.insert(ds_res);
+            scope.barriers[ds_res].push_back(depth_stencil->states);
         }
         UniGraphicsCommandBeginRenderPass cmd {
             .color_attachment_count = static_cast<uint32_t>(color_attachments.size()),

@@ -24,7 +24,7 @@ struct GBuffer {
     using GBufferTargetDeps = GraphicsPipelineTargetDependencies<
         DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>,
         RenderTargetBinding<
-            DXGI_FORMAT_R8G8B8A8_UNORM, // RGB = Albedo, A = AO
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, // RGB = Albedo, A = AO
             DXGI_FORMAT_R16G16B16A16_FLOAT, // RGB = Normal, A = Roughness
             DXGI_FORMAT_R16G16B16A16_FLOAT // RGB = Emissive, A = Metallic
         >
@@ -161,7 +161,8 @@ class Demo : public PrismEngine {
     FreeCamera camera_;
     PerformanceMonitor perf_monitor_;
     RTVHeap::Handle backbuffer_rtv_ {};
-    ResidencyAssetsHandle<PrismModelResidencyAssets> showcase_pm_handle_;
+    std::optional<PrismModel> showcase_pm_;
+    std::vector<BindlessHeap::Handle> showcase_tex_slots_;
     GraphicsPSOHandle shadow_pso_ { nullptr };
     GraphicsPSOHandle gbuffer_pso_ { nullptr };
     GraphicsPSOHandle lighting_pso_ { nullptr };
@@ -200,9 +201,11 @@ public:
             .max_display_nits = 1000.0f
         };
 
-        backbuffer_rtv_ = GetRTVHeap().BindHandle(GetRenderGraph().ImportBackBuffer());
+        backbuffer_rtv_ = GetRTVHeap().BindPersistResource(GetRenderGraph().GetBackBuffer());
 
-        showcase_pm_handle_ = GetResidencyManager().Register<PrismModelResidencyAssets>(GetPrismModelLoader().LoadModel(FindAssets("BistroExterior.pm")));
+        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroExterior.pm")));
+        showcase_tex_slots_.reserve(showcase_pm_->textures.size());
+        for (const auto& tex : showcase_pm_->textures) showcase_tex_slots_.push_back(tex.bindless_slot);
 
         auto shadow_vs_buf = LoadShaderBytecode("shadow_vs.cso");
         shadow_pso_ = GetGraphicsPipelineManager().CreatePipeline<ShadowMap::ShadowPipelineBindings>("ShadowMap", [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
@@ -385,11 +388,15 @@ public:
         auto cam_cb = rg.AllocateConstantBuffer<FreeCamera::CameraInfo>();
         *cam_cb = camera_.BuildCameraInfo();
 
-        auto showcase_pm_opt = GetResidencyManager().Acquire(showcase_pm_handle_);
+        auto& streaming = GetStreamingAssetsManager();
+        const uint64_t frame_id = GetRenderContext().GetTotalFrames();
+        showcase_pm_->AcquireGeometry(streaming, 100.0f, frame_id);
+        showcase_pm_->AcquireAllTextures(streaming, 10.0f, frame_id);
+        const bool pm_ready = showcase_pm_->IsGeometryReady(streaming);
         const auto& params = GetBootParams();
-        auto gbuffer_ds = rg.AllocateTransientResource("GBuffer/DepthStencilBuffer",
-            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
-            ResourceMemoryType::REMOTE, 1, UniResourceStates::DEPTH_WRITE,
+        auto gbuffer_ds = rg.AllocateTransientRemote("GBuffer/DepthStencilBuffer",
+            ResourceDescHelper::Texture2D(params.width, params.height, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+            UniResourceStates::DEPTH_WRITE,
             D3D12_CLEAR_VALUE {
                 .Format = DXGI_FORMAT_D32_FLOAT,
                 .DepthStencil = {
@@ -398,42 +405,42 @@ public:
                 }
             }
         );
-        auto gbuffer_rt_albedo_ao = rg.AllocateTransientResource("GBuffer/RenderTarget_Albedo_AO",
-            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+        auto gbuffer_rt_albedo_ao = rg.AllocateTransientRemote("GBuffer/RenderTarget_Albedo_AO",
+            ResourceDescHelper::Texture2D(params.width, params.height, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            UniResourceStates::RENDER_TARGET,
             D3D12_CLEAR_VALUE {
-                .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                .Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
             }
         );
 
-        auto gbuffer_rt_normal_roughness = rg.AllocateTransientResource("GBuffer/RenderTarget_Normal_Roughness",
-            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
-            D3D12_CLEAR_VALUE {
-                .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-                .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
-            }
-        );
-
-        auto gbuffer_rt_emissive_metallic = rg.AllocateTransientResource("GBuffer/RenderTarget_Emissive_Metallic",
-            ResourceManager::Texture2DDesc(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+        auto gbuffer_rt_normal_roughness = rg.AllocateTransientRemote("GBuffer/RenderTarget_Normal_Roughness",
+            ResourceDescHelper::Texture2D(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            UniResourceStates::RENDER_TARGET,
             D3D12_CLEAR_VALUE {
                 .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
                 .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
             }
         );
 
-        auto gbuffer_depth_dsv = rg.BindTransientResource<DSVHeap>(gbuffer_ds);
-        auto gbuffer_rtv_albedo_ao = rg.BindTransientResource<RTVHeap>(gbuffer_rt_albedo_ao);
-        auto gbuffer_rtv_normal_roughness = rg.BindTransientResource<RTVHeap>(gbuffer_rt_normal_roughness);
-        auto gbuffer_rtv_emissive_metallic = rg.BindTransientResource<RTVHeap>(gbuffer_rt_emissive_metallic);
+        auto gbuffer_rt_emissive_metallic = rg.AllocateTransientRemote("GBuffer/RenderTarget_Emissive_Metallic",
+            ResourceDescHelper::Texture2D(params.width, params.height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            UniResourceStates::RENDER_TARGET,
+            D3D12_CLEAR_VALUE {
+                .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
+            }
+        );
 
-        auto gbuffer_srv_albedo_ao = rg.BindTransientResource<BindlessHeap>(gbuffer_rt_albedo_ao);
-        auto gbuffer_srv_normal_roughness = rg.BindTransientResource<BindlessHeap>(gbuffer_rt_normal_roughness);
-        auto gbuffer_srv_emissive_metallic = rg.BindTransientResource<BindlessHeap>(gbuffer_rt_emissive_metallic);
-        auto gbuffer_srv_depth = rg.BindTransientResource<BindlessHeap>(gbuffer_ds);
+        auto gbuffer_depth_dsv = rg.BindTransientDSV(gbuffer_ds);
+        auto gbuffer_rtv_albedo_ao = rg.BindTransientRTV(gbuffer_rt_albedo_ao);
+        auto gbuffer_rtv_normal_roughness = rg.BindTransientRTV(gbuffer_rt_normal_roughness);
+        auto gbuffer_rtv_emissive_metallic = rg.BindTransientRTV(gbuffer_rt_emissive_metallic);
+
+        auto gbuffer_srv_albedo_ao = rg.BindTransientSRV(gbuffer_rt_albedo_ao);
+        auto gbuffer_srv_normal_roughness = rg.BindTransientSRV(gbuffer_rt_normal_roughness);
+        auto gbuffer_srv_emissive_metallic = rg.BindTransientSRV(gbuffer_rt_emissive_metallic);
+        auto gbuffer_srv_depth = rg.BindTransientSRV(gbuffer_ds);
 
         std::vector<BindlessHeap::Handle> gbuffer_srv_handles {
             gbuffer_srv_albedo_ao,
@@ -449,20 +456,26 @@ public:
         std::vector<DirectionalShadowTask> dir_shadow_tasks;
 
         constexpr float kSceneCenter[3] { 0.0f, 1.5f, 0.0f };
-        const std::vector<uint64_t> lights_uid = showcase_pm_opt.has_value()
-            ? showcase_pm_opt.value()->GetDrawableLightIds()
-            : std::vector<uint64_t> {};
-        const uint32_t light_count = static_cast<uint32_t>(lights_uid.size());
-        auto light_descs = rg.AllocateUploadArray<LightDesc>(std::max<uint32_t>(1u, light_count));
-        if (showcase_pm_opt.has_value()) {
+        const uint32_t light_count = pm_ready ? static_cast<uint32_t>(showcase_pm_->lights.size()) : 0u;
+        auto light_descs = rg.AllocateConstantBufferArray<LightDesc>(std::max<uint32_t>(1u, light_count));
+        if (pm_ready) {
             using LightType = PrismModelSerialize::PrismModelLightDesc::Type;
-            auto* pm = *showcase_pm_opt;
-            for (const auto [i, uid] : JointForEach(lights_uid)) {
-                light_descs[i] = pm->GetDrawableLightDescOfInstance(uid);
-                if (light_descs[i].type == static_cast<uint32_t>(LightType::DIRECTIONAL_CAST)) {
-                    auto shadow_map = rg.AllocateTransientResource(std::format("ShadowMap/Directional #{}", i),
-                        ResourceManager::Texture2DDesc(ShadowMap::kResolution, ShadowMap::kResolution, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
-                        ResourceMemoryType::REMOTE, 1, UniResourceStates::DEPTH_WRITE,
+            for (const auto [i, src_light] : JointForEach(showcase_pm_->lights)) {
+                light_descs[i] = LightDesc {
+                    .color = { src_light.color[0], src_light.color[1], src_light.color[2] },
+                    .intensity = src_light.intensity,
+                    .direction = { src_light.direction[0], src_light.direction[1], src_light.direction[2] },
+                    .bindless_shadow_map_index = kInvalidU32,
+                    .position = { src_light.position[0], src_light.position[1], src_light.position[2] },
+                    .range = src_light.range,
+                    .inner_cone_angle = src_light.inner_cone_angle,
+                    .outer_cone_angle = src_light.outer_cone_angle,
+                    .type = static_cast<uint32_t>(src_light.type)
+                };
+                if (src_light.type == LightType::DIRECTIONAL_CAST) {
+                    auto shadow_map = rg.AllocateTransientRemote(std::format("ShadowMap/Directional #{}", i),
+                        ResourceDescHelper::Texture2D(ShadowMap::kResolution, ShadowMap::kResolution, DXGI_FORMAT_R32_TYPELESS, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                        UniResourceStates::DEPTH_WRITE,
                         D3D12_CLEAR_VALUE {
                             .Format = DXGI_FORMAT_D32_FLOAT,
                             .DepthStencil = {
@@ -471,8 +484,8 @@ public:
                             }
                         }
                     );
-                    auto shadow_map_dsv = rg.BindTransientResource<DSVHeap>(shadow_map);
-                    auto shadow_map_srv = rg.BindTransientResource<BindlessHeap>(shadow_map);
+                    auto shadow_map_dsv = rg.BindTransientDSV(shadow_map);
+                    auto shadow_map_srv = rg.BindTransientSRV(shadow_map);
                     gbuffer_srv_handles.push_back(shadow_map_srv);
                     dir_shadow_tasks.push_back({ .light_index = static_cast<uint32_t>(i), .dsv = shadow_map_dsv });
 
@@ -481,8 +494,6 @@ public:
                     light_descs[i].shadow_bias = 0.0005f;
                     light_descs[i].shadow_normal_bias = 0.04f;
                     light_descs[i].shadow_texel_size = 1.0f / static_cast<float>(ShadowMap::kResolution);
-                } else {
-                    light_descs[i].bindless_shadow_map_index = kInvalidU32;
                 }
             }
         }
@@ -501,20 +512,20 @@ public:
                     DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&GetDSVHeap(), task.dsv, UniLoadOp::CLEAR, UniStoreOp::STORE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE, 1.0f),
                     RenderTargetBinding<> {}
                 ),
-                [this, showcase_pm_opt, light_descs, light_index = task.light_index](GraphicsPassRecorder<ShadowMap::ShadowTargetDeps>& rec) {
+                [this, pm_ready, light_descs, light_index = task.light_index](GraphicsPassRecorder<ShadowMap::ShadowTargetDeps>& rec) {
                     rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(ShadowMap::kResolution), .height = static_cast<float>(ShadowMap::kResolution) } });
                     rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(ShadowMap::kResolution), .bottom = static_cast<int32_t>(ShadowMap::kResolution) } });
                     rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
 
-                    if (!showcase_pm_opt.has_value()) return;
-                    auto* pm = *showcase_pm_opt;
+                    if (!pm_ready) return;
+                    const auto& pm = *showcase_pm_;
 
                     ShadowMap::ShadowPipelineBindings bindings(
-                        ShadowMap::ShadowIADeps(IndexBufferBinding<DXGI_FORMAT_R32_UINT>(pm->index_buffer_ssbo)),
+                        ShadowMap::ShadowIADeps(IndexBufferBinding<DXGI_FORMAT_R32_UINT>(pm.index_buffer.resource)),
                         ShadowMap::ShadowResourceDeps(
-                            ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm->vertex_buffer_ssbo),
-                            ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm->primitive_desc_ssbo),
-                            ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm->motion_desc_ssbo),
+                            ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.vertex_buffer.resource),
+                            ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.primitive_buffer.resource),
+                            ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.motion_buffer.resource),
                             ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_VERTEX>(light_descs.GetResource(), light_descs.GetOffset()),
                             ShadowMap::DrawConstsBinding {},
                             ShadowMap::ShadowConstsBinding(light_index)
@@ -522,11 +533,11 @@ public:
                     );
                     rec.BindPSO(shadow_pso_, bindings);
 
-                    for (auto obj_uid : pm->GetDrawableInstanceIds()) {
-                        auto drawable = pm->GetDrawableInfoOfInstance(obj_uid);
-                        for (const auto& draw_info : drawable) {
-                            rec->BindPushConstants(ShadowMap::kDrawConstsRPI, draw_info.dc);
-                            rec->DrawIndexed(draw_info.indices_count, 1, draw_info.indices_offset, 0, 0);
+                    for (const auto& inst : pm.instances) {
+                        for (const auto& prim : inst.primitives) {
+                            DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
+                            rec->BindPushConstants(ShadowMap::kDrawConstsRPI, dc);
+                            rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
                         }
                     }
                 }
@@ -536,37 +547,37 @@ public:
         rg.AddGraphicsPass(
             GBuffer::GBufferTargetDeps(
                 DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&GetDSVHeap(), gbuffer_depth_dsv, UniLoadOp::CLEAR, UniStoreOp::STORE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE, 1.0f),
-                RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT>(
+                RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT>(
                     &GetRTVHeap(), std::array { gbuffer_rtv_albedo_ao, gbuffer_rtv_normal_roughness, gbuffer_rtv_emissive_metallic }, UniLoadOp::CLEAR, UniStoreOp::STORE, std::array { 0.0f, 0.0f, 0.0f, 0.0f }
                 )
             ),
-            [this, showcase_pm_opt, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<GBuffer::GBufferTargetDeps>& rec) {
+            [this, pm_ready, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<GBuffer::GBufferTargetDeps>& rec) {
                 rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
                 rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(width), .bottom = static_cast<int32_t>(height) } });
                 rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
 
-                if (!showcase_pm_opt.has_value()) return;
-                auto* pm = *showcase_pm_opt;
+                if (!pm_ready) return;
+                const auto& pm = *showcase_pm_;
 
                 GBuffer::GBufferPipelineBindings bindings(
-                    GBuffer::GBufferIADeps(IndexBufferBinding<DXGI_FORMAT_R32_UINT>(pm->index_buffer_ssbo)),
+                    GBuffer::GBufferIADeps(IndexBufferBinding<DXGI_FORMAT_R32_UINT>(pm.index_buffer.resource)),
                     GBuffer::GBufferResourceDeps(
-                        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), pm->bindless_handles),
-                        ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>(pm->vertex_buffer_ssbo),
-                        ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>(pm->primitive_desc_ssbo),
-                        ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_ALL>(pm->material_desc_ssbo),
-                        ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_ALL>(pm->motion_desc_ssbo),
+                        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), showcase_tex_slots_),
+                        ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_ALL>(pm.vertex_buffer.resource),
+                        ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>(pm.primitive_buffer.resource),
+                        ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_ALL>(pm.material_buffer.resource),
+                        ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_ALL>(pm.motion_buffer.resource),
                         GBuffer::DrawConstsBinding {},
                         GBuffer::CameraCBBinding(cam_cb.GetResource(), cam_cb.GetOffset())
                     )
                 );
                 rec.BindPSO(gbuffer_pso_, bindings);
 
-                for (auto obj_uid : pm->GetDrawableInstanceIds()) {
-                    auto drawable = pm->GetDrawableInfoOfInstance(obj_uid);
-                    for (const auto& draw_info : drawable) {
-                        rec->BindPushConstants(GBuffer::kDrawConstsRPI, draw_info.dc);
-                        rec->DrawIndexed(draw_info.indices_count, 1, draw_info.indices_offset, 0, 0);
+                for (const auto& inst : pm.instances) {
+                    for (const auto& prim : inst.primitives) {
+                        DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
+                        rec->BindPushConstants(GBuffer::kDrawConstsRPI, dc);
+                        rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
                     }
                 }
             }
@@ -578,16 +589,16 @@ public:
             .emissive_metal_tex_offset = GetBindlessHeap().GetDescriptorIndex(gbuffer_srv_emissive_metallic),
             .depth_stencil_tex_offset = GetBindlessHeap().GetDescriptorIndex(gbuffer_srv_depth)
         };
-        auto hdr_rt = rg.AllocateTransientResource("RenderTargetHDR",
-            ResourceManager::Texture2DDesc(GetBootParams().width, GetBootParams().height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-            ResourceMemoryType::REMOTE, 1, UniResourceStates::RENDER_TARGET,
+        auto hdr_rt = rg.AllocateTransientRemote("RenderTargetHDR",
+            ResourceDescHelper::Texture2D(GetBootParams().width, GetBootParams().height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            UniResourceStates::RENDER_TARGET,
             D3D12_CLEAR_VALUE {
                 .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
                 .Color = { 0.0f, 0.0f, 0.0f, 0.0f }
             }
         );
-        auto hdr_rtv = rg.BindTransientResource<RTVHeap>(hdr_rt);
-        auto hdr_srv = rg.BindTransientResource<BindlessHeap>(hdr_rt);
+        auto hdr_rtv = rg.BindTransientRTV(hdr_rt);
+        auto hdr_srv = rg.BindTransientSRV(hdr_rt);
         tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(hdr_srv);
 
         rg.AddGraphicsPass(
@@ -689,28 +700,29 @@ int main() {
         .fps_limit = 0,
         .allow_vsync = false,
         .full_screen = WindowMode::WINDOWED,
-        .parallel_threads_count = 1,
+        .parallel_threads_count = 2,
         .graphics_queue_lists = 32,
         .copy_queue_lists = 32,
-        .bindless_persist_srv_slots = 1024,
-        .bindless_persist_uav_slots = 64,
-        .per_frame_bindless_transient_srv_slots = 16,
-        .per_frame_bindless_transient_uav_slots = 16,
-        .rtv_heap_slots = 64,
-        .per_frame_rtv_transient_slots = 16,
-        .dsv_heap_slots = 32,
-        .per_frame_dsv_transient_slots = 8,
-        .resources_slots_hint = 1024,
-        .main_tlsf_alloc_size = 512 * 1024 * 1024,
-        .residency_tlsf_alloc_size = 2048ull * 1024 * 1024,
-        .upload_ringbuffer_size = 2048ull * 1024 * 1024,
-        .residency_buffer_limit = 256 * 1024 * 1024,
-        .residency_texture_limit = 2048ull * 1024 * 1024,
-        .per_frame_constant_buffer_size = 4 * 1024 * 1024,
-        .per_frame_transient_size = 128 * 1024 * 1024,
-        .persist_buffer_size = 64 * 1024 * 1024,
-        .persist_texture_size = 256 * 1024 * 1024,
-        .readback_buffer_size = 32 * 1024 * 1024,
+        .rtv_persist_slots_ = 64,
+        .rtv_transient_slots_per_frame_ = 16,
+        .dsv_persist_slots_ = 32,
+        .dsv_transient_slots_per_frame_ = 8,
+        .bindless_srv_persist_slots_ = 1024,
+        .bindless_srv_transient_slots_per_frame_ = 16,
+        .bindless_uav_persist_slots_ = 64,
+        .bindless_uav_transient_slots_per_frame_ = 16,
+        .persist_resources_slots_hint = 256,
+        .transient_resources_slots_hint = 512,
+        .resident_resources_slots_hint = 2048,
+        .main_tlsf_alloc_size = 512ull * 1024 * 1024,
+        .dma_tlsf_alloc_size = 512ull * 1024 * 1024,
+        .dma_upload_ringbuffer_size = 1024ull * 1024 * 1024,
+        .dma_download_ringbuffer_size = 256ull * 1024 * 1024,
+        .persist_resource_size = 256ull * 1024 * 1024,
+        .resident_resource_size = 2048ull * 1024 * 1024,
+        .transient_remote_size_per_frame = 128ull * 1024 * 1024,
+        .transient_upload_size_per_frame = 8ull * 1024 * 1024,
+        .transient_readback_size_per_frame = 8ull * 1024 * 1024,
     };
     Demo demo(params);
     demo.Start();

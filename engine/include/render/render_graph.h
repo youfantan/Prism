@@ -1,18 +1,19 @@
 #pragma once
-#include <bit>
+
 #include <cstdint>
-#include <d3d12.h>
+#include <deque>
 #include <optional>
-#include <unordered_map>
+#include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
-#include "queue.h"
 #include "compute_pipeline.h"
+#include "descriptor.h"
 #include "graphics_pipeline.h"
+#include "queue.h"
 #include "resource.h"
 #include "../unicmd/compute_cmd_list.h"
-#include "../unicmd/copy_cmd_list.h"
 #include "../unicmd/graphics_cmd_list.h"
 
 namespace Prism {
@@ -20,25 +21,6 @@ namespace Prism {
 
     using GraphicsPassInstance = MoveOnlyFunction<void(UniGraphicsCommandList&)>;
     using ComputePassInstance = MoveOnlyFunction<void(UniComputeCommandList&)>;
-    using CopyPassInstance = MoveOnlyFunction<void(UniCopyCommandList&)>;
-    using PreExecuteInstance = MoveOnlyFunction<void()>;
-
-    template<typename Instance>
-    struct PassInstanceTrait {
-
-    };
-
-    template<> struct PassInstanceTrait<GraphicsPassInstance> {
-        using CommandListType = UniGraphicsCommandList;
-    };
-
-    template<> struct PassInstanceTrait<ComputePassInstance> {
-        using CommandListType = UniComputeCommandList;
-    };
-
-    template<> struct PassInstanceTrait<CopyPassInstance> {
-        using CommandListType = UniCopyCommandList;
-    };
 
     template<typename TargetDependencies>
     struct GraphicsPassRecorder {
@@ -54,7 +36,7 @@ namespace Prism {
             h_pso->PrefillCommands(cmd_, pso_bindings);
         }
 
-        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource = 0, uint32_t dst_subresource = 0);
         void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
     private:
         UniGraphicsCommandList& cmd_;
@@ -72,54 +54,39 @@ namespace Prism {
             h_pso->PrefillCommands(cmd_, pso_bindings);
         }
 
-        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource = 0, uint32_t dst_subresource = 0);
         void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
     private:
         UniComputeCommandList& cmd_;
         RenderGraph& graph_;
     };
 
-    struct CopyPassRecorder {
-        CopyPassRecorder(UniCopyCommandList& cmd, RenderGraph& graph) : cmd_(cmd), graph_(graph) {}
-        NO_COPY_MOVE(CopyPassRecorder);
-
-        UniCopyCommandList* operator->() const { return &cmd_; }
-
-        void UploadBuffer(std::vector<FixedByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask);
-        void UploadTexture(std::vector<FixedByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource = 0, uint64_t dst_subresource = 0);
-    private:
-        UniCopyCommandList& cmd_;
-        RenderGraph& graph_;
-    };
-
     template<typename T>
     requires std::is_trivially_copyable_v<T>
     class StructuredConstantBufferView {
-        VirtualResourceHandle vrh_;
-        uint64_t offset_;
+        TransientResourceHandle handle_;
         T* mapped_;
     public:
-        explicit StructuredConstantBufferView(const ConstantResourceMap::Allocation& alloc)
-            : vrh_(alloc.resource), offset_(alloc.offset), mapped_(static_cast<T*>(alloc.ptr)) {}
+        explicit StructuredConstantBufferView(TransientResourceHandle h)
+            : handle_(h), mapped_(static_cast<T*>(h->GetMapped(0))) {}
 
         T* operator->() { return mapped_; }
         const T* operator->() const { return mapped_; }
         T& operator*() { return *mapped_; }
         const T& operator*() const { return *mapped_; }
-        VirtualResourceHandle GetResource() const { return vrh_; }
-        uint64_t GetOffset() const { return offset_; }
+        TransientResourceHandle GetResource() const { return handle_; }
+        uint64_t GetOffset() const { return handle_->offset; }
     };
 
     template<typename T>
     requires std::is_trivially_copyable_v<T>
     class StructuredUploadArrayView {
-        VirtualResourceHandle vrh_;
-        uint64_t offset_;
+        TransientResourceHandle handle_;
         T* mapped_;
         uint32_t count_;
     public:
-        StructuredUploadArrayView(const ConstantResourceMap::Allocation& alloc, uint32_t count)
-            : vrh_(alloc.resource), offset_(alloc.offset), mapped_(static_cast<T*>(alloc.ptr)), count_(count) {}
+        StructuredUploadArrayView(TransientResourceHandle h, uint32_t count)
+            : handle_(h), mapped_(static_cast<T*>(h->GetMapped(0))), count_(count) {}
 
         T& operator[](uint32_t index) { return mapped_[index]; }
         const T& operator[](uint32_t index) const { return mapped_[index]; }
@@ -130,400 +97,278 @@ namespace Prism {
         T* end() { return mapped_ + count_; }
         const T* begin() const { return mapped_; }
         const T* end() const { return mapped_ + count_; }
-        VirtualResourceHandle GetResource() const { return vrh_; }
-        uint64_t GetOffset() const { return offset_; }
+        TransientResourceHandle GetResource() const { return handle_; }
+        uint64_t GetOffset() const { return handle_->offset; }
     };
 
     class RenderGraph {
-        TLSFAllocator<HeapAllocator>& tlsf_alloc_;
-        BufferAllocatorAdapter<TLSFAllocator<HeapAllocator>> buf_alloc_ { tlsf_alloc_ };
+        TLSFRAMAllocator<HeapAllocator>& tlsf_alloc_;
+        BufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>> buf_alloc_ { tlsf_alloc_ };
         RenderContext& render_ctx_;
-        ResourceManager& res_mgr_;
-        CommandQueue<UniGraphicsCommandList>& graphics_queue_;
-        CommandQueue<UniCopyCommandList>& copy_queue_;
-        VirtualResourceHandle backbuffer_handle {};
+        PersistResourceManager& persist_mgr_;
+        ResidentResourceManager& resident_mgr_;
+        GraphicsEngine& graphics_engine_;
         RTVHeap& rtv_heap_;
         DSVHeap& dsv_heap_;
         BindlessHeap& bindless_heap_;
-
-        struct DeferredTransientBinding {
-            VirtualResourceHandle res {};
-            enum class BindingType : uint8_t {
-                RTV, DSV, BindlessSRV, BindlessUAV
-            } type {};
-            bool have_desc { false };
-            bool instanced { false };
-            union {
-                RTVHeap::DescType rtv_desc {};
-                DSVHeap::DescType dsv_desc;
-                BindlessHeap::SRVDescType bindless_srv_desc;
-                BindlessHeap::UAVDescType bindless_uav_desc;
-            } desc {};
-            union {
-                RTVHeap::Handle rtv_handle;
-                DSVHeap::Handle dsv_handle;
-                BindlessHeap::Handle bindless_handle {};
-            } handle {};
-        };
+        std::optional<VirtualResource> backbuffer_res_;
 
         struct FrameResource {
-            Synchronizer graphics_sync_;
-            Synchronizer copy_sync_;
-            TransientResourceMap transient_resource_map_;
-            ConstantResourceMap constant_resource_map_;
-            std::vector<VirtualResourceHandle> transient_resources_ {};
-            std::vector<DeferredTransientBinding> deferred_instance_transient_bindings_ {};
-            std::vector<std::vector<UniResourceAliasingBarrier>> transient_aliasing_barriers {};
-            std::vector<std::vector<TransientResourceMap::TransientAllocateInfo>> transient_alloc_infos {};
-            std::map<std::string, VirtualResourceHandle> cached_transient_resources_;
-            std::deque<std::variant<GraphicsPassInstance, ComputePassInstance, CopyPassInstance>> passes_ {};
-            std::deque<PreExecuteInstance> pre_instances_ {};
-            std::deque<std::variant<UniGraphicsCommandList, UniComputeCommandList, UniCopyCommandList>> compiled_passes_ {};
+            TransientResourceManager transient_mgr_;
+            GraphicsEngine::Handle graphics_handle_ {};
+            std::deque<std::variant<GraphicsPassInstance, ComputePassInstance>> passes_ {};
+            std::deque<std::variant<UniGraphicsCommandList, UniComputeCommandList>> compiled_passes_ {};
+            std::optional<UniGraphicsCommandList> present_cmd_ {};
             bool completed_ { true };
 
-            FrameResource(Synchronizer&& gsync, Synchronizer&& csync, TransientResourceMap&& tmap, ConstantResourceMap&& cmap)
-                : graphics_sync_(std::move(gsync)), copy_sync_(std::move(csync)),
-                  transient_resource_map_(std::move(tmap)), constant_resource_map_(std::move(cmap)) {}
+            FrameResource(const BootstrapParameters& params, TopGRAMAllocator& top_gram)
+                : transient_mgr_(params, top_gram) {}
+            NO_COPY_MOVE(FrameResource);
         };
 
-        std::vector<FrameResource> frame_resources_;
+        std::deque<FrameResource> frame_resources_;
 
         FrameResource& GetCurrentFrameResource() {
             return frame_resources_[render_ctx_.GetBufferIndex()];
         }
 
-        void SaveGraphicsPass(GraphicsPassInstance&& pass) {
-            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
+        uint32_t CurrentLayerOf(VirtualResourceHandle h) const {
+            return h->layers == 1u ? 0u : static_cast<uint32_t>(render_ctx_.GetBufferIndex());
         }
 
-        void SaveComputePass(ComputePassInstance&& pass) {
-            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
-        }
-
-        void SaveCopyPass(CopyPassInstance&& pass) {
-            GetCurrentFrameResource().passes_.emplace_back(std::move(pass));
-        }
-
-        void SavePreExecutes(PreExecuteInstance&& inst) {
-            GetCurrentFrameResource().pre_instances_.emplace_back(std::move(inst));
-        }
     public:
         constexpr static const char* IMPORT_BUILTIN_BACKBUFFER_ALIAS = "BackBuffer";
 
-        RenderGraph(TLSFAllocator<HeapAllocator>& allocator, RenderContext& rc, ResourceManager& res_mgr,
-            CommandQueue<UniGraphicsCommandList>& gqueue, CommandQueue<UniCopyCommandList>& cpqueue,
-            RTVHeap& rtv_heap, DSVHeap& dsv_heap, BindlessHeap& bindless_heap,
-            uint64_t per_frame_transient_size, uint64_t per_frame_cbuffer_size)
-            : tlsf_alloc_(allocator), render_ctx_(rc), res_mgr_(res_mgr), graphics_queue_(gqueue), copy_queue_(cpqueue),
+        RenderGraph(const BootstrapParameters& params, TLSFRAMAllocator<HeapAllocator>& allocator,
+            RenderContext& rc, TopGRAMAllocator& top_gram,
+            PersistResourceManager& persist_mgr, ResidentResourceManager& resident_mgr,
+            GraphicsEngine& graphics_engine,
+            RTVHeap& rtv_heap, DSVHeap& dsv_heap, BindlessHeap& bindless_heap)
+            : tlsf_alloc_(allocator), render_ctx_(rc), persist_mgr_(persist_mgr), resident_mgr_(resident_mgr),
+              graphics_engine_(graphics_engine),
               rtv_heap_(rtv_heap), dsv_heap_(dsv_heap), bindless_heap_(bindless_heap) {
-            graphics_queue_.BindContext(render_ctx_);
-            copy_queue_.BindContext(render_ctx_);
-            auto& top_gram = res_mgr_.GetTopGRAMAllocator();
             for (uint64_t i = 0; i < render_ctx_.GetBufferCount(); ++i) {
-                frame_resources_.emplace_back(
-                    graphics_queue_.CreateSynchronizer(),
-                    copy_queue_.CreateSynchronizer(),
-                    TransientResourceMap(render_ctx_.GetDevice(), top_gram.GetTransientHeap(i), per_frame_transient_size),
-                    ConstantResourceMap(res_mgr_, std::format("FrameConstantBuffer #{}", i), per_frame_cbuffer_size)
-                );
+                frame_resources_.emplace_back(params, top_gram);
             }
-            backbuffer_handle = res_mgr_.HostResource(IMPORT_BUILTIN_BACKBUFFER_ALIAS, render_ctx_.GetBackBuffers(), UniResourceStates::COMMON, ResourceMemoryType::HOSTED_REMOTE);
+            RefreshBackBuffer();
+        }
+        NO_COPY_MOVE(RenderGraph);
+
+        void RefreshBackBuffer() {
+            const auto& bbs = render_ctx_.GetBackBuffers();
+            RUNTIME_ASSERT(!bbs.empty());
+            backbuffer_res_.emplace(IMPORT_BUILTIN_BACKBUFFER_ALIAS, bbs.back()->GetDesc(),
+                ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_REMOTE,
+                static_cast<uint32_t>(bbs.size()), UniResourceStates::COMMON, bbs);
         }
 
-        VirtualResourceHandle GetBackBuffer() const {
-            return backbuffer_handle;
+        VirtualResourceHandle GetBackBuffer() {
+            return &backbuffer_res_.value();
+        }
+
+        PersistResourceHandle CreatePersistResource(const std::string& alias,
+            const D3D12_RESOURCE_DESC& desc,
+            uint32_t layers = 1,
+            UniResourceStates initial_state = UniResourceStates::COMMON,
+            std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt) {
+            return persist_mgr_.CreatePersistResource(alias, desc, layers, initial_state, std::move(clear_value));
+        }
+
+        void DestroyPersistResource(PersistResourceHandle h) {
+            persist_mgr_.DestroyPersistResource(h);
+        }
+
+        ResidentResourceHandle DeclareResidentResource(const std::string& alias,
+            const D3D12_RESOURCE_DESC& desc,
+            uint32_t layers = 1,
+            UniResourceStates initial_state = UniResourceStates::COMMON,
+            std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt) {
+            return resident_mgr_.DeclareResidentResource(alias, desc, layers, initial_state, std::move(clear_value));
+        }
+
+        TransientResourceHandle AllocateTransientRemote(const std::string& alias,
+            const D3D12_RESOURCE_DESC& desc,
+            UniResourceStates initial_state = UniResourceStates::COMMON,
+            std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt) {
+            return GetCurrentFrameResource().transient_mgr_.CreateTransientRemoteResource(alias, desc, initial_state, std::move(clear_value));
+        }
+
+        TransientResourceHandle AllocateTransientUpload(const std::string& alias, const D3D12_RESOURCE_DESC& desc) {
+            return GetCurrentFrameResource().transient_mgr_.CreateTransientUploadResource(alias, desc);
+        }
+
+        TransientResourceHandle AllocateTransientReadback(const std::string& alias, const D3D12_RESOURCE_DESC& desc) {
+            return GetCurrentFrameResource().transient_mgr_.CreateTransientReadbackResource(alias, desc);
         }
 
         template<typename T>
         requires std::is_trivially_copyable_v<T>
-        StructuredConstantBufferView<T> AllocateConstantBuffer() {
-            return StructuredConstantBufferView<T>(GetCurrentFrameResource().constant_resource_map_.Allocate(sizeof(T)));
+        StructuredConstantBufferView<T> AllocateConstantBuffer(const std::string& alias = "FrameCB") {
+            auto h = GetCurrentFrameResource().transient_mgr_.CreateTransientUploadResource(alias, ResourceDescHelper::Buffer(sizeof(T)));
+            return StructuredConstantBufferView<T>(h);
         }
 
         template<typename T>
         requires std::is_trivially_copyable_v<T>
-        StructuredUploadArrayView<T> AllocateUploadArray(uint32_t count) {
-            constexpr uint64_t align = alignof(T) > 16 ? alignof(T) : 16;
-            return StructuredUploadArrayView<T>(
-                GetCurrentFrameResource().constant_resource_map_.Allocate(sizeof(T) * count, align),
-                count
-            );
+        StructuredUploadArrayView<T> AllocateConstantBufferArray(uint32_t count, const std::string& alias = "FrameUploadArray") {
+            auto h = GetCurrentFrameResource().transient_mgr_.CreateTransientUploadResource(alias, ResourceDescHelper::Buffer(sizeof(T) * count));
+            return StructuredUploadArrayView<T>(h, count);
+        }
+
+        RTVHeap::Handle BindTransientRTV(TransientResourceHandle res, const RTVHeap::DescType* desc = nullptr) {
+            return rtv_heap_.BindTransientResource(res, desc);
+        }
+
+        template<std::invocable<RTVHeap::DescType&> Fn>
+        RTVHeap::Handle BindTransientRTV(TransientResourceHandle res, Fn&& pred) {
+            return rtv_heap_.BindTransientResource(res, std::forward<Fn>(pred));
+        }
+
+        DSVHeap::Handle BindTransientDSV(TransientResourceHandle res, const DSVHeap::DescType* desc = nullptr) {
+            return dsv_heap_.BindTransientResource(res, desc);
+        }
+
+        template<std::invocable<DSVHeap::DescType&> Fn>
+        DSVHeap::Handle BindTransientDSV(TransientResourceHandle res, Fn&& pred) {
+            return dsv_heap_.BindTransientResource(res, std::forward<Fn>(pred));
+        }
+
+        BindlessHeap::Handle BindTransientSRV(TransientResourceHandle res, const BindlessHeap::SRVDescType* desc = nullptr) {
+            return bindless_heap_.BindTransientShaderResource(res, desc);
+        }
+
+        template<std::invocable<BindlessHeap::SRVDescType&> Fn>
+        BindlessHeap::Handle BindTransientSRV(TransientResourceHandle res, Fn&& pred) {
+            return bindless_heap_.BindTransientShaderResource(res, std::forward<Fn>(pred));
+        }
+
+        BindlessHeap::Handle BindTransientUAV(TransientResourceHandle res, const BindlessHeap::UAVDescType* desc = nullptr) {
+            return bindless_heap_.BindTransientUnorderedAccess(res, desc);
+        }
+
+        template<std::invocable<BindlessHeap::UAVDescType&> Fn>
+        BindlessHeap::Handle BindTransientUAV(TransientResourceHandle res, Fn&& pred) {
+            return bindless_heap_.BindTransientUnorderedAccess(res, std::forward<Fn>(pred));
+        }
+
+        template<typename TargetDependencies>
+        requires (!std::is_reference_v<TargetDependencies>)
+        void AddGraphicsPass(TargetDependencies&& target, MoveOnlyFunction<void(GraphicsPassRecorder<std::type_identity_t<TargetDependencies>>&)>&& pred) {
+            GetCurrentFrameResource().passes_.emplace_back(GraphicsPassInstance(
+                [target = std::move(target), pred = std::move(pred), this](UniGraphicsCommandList& cmd) {
+                    TargetDependencies::BindGraphicsCommands(cmd, target);
+                    GraphicsPassRecorder<TargetDependencies> recorder(cmd, *this);
+                    pred(recorder);
+                    cmd.EndRenderPass();
+                }
+            ));
+        }
+
+        void AddComputePass(MoveOnlyFunction<void(ComputePassRecorder&)>&& pred) {
+            GetCurrentFrameResource().passes_.emplace_back(ComputePassInstance(
+                [pred = std::move(pred), this](UniComputeCommandList& cmd) {
+                    cmd.BeginComputePass();
+                    ComputePassRecorder recorder(cmd, *this);
+                    pred(recorder);
+                    cmd.EndComputePass();
+                }
+            ));
         }
 
         void Reset() {
             CheckAndCleanFrameResource(render_ctx_.GetBufferIndex());
         }
 
-        template<typename TargetDependencies>
-        requires (!std::is_reference_v<TargetDependencies>)
-        void AddGraphicsPass(TargetDependencies&& target, MoveOnlyFunction<void(GraphicsPassRecorder<std::type_identity_t<TargetDependencies>>&)>&& pred) {
-            SaveGraphicsPass([target = std::move(target), pred = std::move(pred), this](UniGraphicsCommandList& cmd) {
-                TargetDependencies::BindGraphicsCommands(cmd, target);
-                GraphicsPassRecorder<TargetDependencies> recorder(cmd, *this);
-                pred(recorder);
-                cmd.EndRenderPass();
-            });
-        }
-
-        void AddComputePass(MoveOnlyFunction<void(ComputePassRecorder&)>&& pred) {
-            SaveComputePass([pred = std::move(pred), this](UniComputeCommandList& cmd) {
-                cmd.BeginComputePass();
-                ComputePassRecorder recorder(cmd, *this);
-                pred(recorder);
-                cmd.EndComputePass();
-            });
-        }
-
-        void AddCopyPass(MoveOnlyFunction<void(CopyPassRecorder&)>&& pred) {
-            SaveCopyPass([pred = std::move(pred), this](UniCopyCommandList& cmd) {
-                CopyPassRecorder recorder(cmd, *this);
-                pred(recorder);
-            });
-        }
-
-        VirtualResourceHandle ImportBackBuffer() {
-            return res_mgr_.FindResourceByAlias(IMPORT_BUILTIN_BACKBUFFER_ALIAS).value();
-        }
-
-        VirtualResourceHandle ImportPesistResource(const std::string& alias) {
-            auto found = res_mgr_.FindResourceByAlias(alias);
-            if (!found) LFATAL("Cannot found persist resource (alias '{}')", alias);
-            return found.value();
-        }
-
-        VirtualResourceHandle AllocateTransientResource(const std::string& alias,
-            const D3D12_RESOURCE_DESC& desc, ResourceMemoryType mem_type = ResourceMemoryType::REMOTE,
-            uint32_t layers = 1, UniResourceStates initial_states = UniResourceStates::COMMON,
-            std::optional<D3D12_CLEAR_VALUE>&& clear_value = std::nullopt) {
-            VirtualResourceHandle t = nullptr;
-            if (mem_type == ResourceMemoryType::REMOTE) {
-                t = tlsf_alloc_.Construct<VirtualResource>(alias, desc, ResourceLifetimeType::TRANSIENT, mem_type, 1, initial_states, std::move(clear_value));
-            } else {
-                t = res_mgr_.DeclareResource(alias, desc, ResourceLifetimeType::TRANSIENT, mem_type, layers, initial_states, std::move(clear_value));
-                res_mgr_.InstancingResource(t);
-            }
-            GetCurrentFrameResource().transient_resources_.push_back(t);
-            return t;
-        }
-
-        template<typename Heap>
-        requires (std::is_same_v<Heap, RTVHeap> || std::is_same_v<Heap, DSVHeap> || std::is_same_v<Heap, BindlessHeap>)
-        typename Heap::Handle BindTransientResource(VirtualResourceHandle res, const typename Heap::DescType* desc = nullptr) {
-            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
-                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientResource");
-            }
-            DeferredTransientBinding binding {};
-            binding.res = res;
-            binding.have_desc = desc != nullptr;
-            if constexpr (std::is_same_v<Heap, RTVHeap>) {
-                auto h = rtv_heap_.AllocateTransientHandle(res);
-                binding.type = DeferredTransientBinding::BindingType::RTV;
-                if (desc != nullptr) binding.desc.rtv_desc = *desc;
-                binding.handle.rtv_handle = h;
-                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
-                return h;
-            } else if constexpr (std::is_same_v<Heap, DSVHeap>) {
-                auto h = dsv_heap_.AllocateTransientHandle(res);
-                binding.type = DeferredTransientBinding::BindingType::DSV;
-                if (desc != nullptr) binding.desc.dsv_desc = *desc;
-                binding.handle.dsv_handle = h;
-                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
-                return h;
-            } else {
-                auto h = bindless_heap_.AllocateTransientSRVHandle(res);
-                binding.type = DeferredTransientBinding::BindingType::BindlessSRV;
-                if (desc != nullptr) binding.desc.bindless_srv_desc = *desc;
-                binding.handle.bindless_handle = h;
-                GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
-                return h;
-            }
-        }
-
-        template<typename Heap, std::invocable<typename Heap::DescType&> Fn>
-        requires (std::is_same_v<Heap, RTVHeap> || std::is_same_v<Heap, DSVHeap> || std::is_same_v<Heap, BindlessHeap>)
-        typename Heap::Handle BindTransientResource(VirtualResourceHandle res, Fn&& pred) {
-            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
-                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientResource");
-            }
-            typename Heap::DescType desc {};
-            if constexpr (std::is_same_v<Heap, BindlessHeap>) {
-                desc = BindlessHeap::MakeDefaultSRVDesc(res->desc);
-            } else {
-                desc = Heap::MakeDefaultDesc(res->desc);
-            }
-            std::forward<Fn>(pred)(desc);
-            return BindTransientResource<Heap>(res, &desc);
-        }
-
-        BindlessHeap::Handle BindTransientUAV(VirtualResourceHandle res, const BindlessHeap::UAVDescType* desc = nullptr) {
-            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
-                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientUAV");
-            }
-            auto h = bindless_heap_.AllocateTransientUAVHandle(res);
-            DeferredTransientBinding binding {};
-            binding.res = res;
-            binding.type = DeferredTransientBinding::BindingType::BindlessUAV;
-            binding.have_desc = desc != nullptr;
-            if (desc != nullptr) binding.desc.bindless_uav_desc = *desc;
-            binding.handle.bindless_handle = h;
-            GetCurrentFrameResource().deferred_instance_transient_bindings_.push_back(binding);
-            return h;
-        }
-
-        template<std::invocable<BindlessHeap::UAVDescType&> Fn>
-        BindlessHeap::Handle BindTransientUAV(VirtualResourceHandle res, Fn&& pred) {
-            if (res == nullptr || res->lifetime_type != ResourceLifetimeType::TRANSIENT) {
-                LFATAL("Cannot bind non-transient or null resource via RenderGraph::BindTransientUAV");
-            }
-            auto desc = BindlessHeap::MakeDefaultUAVDesc(res->desc);
-            std::forward<Fn>(pred)(desc);
-            return BindTransientUAV(res, &desc);
-        }
-
-        uint64_t CopyMaskAll(VirtualResourceHandle vrh) const {
-            return vrh->layers == 1u ? 1ull : ((1ull << render_ctx_.GetBufferCount()) - 1ull);
-        }
-
-        uint64_t CopyMaskCurrent(VirtualResourceHandle vrh) const {
-            return vrh->layers == 1u ? 1ull : (1ull << render_ctx_.GetBufferIndex());
-        }
-
         void Build() {
-            uint64_t direct_pass_id {};
             auto& fr = GetCurrentFrameResource();
-            auto& transient_map = fr.transient_resource_map_;
-            auto& transient_barriers = fr.transient_aliasing_barriers;
-            auto& transient_alloc_infos = fr.transient_alloc_infos;
+            uint64_t pass_id = 0;
             for (auto& p : fr.passes_) {
                 std::visit([&]<typename InstType>(InstType& pass) {
                     if constexpr (std::is_same_v<InstType, GraphicsPassInstance>) {
-                        auto cmdlist = graphics_queue_.CreateCommandList(buf_alloc_);
+                        UniGraphicsCommandList cmdlist(buf_alloc_, render_ctx_);
                         pass(cmdlist);
                         cmdlist.Close();
                         for (auto h : cmdlist.ref_handles_) {
                             if (h->lifetime_type == ResourceLifetimeType::TRANSIENT && h->mem_type == ResourceMemoryType::REMOTE) {
-                                transient_map.UpdatePassUsage(h, direct_pass_id);
+                                static_cast<TransientResource*>(h)->UpdatePassID(pass_id);
                             }
                         }
                         fr.compiled_passes_.emplace_back(std::move(cmdlist));
-                        ++direct_pass_id;
-                    } else if constexpr (std::is_same_v<InstType, ComputePassInstance>) {
+                    } else {
                         UniComputeCommandList cmdlist(buf_alloc_, render_ctx_);
                         pass(cmdlist);
                         cmdlist.Close();
                         for (auto h : cmdlist.ref_handles_) {
                             if (h->lifetime_type == ResourceLifetimeType::TRANSIENT && h->mem_type == ResourceMemoryType::REMOTE) {
-                                transient_map.UpdatePassUsage(h, direct_pass_id);
+                                static_cast<TransientResource*>(h)->UpdatePassID(pass_id);
                             }
                         }
                         fr.compiled_passes_.emplace_back(std::move(cmdlist));
-                        ++direct_pass_id;
-                    } else if constexpr (std::is_same_v<InstType, CopyPassInstance>) {
-                        auto cmdlist = copy_queue_.CreateCommandList(buf_alloc_);
-                        pass(cmdlist);
-                        cmdlist.Close();
-                        fr.compiled_passes_.emplace_back(std::move(cmdlist));
                     }
                 }, p);
+                ++pass_id;
             }
-            transient_map.Build(direct_pass_id);
-            transient_barriers.resize(direct_pass_id);
-            transient_alloc_infos.resize(direct_pass_id);
-
-            for (const auto& ai : transient_map.GetAllocateInfos()) {
-                transient_alloc_infos[ai.begin_pass].emplace_back(ai);
-                for (const auto& b : ai.aliasing_barriers) {
-                    transient_barriers[ai.begin_pass].push_back(b);
-                }
-            }
+            if (pass_id > 0) fr.transient_mgr_.Build(pass_id - 1);
         }
 
         void Execute() {
-            auto& fr = GetCurrentFrameResource();
-            auto& transient_map = fr.transient_resource_map_;
-            auto& transient_barriers = fr.transient_aliasing_barriers;
-            auto& transient_alloc_infos = fr.transient_alloc_infos;
-            auto& cached_transient_resources = fr.cached_transient_resources_;
-            for (auto& i : fr.pre_instances_) i();
-            auto prepare_direct_pass = [&](uint64_t pass_id) {
-                for (auto& ai : transient_alloc_infos[pass_id]) {
-                    transient_map.CreatePlacedResource(ai);
+            const uint64_t frame_idx = render_ctx_.GetBufferIndex();
+            auto& fr = frame_resources_[frame_idx];
+            const uint64_t pass_count = fr.compiled_passes_.size();
+
+            for (uint64_t pid = 0; pid < pass_count; ++pid) {
+                for (auto h : fr.transient_mgr_.GetPassInstancingResources(pid)) {
+                    fr.transient_mgr_.InstancingRemoteResource(h);
                 }
-                for (auto& b : fr.deferred_instance_transient_bindings_) {
-                    if (b.instanced || !b.res->Instanced()) continue;
-                    if (b.type == DeferredTransientBinding::BindingType::RTV) {
-                        rtv_heap_.BindTransientHandle(b.handle.rtv_handle, b.have_desc ? &b.desc.rtv_desc : nullptr);
-                    } else if (b.type == DeferredTransientBinding::BindingType::DSV) {
-                        dsv_heap_.BindTransientHandle(b.handle.dsv_handle, b.have_desc ? &b.desc.dsv_desc : nullptr);
-                    } else if (b.type == DeferredTransientBinding::BindingType::BindlessSRV) {
-                        bindless_heap_.BindTransientSRVHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_srv_desc : nullptr);
-                    } else {
-                        bindless_heap_.BindTransientUAVHandle(b.handle.bindless_handle, b.have_desc ? &b.desc.bindless_uav_desc : nullptr);
-                    }
-                    b.instanced = true;
-                }
-            };
-            uint64_t direct_pass_id {};
-            for (auto& p : fr.compiled_passes_) {
+            }
+            bindless_heap_.FlushTransient(frame_idx);
+
+            std::deque<GraphicsEngine::TranspilerVariant> transpilers;
+            for (uint64_t pid = 0; pid < pass_count; ++pid) {
                 std::visit([&]<typename CmdType>(CmdType& cmdlist) {
                     if constexpr (std::is_same_v<CmdType, UniGraphicsCommandList>) {
-                        prepare_direct_pass(direct_pass_id);
-                        UniGraphicsCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
-                        for (const auto& b : transient_barriers[direct_pass_id]) transpiler.InjectBarrier(0, b);
-                        fr.graphics_sync_ = graphics_queue_.Commit(&transpiler);
-                        ++direct_pass_id;
-                    } else if constexpr (std::is_same_v<CmdType, UniComputeCommandList>) {
-                        prepare_direct_pass(direct_pass_id);
-                        UniComputeCommandTranspilerD3D12 transpiler(cmdlist, render_ctx_);
-                        for (const auto& b : transient_barriers[direct_pass_id]) transpiler.InjectBarrier(0, b);
-                        fr.graphics_sync_ = graphics_queue_.Commit(&transpiler);
-                        ++direct_pass_id;
-                    } else if constexpr (std::is_same_v<CmdType, UniCopyCommandList>) {
-                        fr.copy_sync_ = copy_queue_.Commit(cmdlist);
+                        auto& t = std::get<UniGraphicsCommandTranspilerD3D12>(transpilers.emplace_back(std::in_place_type<UniGraphicsCommandTranspilerD3D12>, cmdlist, render_ctx_));
+                        for (const auto& b : fr.transient_mgr_.GetPassAliasingBarriers(pid)) t.InjectBarrier(0, b);
+                    } else {
+                        auto& t = std::get<UniComputeCommandTranspilerD3D12>(transpilers.emplace_back(std::in_place_type<UniComputeCommandTranspilerD3D12>, cmdlist, render_ctx_));
+                        for (const auto& b : fr.transient_mgr_.GetPassAliasingBarriers(pid)) t.InjectBarrier(0, b);
                     }
-                }, p);
+                }, fr.compiled_passes_[pid]);
             }
-            auto* bb = ImportBackBuffer();
-            auto& bb_state = bb->GetTrackStates(render_ctx_.GetBufferIndex());
+
+            auto* bb = GetBackBuffer();
+            auto& bb_state = bb->GetTrackStates(static_cast<uint32_t>(frame_idx));
             if (bb_state != UniResourceStates::COMMON && bb_state != UniResourceStates::PRESENT) {
-                auto present_cmd = graphics_queue_.CreateCommandList(buf_alloc_);
-                present_cmd.ResourceBarrier({{ bb_state, UniResourceStates::PRESENT, bb }});
-                present_cmd.Close();
+                fr.present_cmd_.emplace(buf_alloc_, render_ctx_);
+                fr.present_cmd_->ResourceBarrier({{ bb_state, UniResourceStates::PRESENT, bb }});
+                fr.present_cmd_->Close();
                 bb_state = UniResourceStates::COMMON;
-                fr.graphics_sync_ = graphics_queue_.Commit(present_cmd);
+                transpilers.emplace_back(std::in_place_type<UniGraphicsCommandTranspilerD3D12>, *fr.present_cmd_, render_ctx_);
             }
+
+            fr.graphics_handle_ = graphics_engine_.CommitBatch(transpilers);
             render_ctx_.Present();
-            fr.graphics_sync_ = graphics_queue_.Signal();
             fr.completed_ = false;
+        }
+
+        void WaitLastFrame() const {
+            const auto curr = render_ctx_.GetBufferIndex();
+            const auto last = curr == 0 ? render_ctx_.GetBufferCount() - 1 : curr - 1;
+            graphics_engine_.Sync(frame_resources_[last].graphics_handle_);
         }
 
         void CheckAndCleanFrameResource(uint64_t i) {
             auto& fr = frame_resources_[i];
             if (fr.completed_) return;
-            fr.graphics_sync_.CPUSync();
-            fr.copy_sync_.CPUSync();
-            for (auto h : fr.transient_resources_) {
-                if (h->mem_type == ResourceMemoryType::REMOTE) {
-                    if (h->Instanced() && h->d3d12_resources[0] != nullptr) h->d3d12_resources[0]->Release();
-                    tlsf_alloc_.Deconstruct(h);
-                } else {
-                    res_mgr_.DestroyResource(h);
-                }
-            }
-            fr.transient_resources_.clear();
-            fr.deferred_instance_transient_bindings_.clear();
-            rtv_heap_.ResetTransient(static_cast<uint32_t>(i));
-            dsv_heap_.ResetTransient(static_cast<uint32_t>(i));
-            bindless_heap_.ResetTransient(static_cast<uint32_t>(i));
-            fr.transient_resource_map_.Reset();
-            fr.constant_resource_map_.Reset();
-            fr.transient_aliasing_barriers.clear();
-            fr.transient_alloc_infos.clear();
+            graphics_engine_.Sync(fr.graphics_handle_);
+            rtv_heap_.ResetTransient(i);
+            dsv_heap_.ResetTransient(i);
+            bindless_heap_.ResetTransient(i);
+            fr.transient_mgr_.Reset();
             fr.passes_.clear();
-            fr.pre_instances_.clear();
             fr.compiled_passes_.clear();
+            fr.present_cmd_.reset();
             fr.completed_ = true;
-            res_mgr_.CleanResource();
         }
 
         ~RenderGraph() {
@@ -534,155 +379,59 @@ namespace Prism {
 
         template<typename> friend struct GraphicsPassRecorder;
         friend struct ComputePassRecorder;
-        friend struct CopyPassRecorder;
     };
-
-    inline void CopyPassRecorder::UploadBuffer(std::vector<FixedByteBuffer>&& buffer, VirtualResourceHandle dst, uint64_t copy_mask) {
-        const auto total = CopyMaskTotal(copy_mask);
-        if (total == 0 || total > dst->layers || buffer.size() != total) {
-            LFATAL("Cannot execute CopyPassRecorder::UploadBuffer: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
-        }
-        uint64_t limit = buffer[0].GetReadLimit();
-        for (uint64_t i = 1; i < total; ++i) {
-            if (limit != buffer[i].GetReadLimit()) {
-                LFATAL("Cannot execute CopyPassRecorder::UploadBuffer: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, buffer[i].GetReadLimit());
-            }
-        }
-        auto src = graph_.AllocateTransientResource(std::format("UploadBuffer/{}", dst->alias), ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
-        graph_.SavePreExecutes([src, copy_mask, limit, buffer = std::move(buffer)] {
-            size_t buf_idx = 0;
-            ApplyCopyMask(copy_mask, [&](auto i) {
-                memcpy(src->GetMapped(i), buffer[buf_idx].Data(), limit);
-                ++buf_idx;
-            });
-        });
-        UniBufferCopyRegion region {
-            .src = src,
-            .dst = dst,
-            .src_offset = 0,
-            .dst_offset = 0,
-            .size = limit,
-            .copy_mask = copy_mask
-        };
-        cmd_.CopyBuffer(region);
-    }
-
-    inline void CopyPassRecorder::UploadTexture(std::vector<FixedByteBuffer>&& tex_buffer, VirtualResourceHandle dst, uint64_t copy_mask, uint64_t src_subresource, uint64_t dst_subresource) {
-        const auto total = CopyMaskTotal(copy_mask);
-        if (total == 0 || total > dst->layers || tex_buffer.size() != total) {
-            LFATAL("Cannot execute CopyPassRecorder::UploadTexture: layers not matched. dst {} (alias '{}') layers / {} copy layers", dst->layers, dst->alias, total);
-        }
-        uint64_t limit = tex_buffer[0].GetReadLimit();
-        for (uint64_t i = 1; i < total; ++i) {
-            if (limit != tex_buffer[i].GetReadLimit()) {
-                LFATAL("Cannot execute CopyPassRecorder::UploadTexture: buffer size of resource (alias '{}') each layers is not same, layer 0 {} bytes / layer {} {} bytes", dst->alias, limit, i, tex_buffer[i].GetReadLimit());
-            }
-        }
-        auto src = graph_.AllocateTransientResource(std::format("UploadTexture/{}", dst->alias), ResourceManager::BufferDesc(limit), ResourceMemoryType::UPLOAD, dst->layers);
-        graph_.SavePreExecutes([src, copy_mask, limit, buffer = std::move(tex_buffer)] {
-            size_t buf_idx = 0;
-            ApplyCopyMask(copy_mask, [&](auto i) {
-                memcpy(src->GetMapped(i), buffer[buf_idx].Data(), limit);
-                ++buf_idx;
-            });
-        });
-        UniTextureCopyRegion region {
-            .src = src,
-            .dst = dst,
-            .src_subresource = static_cast<uint32_t>(src_subresource),
-            .dst_subresource = static_cast<uint32_t>(dst_subresource),
-            .width = static_cast<uint32_t>(dst->desc.Width),
-            .height = dst->desc.Height,
-            .copy_mask = copy_mask
-        };
-        cmd_.CopyTexture(region);
-    }
 
     template<typename TargetDependencies>
     void GraphicsPassRecorder<TargetDependencies>::CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst) {
-        if (src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') is not buffer", src->alias, dst->alias);
-        }
-        if (src->layers != dst->layers) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-        }
-        if (src->desc.Width != dst->desc.Width) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') length is not equal", src->alias, dst->alias);
-        }
-        UniBufferCopyRegion region {
+        RUNTIME_ASSERT(src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        RUNTIME_ASSERT(src->desc.Width == dst->desc.Width);
+        cmd_.CopyBuffer(UniBufferCopyRegion {
             .src = src,
             .dst = dst,
             .size = src->desc.Width,
-            .copy_mask = graph_.CopyMaskCurrent(src)
-        };
-        cmd_.CopyBuffer(region);
+            .src_layer = graph_.CurrentLayerOf(src),
+            .dst_layer = graph_.CurrentLayerOf(dst)
+        });
     }
 
     template<typename TargetDependencies>
-    void GraphicsPassRecorder<TargetDependencies>::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst) {
-        if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') is not texture", src->alias, dst->alias);
-        }
-        if (src->layers != dst->layers) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-        }
-        if (src->desc.Width != dst->desc.Width || src->desc.Height != dst->desc.Height) {
-            LFATAL("Cannot execute GraphicsPassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') size is not equal", src->alias, dst->alias);
-        }
-        UniTextureCopyRegion region {
+    void GraphicsPassRecorder<TargetDependencies>::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource, uint32_t dst_subresource) {
+        RUNTIME_ASSERT(src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        cmd_.CopyTexture(UniTextureCopyRegion {
             .src = src,
             .dst = dst,
-            .src_subresource = 0,
-            .dst_subresource = 0,
-            .width = static_cast<uint32_t>(src->desc.Width),
-            .height = src->desc.Height,
-            .copy_mask = graph_.CopyMaskCurrent(src)
-        };
-        cmd_.CopyTexture(region);
+            .src_subresource = src_subresource,
+            .dst_subresource = dst_subresource,
+            .src_layer = graph_.CurrentLayerOf(src),
+            .dst_layer = graph_.CurrentLayerOf(dst)
+        });
     }
 
     inline void ComputePassRecorder::CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst) {
-        if (src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') is not buffer", src->alias, dst->alias);
-        }
-        if (src->layers != dst->layers) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-        }
-        if (src->desc.Width != dst->desc.Width) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyBuffer: src (alias '{}') or dst (alias '{}') length is not equal", src->alias, dst->alias);
-        }
-        UniBufferCopyRegion region {
+        RUNTIME_ASSERT(src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        RUNTIME_ASSERT(src->desc.Width == dst->desc.Width);
+        cmd_.EndComputePass();
+        cmd_.CopyBuffer(UniBufferCopyRegion {
             .src = src,
             .dst = dst,
             .size = src->desc.Width,
-            .copy_mask = graph_.CopyMaskCurrent(src)
-        };
-        cmd_.EndComputePass();
-        cmd_.CopyBuffer(region);
+            .src_layer = graph_.CurrentLayerOf(src),
+            .dst_layer = graph_.CurrentLayerOf(dst)
+        });
         cmd_.BeginComputePass();
     }
 
-    inline void ComputePassRecorder::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst) {
-        if (src->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') is not texture", src->alias, dst->alias);
-        }
-        if (src->layers != dst->layers) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') layers count is not equal", src->alias, dst->alias);
-        }
-        if (src->desc.Width != dst->desc.Width || src->desc.Height != dst->desc.Height) {
-            LFATAL("Cannot execute ComputePassRecorder::CopyTexture: src (alias '{}') or dst (alias '{}') size is not equal", src->alias, dst->alias);
-        }
-        UniTextureCopyRegion region {
+    inline void ComputePassRecorder::CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource, uint32_t dst_subresource) {
+        RUNTIME_ASSERT(src->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        cmd_.EndComputePass();
+        cmd_.CopyTexture(UniTextureCopyRegion {
             .src = src,
             .dst = dst,
-            .src_subresource = 0,
-            .dst_subresource = 0,
-            .width = static_cast<uint32_t>(src->desc.Width),
-            .height = src->desc.Height,
-            .copy_mask = graph_.CopyMaskCurrent(src)
-        };
-        cmd_.EndComputePass();
-        cmd_.CopyTexture(region);
+            .src_subresource = src_subresource,
+            .dst_subresource = dst_subresource,
+            .src_layer = graph_.CurrentLayerOf(src),
+            .dst_layer = graph_.CurrentLayerOf(dst)
+        });
         cmd_.BeginComputePass();
     }
 }

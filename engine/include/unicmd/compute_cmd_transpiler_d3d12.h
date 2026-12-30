@@ -108,32 +108,14 @@ namespace Prism {
                         const auto cmd = TryFetchCmd<UniComputeCommandCopyBuffer>(prefix);
                         auto* src_res = ResolveResource(cmd.region.src, "CopyBuffer");
                         auto* dst_res = ResolveResource(cmd.region.dst, "CopyBuffer");
-                        const uint64_t copy_size = cmd.region.size ? cmd.region.size : (cmd.region.src->desc.Width - cmd.region.src_offset);
-                        list->CopyBufferRegion(dst_res, cmd.region.dst_offset, src_res, cmd.region.src_offset, copy_size);
+                        TranslateCopyBufferD3D12(list, cmd.region, src_res, dst_res);
                         break;
                     }
                     case UniComputeCommandPrefix_CopyTexture: {
                         const auto cmd = TryFetchCmd<UniComputeCommandCopyTexture>(prefix);
-                        const auto& r = cmd.region;
-                        D3D12_TEXTURE_COPY_LOCATION src_loc {
-                            .pResource = ResolveResource(r.src, "CopyTexture"),
-                            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            .SubresourceIndex = r.src_subresource
-                        };
-                        D3D12_TEXTURE_COPY_LOCATION dst_loc {
-                            .pResource = ResolveResource(r.dst, "CopyTexture"),
-                            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            .SubresourceIndex = r.dst_subresource
-                        };
-                        D3D12_BOX src_box {
-                            .left = r.src_x,
-                            .top = r.src_y,
-                            .front = r.src_z,
-                            .right = r.src_x + r.width,
-                            .bottom = r.src_y + r.height,
-                            .back = r.src_z + (r.depth ? r.depth : 1)
-                        };
-                        list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, r.width ? &src_box : nullptr);
+                        auto* src_res = ResolveResource(cmd.region.src, "CopyTexture");
+                        auto* dst_res = ResolveResource(cmd.region.dst, "CopyTexture");
+                        TranslateCopyTextureD3D12(list, list_.rctx_.GetDevice(), cmd.region, src_res, dst_res);
                         break;
                     }
                     case UniComputeCommandPrefix_ResourceBarrier: {

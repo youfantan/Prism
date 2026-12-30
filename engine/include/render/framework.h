@@ -12,6 +12,7 @@ namespace Prism
         WINDOWED,
         FULL_SCREEN,
         BORDERLESS_FULL_SCREEN,
+        HEADLESS,
     };
 
     struct BootstrapParameters {
@@ -24,44 +25,36 @@ namespace Prism
         uint32_t parallel_threads_count;
         uint32_t graphics_queue_lists;
         uint32_t copy_queue_lists;
-        uint32_t bindless_persist_srv_slots;
-        uint32_t bindless_persist_uav_slots;
-        uint32_t per_frame_bindless_transient_srv_slots;
-        uint32_t per_frame_bindless_transient_uav_slots;
-        uint32_t rtv_heap_slots;
-        uint32_t per_frame_rtv_transient_slots;
-        uint32_t dsv_heap_slots;
-        uint32_t per_frame_dsv_transient_slots;
-        uint32_t resources_slots_hint;
+        uint32_t rtv_persist_slots_;
+        uint32_t rtv_transient_slots_per_frame_;
+        uint32_t dsv_persist_slots_;
+        uint32_t dsv_transient_slots_per_frame_;
+        uint32_t bindless_srv_persist_slots_;
+        uint32_t bindless_srv_transient_slots_per_frame_;
+        uint32_t bindless_uav_persist_slots_;
+        uint32_t bindless_uav_transient_slots_per_frame_;
+        uint32_t persist_resources_slots_hint;
+        uint32_t transient_resources_slots_hint;
+        uint32_t resident_resources_slots_hint;
         uint64_t main_tlsf_alloc_size;
-        uint64_t residency_tlsf_alloc_size;
-        uint64_t upload_ringbuffer_size;
-        uint64_t residency_buffer_limit;
-        uint64_t residency_texture_limit;
-        uint64_t per_frame_constant_buffer_size;
-        uint64_t per_frame_transient_size;
-        uint64_t persist_buffer_size;
-        uint64_t persist_texture_size;
-        uint64_t readback_buffer_size;
+        uint64_t dma_tlsf_alloc_size;
+        uint64_t dma_upload_ringbuffer_size;
+        uint64_t dma_download_ringbuffer_size;
+        uint64_t persist_resource_size;
+        uint64_t resident_resource_size;
+        uint64_t transient_remote_size_per_frame;
+        uint64_t transient_upload_size_per_frame;
+        uint64_t transient_readback_size_per_frame;
     };
 
     template<typename Engine>
     class Window {
-        HWND hwnd_;
+        HWND hwnd_ {};
+        Engine* app_ {};
     public:
         static LRESULT CALLBACK RenderWindowProcess(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-            Engine* app = nullptr;
-            if (uMsg != WM_NCCREATE) {
-                app = reinterpret_cast<Engine*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
-            }
+            Engine* app = uMsg != WM_NCCREATE ? reinterpret_cast<Engine*>(GetWindowLongPtr(hwnd, GWLP_USERDATA)) : nullptr;
             switch (uMsg) {
-                case WM_NCCREATE: {
-                    auto* cs = reinterpret_cast<CREATESTRUCT*>(lParam);
-                    app = static_cast<Engine*>(cs->lpCreateParams);
-                    SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
-                    break;
-                }
-
                 case WM_DESTROY: {
                     PostQuitMessage(0);
                     if (app != nullptr) {
@@ -138,7 +131,7 @@ namespace Prism
             return DefWindowProc(hwnd, uMsg, wParam, lParam);
         }
 
-        Window(HINSTANCE hinstance, uint32_t width, uint32_t height, Engine* app, WindowMode mode = WindowMode::WINDOWED) {
+        Window(HINSTANCE hinstance, uint32_t width, uint32_t height, Engine* app, WindowMode mode = WindowMode::WINDOWED) : app_(app) {
             std::wstring class_name = L"Prism Renderer";
             WNDCLASS wc {};
             wc.lpfnWndProc = RenderWindowProcess;
@@ -151,16 +144,20 @@ namespace Prism
                 GetMonitorInfoW(MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
                 hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_POPUP,
                     mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-                    nullptr, nullptr, hinstance, app);
+                    nullptr, nullptr, hinstance, nullptr);
             } else {
                 RECT rect { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
                 AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
                 hwnd_ = CreateWindowEx(0, class_name.c_str(), L"Prism Renderer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                    rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, hinstance, app);
+                    rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, hinstance, nullptr);
             }
             if (hwnd_ == nullptr) {
                 LFATAL("Cannot create Win32 window");
             }
+        }
+
+        void Attach() {
+            if (hwnd_ != nullptr && IsWindow(hwnd_)) SetWindowLongPtr(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app_));
         }
 
         void Detach() {

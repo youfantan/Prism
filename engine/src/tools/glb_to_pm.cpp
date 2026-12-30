@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     std::ofstream output(output_path, std::ios::out | std::ios::binary);
     RUNTIME_ASSERT(input.good());
     RUNTIME_ASSERT(output.good());
-    TLSFAllocator<HeapAllocator> tlsf_allocator(TLSFAllocatorProfile{ .Total = 2048ull * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
+    TLSFRAMAllocator<HeapAllocator> tlsf_allocator(TLSFAllocatorProfile{ .Total = 2048ull * 1024 * 1024, .Alignment = 16, .SecondLevelLog2 = 5 });
     BufferAllocatorAdapter allocator(tlsf_allocator);
     auto opbuffer = ReadFileIntoBuffer(allocator, input_path);
     RUNTIME_ASSERT(opbuffer.has_value());

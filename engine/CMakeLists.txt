@@ -37,10 +37,15 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/unicmd_types_transpiler_d3d12.h
         include/io/model.h
         include/render/camera.h
+        src/render/camera.cpp
+        src/render/context.cpp
+        src/render/descriptor.cpp
+        src/render/queue.cpp
         src/render/resource.cpp
-        include/render/residency.h
+        include/render/resident.h
         src/render/render_graph.cpp
-        src/render/residency.cpp
+        src/render/resident.cpp
+        src/render/sync.cpp
         src/io/model.cpp
         include/render/bootstrap.h
         include/render/compute_pipeline.h
@@ -48,11 +53,14 @@ add_executable(engine-demo demo/engine_demo.cpp
         include/unicmd/compute_cmd_list.h
         include/unicmd/compute_cmd_transpiler_d3d12.h
         src/unicmd/compute_cmd_list.cpp
+        include/io/cubemap.h
+        include/render/descriptor.h
 )
 
 add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp
 )
-add_executable(prism-tools-ftsampler src/tools/font_sampler.cpp)
+add_executable(prism-tools-ftsampler src/tools/font_sampler.cpp
+        src/tools/env_bakery.cpp)
 target_compile_definitions(engine-demo PRIVATE UNICODE NOMINMAX)
 target_compile_definitions(prism-tools-glb2pm PRIVATE UNICODE NOMINMAX)
 if (MSVC)

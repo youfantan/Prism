@@ -20,6 +20,11 @@ namespace Prism {
             }
         }
 
+        static bool HasStencilPlane(DXGI_FORMAT fmt) {
+            return fmt == DXGI_FORMAT_D24_UNORM_S8_UINT || fmt == DXGI_FORMAT_R24G8_TYPELESS
+                || fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || fmt == DXGI_FORMAT_R32G8X24_TYPELESS;
+        }
+
         struct InjectedBarrier {
             uint64_t cmd_idx;
             D3D12_RESOURCE_BARRIER barrier;
@@ -71,11 +76,34 @@ namespace Prism {
                         for (uint32_t i = 0; i < cmd.color_attachment_count; ++i) {
                             rtvs[i] = colors[i].heap->GetCPUHandle(colors[i].handle);
                             if (colors[i].load_op == UniLoadOp::CLEAR) list->ClearRenderTargetView(rtvs[i], colors[i].clear_color, 0, nullptr);
+                            else if (colors[i].load_op == UniLoadOp::DONT_CARE) list->DiscardResource(ResolveResource(colors[i].heap->GetResourceHandle(colors[i].handle), "BeginRenderPass"), nullptr);
                         }
                         D3D12_CPU_DESCRIPTOR_HANDLE dsv {};
                         if (cmd.has_depth_stencil) {
                             const auto& ds = cmd.depth_stencil;
                             dsv = ds.heap->GetCPUHandle(ds.handle);
+                            if (ds.states == UniResourceStates::DEPTH_WRITE) {
+                                auto* ds_vh = ds.heap->GetResourceHandle(ds.handle);
+                                const bool has_stencil = HasStencilPlane(ds_vh->desc.Format);
+                                const bool discard_depth = ds.depth_load_op == UniLoadOp::DONT_CARE;
+                                const bool discard_stencil = has_stencil && ds.stencil_load_op == UniLoadOp::DONT_CARE;
+                                if (discard_depth || discard_stencil) {
+                                    auto* ds_res = ResolveResource(ds_vh, "BeginRenderPass");
+                                    if (discard_depth && (!has_stencil || discard_stencil)) {
+                                        list->DiscardResource(ds_res, nullptr);
+                                    } else {
+                                        const auto desc = ds_res->GetDesc();
+                                        const uint32_t plane_subresources = static_cast<uint32_t>(desc.MipLevels) * desc.DepthOrArraySize;
+                                        const D3D12_DISCARD_REGION region {
+                                            .NumRects = 0,
+                                            .pRects = nullptr,
+                                            .FirstSubresource = discard_depth ? 0u : plane_subresources,
+                                            .NumSubresources = plane_subresources
+                                        };
+                                        list->DiscardResource(ds_res, &region);
+                                    }
+                                }
+                            }
                             uint32_t clear_flags = 0;
                             if (ds.depth_load_op == UniLoadOp::CLEAR) clear_flags |= D3D12_CLEAR_FLAG_DEPTH;
                             if (ds.stencil_load_op == UniLoadOp::CLEAR) clear_flags |= D3D12_CLEAR_FLAG_STENCIL;
@@ -225,32 +253,14 @@ namespace Prism {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandCopyBuffer>(prefix);
                         auto* src_res = ResolveResource(cmd.region.src, "CopyBuffer");
                         auto* dst_res = ResolveResource(cmd.region.dst, "CopyBuffer");
-                        const uint64_t copy_size = cmd.region.size ? cmd.region.size : (cmd.region.src->desc.Width - cmd.region.src_offset);
-                        list->CopyBufferRegion(dst_res, cmd.region.dst_offset, src_res, cmd.region.src_offset, copy_size);
+                        TranslateCopyBufferD3D12(list, cmd.region, src_res, dst_res);
                         break;
                     }
                     case UniGraphicsCommandPrefix_CopyTexture: {
                         const auto cmd = TryFetchCmd<UniGraphicsCommandCopyTexture>(prefix);
-                        const auto& r = cmd.region;
-                        D3D12_TEXTURE_COPY_LOCATION src_loc {
-                            .pResource = ResolveResource(r.src, "CopyTexture"),
-                            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            .SubresourceIndex = r.src_subresource
-                        };
-                        D3D12_TEXTURE_COPY_LOCATION dst_loc {
-                            .pResource = ResolveResource(r.dst, "CopyTexture"),
-                            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            .SubresourceIndex = r.dst_subresource
-                        };
-                        D3D12_BOX src_box {
-                            .left = r.src_x,
-                            .top = r.src_y,
-                            .front = r.src_z,
-                            .right = r.src_x + r.width,
-                            .bottom = r.src_y + r.height,
-                            .back = r.src_z + (r.depth ? r.depth : 1)
-                        };
-                        list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, r.width ? &src_box : nullptr);
+                        auto* src_res = ResolveResource(cmd.region.src, "CopyTexture");
+                        auto* dst_res = ResolveResource(cmd.region.dst, "CopyTexture");
+                        TranslateCopyTextureD3D12(list, list_.rctx_.GetDevice(), cmd.region, src_res, dst_res);
                         break;
                     }
                     case UniGraphicsCommandPrefix_ResolveTexture: {

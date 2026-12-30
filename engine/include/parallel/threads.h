@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -22,16 +23,17 @@ namespace Prism
     };
 
     class WorkerGroup {
-        TLSFAllocator<HeapAllocator>& alloc_;
+        TLSFRAMAllocator<HeapAllocator>& alloc_;
         using dispatch_closure = void(*)(void* worker_ptr);
-        using destroy_closure = void(*)(TLSFAllocator<HeapAllocator>& alloc, void* worker_ptr);
+        using destroy_closure = void(*)(TLSFRAMAllocator<HeapAllocator>& alloc, void* worker_ptr);
 
         struct DispatchableInstance {
             dispatch_closure dispatch;
             destroy_closure destroy;
             void* worker_ptr;
             std::mutex mtx;
-            bool stop_flag {};
+            std::atomic<bool> stop_flag { false };
+            bool running {};
             size_t index {};
 
             DispatchableInstance(dispatch_closure dispatch, destroy_closure destroy, void* worker_ptr, size_t index)
@@ -40,9 +42,9 @@ namespace Prism
         uint64_t thread_count_;
         std::vector<DispatchableInstance*> instances_;
         std::deque<DispatchableInstance*> roller_;
-        std::vector<DispatchableInstance*> dying_;
         std::mutex mtx_;
         std::condition_variable cv_;
+        std::condition_variable done_cv_;
         std::vector<std::thread> threads_;
         bool stop_ {};
 
@@ -51,11 +53,27 @@ namespace Prism
             alloc_.Deconstruct(inst);
         }
 
+        void Remove(DispatchableInstance* inst) {
+            inst->stop_flag.store(true);
+            {
+                std::unique_lock lock(mtx_);
+                done_cv_.wait(lock, [&] { return !inst->running; });
+                std::erase(roller_, inst);
+                auto* back = instances_.back();
+                instances_[inst->index] = back;
+                back->index = inst->index;
+                instances_.pop_back();
+            }
+            DestroyInstance(inst);
+        }
+
     public:
         template<typename Dispatchable>
         struct DispatchableHandle {
-            DispatchableHandle(const DispatchableHandle& other) = default;
-            DispatchableHandle(DispatchableHandle&& other) noexcept : inst_(std::exchange(other.inst_, nullptr)) {}
+            DispatchableHandle(const DispatchableHandle&) = delete;
+            DispatchableHandle(DispatchableHandle&& other) noexcept
+                : group_(std::exchange(other.group_, nullptr)),
+                  inst_(std::exchange(other.inst_, nullptr)) {}
             NO_COPY_MOVE_ASSIGNOP(DispatchableHandle);
 
             template<typename Rp>
@@ -68,19 +86,20 @@ namespace Prism
 
             void Cancel() {
                 if (inst_ == nullptr) return;
-                {
-                    std::lock_guard lock(inst_->mtx);
-                    inst_->stop_flag = true;
-                }
-                inst_ = nullptr;
+                auto* group = std::exchange(group_, nullptr);
+                auto* inst = std::exchange(inst_, nullptr);
+                group->Remove(inst);
             }
+
+            ~DispatchableHandle() { Cancel(); }
         private:
             friend class WorkerGroup;
-            explicit DispatchableHandle(DispatchableInstance& inst) : inst_(&inst) {}
-            DispatchableInstance* inst_;
+            DispatchableHandle(WorkerGroup& group, DispatchableInstance& inst) : group_(&group), inst_(&inst) {}
+            WorkerGroup* group_ {};
+            DispatchableInstance* inst_ {};
         };
 
-        explicit WorkerGroup(TLSFAllocator<HeapAllocator>& alloc, uint64_t thread_count) : alloc_(alloc), thread_count_(thread_count) {}
+        explicit WorkerGroup(TLSFRAMAllocator<HeapAllocator>& alloc, uint64_t thread_count) : alloc_(alloc), thread_count_(thread_count) {}
         NO_COPY_MOVE(WorkerGroup);
 
         void Start() {
@@ -96,23 +115,22 @@ namespace Prism
                             if (stop_) break;
                             task = roller_.front();
                             roller_.pop_front();
+                            task->running = true;
                         }
-                        bool remove {};
                         {
                             std::lock_guard task_lock(task->mtx);
-                            if (task->stop_flag) {
-                                remove = true;
-                            } else {
+                            if (!task->stop_flag.load()) {
                                 task->dispatch(task->worker_ptr);
                             }
                         }
                         {
-                            std::unique_lock lock(mtx_);
-                            if (remove) {
-                                dying_.push_back(task);
+                            std::lock_guard lock(mtx_);
+                            task->running = false;
+                            if (task->stop_flag.load()) {
+                                done_cv_.notify_all();
                             } else {
                                 roller_.push_back(task);
-                                cv_.wait_for(lock, std::chrono::milliseconds(1), [this] { return stop_; });
+                                if (roller_.size() == 1) cv_.notify_one();
                             }
                         }
                     }
@@ -129,7 +147,7 @@ namespace Prism
                 auto* ptr = alloc_.Construct<Dispatchable>(std::move(dispatchable));
                 inst = alloc_.Construct<DispatchableInstance>(
                     [](void* worker_ptr) { static_cast<Dispatchable*>(worker_ptr)->Dispatch(); },
-                    [](TLSFAllocator<HeapAllocator>& alloc, void* worker_ptr) { alloc.Deconstruct(static_cast<Dispatchable*>(worker_ptr)); },
+                    [](TLSFRAMAllocator<HeapAllocator>& alloc, void* worker_ptr) { alloc.Deconstruct(static_cast<Dispatchable*>(worker_ptr)); },
                     ptr,
                     instances_.size()
                 );
@@ -137,20 +155,10 @@ namespace Prism
                 roller_.push_back(inst);
             }
             cv_.notify_one();
-            return DispatchableHandle<Dispatchable> { *inst };
+            return DispatchableHandle<Dispatchable> { *this, *inst };
         }
 
-        void Clean() {
-            std::lock_guard lock(mtx_);
-            for (auto* h : dying_) {
-                auto* back = instances_.back();
-                instances_[h->index] = back;
-                back->index = h->index;
-                instances_.pop_back();
-                DestroyInstance(h);
-            }
-            dying_.clear();
-        }
+        void Clean() {}
 
         void Stop() {
             {
@@ -171,7 +179,6 @@ namespace Prism
             }
             instances_.clear();
             roller_.clear();
-            dying_.clear();
         }
     };
 }
