@@ -49,9 +49,6 @@ namespace Prism {
     DECL_UNIGRAPCMD_PREFIX(CopyTexture, 0x301);
     DECL_UNIGRAPCMD_PREFIX(ResolveTexture, 0x302);
 
-    DECL_UNIGRAPCMD_PREFIX(ResourceBarrier, 0x400);
-
-
 
     DECL_UNICOPYCMD_PREFIX(CopyBuffer, 0x000);
     DECL_UNICOPYCMD_PREFIX(CopyTexture, 0x001);
@@ -73,8 +70,6 @@ namespace Prism {
 
     DECL_UNICOMPCMD_PREFIX(CopyBuffer,  0x300);
     DECL_UNICOMPCMD_PREFIX(CopyTexture, 0x301);
-
-    DECL_UNICOMPCMD_PREFIX(ResourceBarrier, 0x400);
 
     enum class UniPrimitiveTopology : uint8_t {
         POINT_LIST,
@@ -284,10 +279,6 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
-    DECL_UNIGRAPCMD(ResourceBarrier) {
-        uint64_t barriers_count {};
-    };
-
 #define DECL_UNICOPYCMD(cmd) struct UniCopyCommand##cmd : UniCommandBase<UniCopyCommandPrefix_##cmd>
 
     DECL_UNICOPYCMD(CopyBuffer) {
@@ -350,10 +341,6 @@ namespace Prism {
         UniTextureCopyRegion region {};
     };
 
-    DECL_UNICOMPCMD(ResourceBarrier) {
-        uint64_t barriers_count {};
-    };
-
 
 
     struct UniCommandList {
@@ -363,6 +350,7 @@ namespace Prism {
         struct SynchronizeScope {
             uint64_t cmd_idx_begin;
             uint64_t cmd_idx_end;
+            bool is_cross_pass { false };
             std::map<VirtualResourceHandle, std::vector<UniResourceStates>> barriers;
         };
 
@@ -374,6 +362,7 @@ namespace Prism {
         struct ScopeStateRecord {
             UniResourceStates state;
             uint64_t cmd_idx;
+            bool is_cross_pass { false };
         };
 
         std::optional<FlexibleByteBuffer> rec_buffer_;
@@ -383,10 +372,10 @@ namespace Prism {
         std::deque<SynchronizeScope> sync_scopes_;
         std::deque<InsertBarrier> merged_auto_insert_barriers_;
         uint64_t cmd_idx_ {};
-        RenderContext& rctx_;
+        FrameContext& rctx_;
         uint64_t buffer_idx_;
 
-        UniCommandList(BufferAllocator& allocator, RenderContext& rctx)
+        UniCommandList(BufferAllocator& allocator, FrameContext& rctx)
             : rec_buffer_(std::in_place, allocator, 32 * 1024),
               rec_stream_(std::in_place, *rec_buffer_),
               rctx_(rctx),
@@ -424,14 +413,22 @@ namespace Prism {
             return (static_cast<uint32_t>(s) & ~UNISTATES_UAV_MASK) == 0;
         }
 
+        static bool IsExplicitTransitionState(UniResourceStates s) {
+            return s == UniResourceStates::COMMON || s == UniResourceStates::PRESENT;
+        }
+
         static UniResourceStates MergeInnerScopeStates(UniResourceStates before, UniResourceStates current) {
-            if (!IsReadOnlyStates(current) && !IsWriteOnlyStates(current) && !IsUAVState(current)) {
+            if (!IsReadOnlyStates(current) && !IsWriteOnlyStates(current) && !IsUAVState(current) && !IsExplicitTransitionState(current)) {
                 LFATAL("Invalid or unsupported UniResourceStates {} in sync scope", static_cast<uint32_t>(current));
             }
             if (HasAnyState(current, UniResourceStates::DEPTH_READ) && (static_cast<uint32_t>(current) & UNISTATES_BUFFER_ONLY_MASK) != 0) {
                 LFATAL("Cannot mix buffer-only read states with DEPTH_READ in sync scope (current: {})", static_cast<uint32_t>(current));
             }
-            if (before == UniResourceStates::UNDEFINED || before == UniResourceStates::COMMON) return current;
+            if (before == UniResourceStates::UNDEFINED) return current;
+            if (IsExplicitTransitionState(before) || IsExplicitTransitionState(current)) {
+                if (before == current) return current;
+                LFATAL("Explicit transition state cannot be combined with other state in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+            }
 
             if (IsReadOnlyStates(before) && IsReadOnlyStates(current)) {
                 const auto merged = before | current;
@@ -471,11 +468,16 @@ namespace Prism {
                     continue;
                 }
                 auto& last = merged.back();
-                if (IsReadOnlyStates(last.state) && IsReadOnlyStates(record.state)) {
+                if (last.cmd_idx == record.cmd_idx) {
+                    last.state = record.state;
+                    last.is_cross_pass = record.is_cross_pass;
+                    continue;
+                }
+                if (!record.is_cross_pass && !last.is_cross_pass && IsReadOnlyStates(last.state) && IsReadOnlyStates(record.state)) {
                     last.state |= record.state;
                     continue;
                 }
-                if (IsWriteOnlyStates(last.state) && last.state == record.state) continue;
+                if (!IsUAVState(record.state) && last.state == record.state) continue;
                 merged.push_back(record);
             }
             return merged;
@@ -490,7 +492,7 @@ namespace Prism {
                     if (res == nullptr) LFATAL("Null VirtualResourceHandle in sync scope at cmd_idx {}", scope.cmd_idx_begin);
                     auto merged = UniResourceStates::UNDEFINED;
                     for (auto s : states) merged = MergeInnerScopeStates(merged, s);
-                    if (merged != UniResourceStates::UNDEFINED) tracks[res].emplace_back(merged, scope.cmd_idx_begin);
+                    tracks[res].emplace_back(merged, scope.cmd_idx_begin, scope.is_cross_pass);
                 }
             }
 
@@ -511,14 +513,18 @@ namespace Prism {
                     });
                 }
                 for (size_t i = 1; i < merged_track.size(); ++i) {
-                    generated.push_back({
-                        .cmd_idx = merged_track[i].cmd_idx,
-                        .barrier = {
-                            .before = merged_track[i - 1].state,
-                            .after = merged_track[i].state,
-                            .ref_resource = res
-                        }
-                    });
+                    const auto prev = merged_track[i - 1].state;
+                    const auto curr = merged_track[i].state;
+                    if (prev != curr || (IsUAVState(prev) && IsUAVState(curr))) {
+                        generated.push_back({
+                            .cmd_idx = merged_track[i].cmd_idx,
+                            .barrier = {
+                                .before = prev,
+                                .after = curr,
+                                .ref_resource = res
+                            }
+                        });
+                    }
                 }
                 track_state = merged_track.back().state;
             }
@@ -574,12 +580,12 @@ namespace Prism {
 
     protected:
         CommandListType& list_;
-        RenderContext& rctx_;
+        FrameContext& rctx_;
         const FixedByteBuffer& buffer_;
         ByteBufferInputStream stream_;
         std::string transpiler_name_;
 
-        UniCommandTranspilerD3D12(CommandListType& list, RenderContext& ctx, const std::string& transpiler_name)
+        UniCommandTranspilerD3D12(CommandListType& list, FrameContext& ctx, const std::string& transpiler_name)
             : list_(list),
               rctx_(ctx),
               buffer_(RequireFrozenBuffer(list)),

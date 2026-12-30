@@ -2,13 +2,33 @@
 
 namespace Prism
 {
+    FrameContext::FrameContext(DXDevice& device, uint64_t buffer_count) : device_(device) {
+        Reset(buffer_count);
+    }
+
+    void FrameContext::Reset(uint64_t buffer_count) {
+        RUNTIME_ASSERT(buffer_count > 0 && buffer_count <= kMaxLayers);
+        buffer_count_ = buffer_count;
+        buffer_index_ = 0;
+    }
+
+    void FrameContext::AdvanceFrame() {
+        buffer_index_ = (buffer_index_ + 1) % buffer_count_;
+        ++total_frames_;
+    }
+
+    uint64_t FrameContext::GetBufferCount() const { return buffer_count_; }
+    uint64_t FrameContext::GetBufferIndex() const { return buffer_index_; }
+    uint64_t FrameContext::GetTotalFrames() const { return total_frames_; }
+    DXDevice& FrameContext::GetDevice() const { return device_; }
+
     void RenderContext::ReleaseBackBuffers() {
         for (auto* buf : buffers_) if (buf != nullptr) buf->Release();
         buffers_.clear();
     }
 
-    RenderContext::RenderContext(DXDevice& device, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn)
-        : device_(device), queue_for_create_(queue_for_create), allow_vsync_(allow_vsync) {
+    RenderContext::RenderContext(FrameContext& frame_ctx, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn)
+        : frame_ctx_(frame_ctx), queue_for_create_(queue_for_create), allow_vsync_(allow_vsync) {
         RebuildSwapChain(desc_fill_fn);
     }
 
@@ -23,15 +43,15 @@ namespace Prism
         swapchain_.Reset();
         swapchain_desc_ = {};
         desc_fill_fn(swapchain_desc_);
-        buffer_count_ = swapchain_desc_.BufferCount;
-        buffer_index_ = 0;
-        DXASSERT(device_.GetFactory()->CreateSwapChain(queue_for_create_, &swapchain_desc_, &swapchain_));
+        frame_ctx_.Reset(swapchain_desc_.BufferCount);
+        auto& device = frame_ctx_.GetDevice();
+        DXASSERT(device.GetFactory()->CreateSwapChain(queue_for_create_, &swapchain_desc_, &swapchain_));
         if (swapchain_desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) {
-            DXASSERT(device_.GetFactory()->MakeWindowAssociation(swapchain_desc_.OutputWindow, DXGI_MWA_NO_ALT_ENTER));
+            DXASSERT(device.GetFactory()->MakeWindowAssociation(swapchain_desc_.OutputWindow, DXGI_MWA_NO_ALT_ENTER));
         }
-        buffers_.resize(buffer_count_);
-        for (uint64_t i = 0; i < buffer_count_; ++i) {
-            DXASSERT(swapchain_->GetBuffer(i, IID_PPV_ARGS(&buffers_[i])));
+        buffers_.resize(swapchain_desc_.BufferCount);
+        for (uint64_t i = 0; i < swapchain_desc_.BufferCount; ++i) {
+            DXASSERT(swapchain_->GetBuffer(static_cast<UINT>(i), IID_PPV_ARGS(&buffers_[i])));
         }
     }
 
@@ -46,14 +66,13 @@ namespace Prism
         const UINT flags = (!allow_vsync_ && !is_exclusive_fullscreen_ && (swapchain_desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
             ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         DXASSERT(swapchain_->Present(sync_interval, flags));
-        buffer_index_ = (buffer_index_ + 1) % buffer_count_;
-        ++total_frames_;
+        frame_ctx_.AdvanceFrame();
     }
 
-    uint64_t RenderContext::GetBufferCount() const { return buffer_count_; }
-    uint64_t RenderContext::GetBufferIndex() const { return buffer_index_; }
-    uint64_t RenderContext::GetTotalFrames() const { return total_frames_; }
-    DXDevice& RenderContext::GetDevice() const { return device_; }
+    uint64_t RenderContext::GetBufferCount() const { return frame_ctx_.GetBufferCount(); }
+    uint64_t RenderContext::GetBufferIndex() const { return frame_ctx_.GetBufferIndex(); }
+    uint64_t RenderContext::GetTotalFrames() const { return frame_ctx_.GetTotalFrames(); }
+    DXDevice& RenderContext::GetDevice() const { return frame_ctx_.GetDevice(); }
 
     RenderContext::~RenderContext() {
         if (swapchain_ != nullptr && is_exclusive_fullscreen_) {

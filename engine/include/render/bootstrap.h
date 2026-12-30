@@ -9,6 +9,7 @@
 #include "resident.h"
 #include "render_graph.h"
 #include "../io/model.h"
+#include "../io/cubemap.h"
 
 namespace Prism {
     class Ticker {
@@ -56,17 +57,15 @@ namespace Prism {
     };
 
     class PrismEngine {
-        BootstrapParameters parameters_;
-        bool stop_flag_ {};
-        Ticker ticker_;
-        Window<PrismEngine> window_;
+    protected:
+        CoreBootstrapParameters core_params_;
         DXDevice device_;
         TLSFRAMAllocator<HeapAllocator> ram_alloc_;
         WorkerGroup worker_group_;
         BufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>> buf_alloc_;
         FenceSet fences_;
+        FrameContext frame_ctx_;
         GraphicsEngine graphics_engine_;
-        RenderContext render_ctx_;
         TopGRAMAllocator gram_alloc_;
         DMACopyEngine dma_engine_;
         PersistResourceManager persist_mgr_;
@@ -74,23 +73,77 @@ namespace Prism {
         BindlessHeap bindless_heap_;
         RTVHeap rtv_heap_;
         DSVHeap dsv_heap_;
-        StreamingAssetsManager streaming_mgr_;
         RenderGraph graph_;
         GraphicsPipelineManager gp_mgr_;
         ComputePipelineManager cp_mgr_;
-        PrismModelLoader pm_loader_;
 
     public:
-        PrismEngine(const BootstrapParameters& boot_params, HINSTANCE hinst = nullptr)
-            : parameters_(boot_params),
-              ticker_(parameters_.fps_limit == 0 ? 0.0f : 1.0f / static_cast<float>(parameters_.fps_limit)),
-              window_(hinst, boot_params.width, boot_params.height, this, boot_params.full_screen),
-              ram_alloc_(TLSFAllocatorProfile { .Total = parameters_.main_tlsf_alloc_size }),
-              worker_group_(ram_alloc_, parameters_.parallel_threads_count),
+        explicit PrismEngine(const CoreBootstrapParameters& params)
+            : core_params_(params),
+              ram_alloc_(TLSFAllocatorProfile { .Total = core_params_.main_tlsf_alloc_size }),
+              worker_group_(ram_alloc_, core_params_.parallel_threads_count),
               buf_alloc_(ram_alloc_),
               fences_(device_),
-              graphics_engine_(device_, fences_, parameters_.buffers, parameters_.graphics_queue_lists),
-              render_ctx_(device_, graphics_engine_, parameters_.allow_vsync != 0, [&](DXGI_SWAP_CHAIN_DESC& desc) {
+              frame_ctx_(device_, core_params_.buffers),
+              graphics_engine_(device_, fences_, core_params_.buffers, core_params_.graphics_queue_lists),
+              gram_alloc_(device_),
+              dma_engine_(device_, gram_alloc_, fences_, frame_ctx_, worker_group_, core_params_.dma_tlsf_alloc_size,
+                  core_params_.buffers, core_params_.copy_queue_lists,
+                  core_params_.dma_upload_ringbuffer_size, core_params_.dma_download_ringbuffer_size),
+              persist_mgr_(core_params_, gram_alloc_, fences_, worker_group_),
+              resident_mgr_(core_params_, gram_alloc_, fences_, worker_group_),
+              bindless_heap_(core_params_, frame_ctx_, device_),
+              rtv_heap_(core_params_, frame_ctx_, device_),
+              dsv_heap_(core_params_, frame_ctx_, device_),
+              graph_(core_params_, ram_alloc_, frame_ctx_, gram_alloc_, persist_mgr_, resident_mgr_, graphics_engine_, rtv_heap_, dsv_heap_, bindless_heap_),
+              gp_mgr_(device_),
+              cp_mgr_(device_) {
+            worker_group_.Start();
+        }
+        NO_COPY_MOVE(PrismEngine);
+
+        const CoreBootstrapParameters& GetCoreParams() const noexcept { return core_params_; }
+        DXDevice& GetDevice() { return device_; }
+        TLSFRAMAllocator<HeapAllocator>& GetRAMAllocator() { return ram_alloc_; }
+        WorkerGroup& GetWorkerGroup() { return worker_group_; }
+        BufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>>& GetBufferAllocator() { return buf_alloc_; }
+        FenceSet& GetFences() { return fences_; }
+        FrameContext& GetFrameContext() { return frame_ctx_; }
+        GraphicsEngine& GetGraphicsEngine() { return graphics_engine_; }
+        DMACopyEngine& GetDMACopyEngine() { return dma_engine_; }
+        TopGRAMAllocator& GetGRAMAllocator() { return gram_alloc_; }
+        PersistResourceManager& GetPersistResourceManager() { return persist_mgr_; }
+        ResidentResourceManager& GetResidentResourceManager() { return resident_mgr_; }
+        BindlessHeap& GetBindlessHeap() { return bindless_heap_; }
+        RTVHeap& GetRTVHeap() { return rtv_heap_; }
+        DSVHeap& GetDSVHeap() { return dsv_heap_; }
+        RenderGraph& GetRenderGraph() { return graph_; }
+        GraphicsPipelineManager& GetGraphicsPipelineManager() { return gp_mgr_; }
+        ComputePipelineManager& GetComputePipelineManager() { return cp_mgr_; }
+
+        virtual ~PrismEngine() {
+            graphics_engine_.Flush();
+            dma_engine_.Flush();
+        }
+    };
+
+    class PrismRenderEngine : public PrismEngine {
+        BootstrapParameters parameters_;
+        bool stop_flag_ {};
+        Ticker ticker_;
+        Window<PrismRenderEngine> window_;
+        RenderContext render_ctx_;
+        StreamingAssetsManager streaming_mgr_;
+        PrismModelLoader pm_loader_;
+        CubeMapLoader cubemap_loader_;
+
+    public:
+        PrismRenderEngine(const BootstrapParameters& boot_params, HINSTANCE hinst = nullptr)
+            : PrismEngine(boot_params.ToCoreParams()),
+              parameters_(boot_params),
+              ticker_(parameters_.fps_limit == 0 ? 0.0f : 1.0f / static_cast<float>(parameters_.fps_limit)),
+              window_(hinst, boot_params.width, boot_params.height, this, boot_params.full_screen),
+              render_ctx_(frame_ctx_, graphics_engine_, parameters_.allow_vsync != 0, [&](DXGI_SWAP_CHAIN_DESC& desc) {
                   desc.BufferCount = parameters_.buffers;
                   desc.BufferDesc.Width = parameters_.width;
                   desc.BufferDesc.Height = parameters_.height;
@@ -106,20 +159,11 @@ namespace Prism {
                       desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
                   }
               }),
-              gram_alloc_(device_),
-              dma_engine_(device_, gram_alloc_, fences_, render_ctx_, worker_group_, parameters_.dma_tlsf_alloc_size,
-                  parameters_.buffers, parameters_.copy_queue_lists,
-                  parameters_.dma_upload_ringbuffer_size, parameters_.dma_download_ringbuffer_size),
-              persist_mgr_(parameters_, gram_alloc_, fences_, worker_group_),
-              resident_mgr_(parameters_, gram_alloc_, fences_, worker_group_),
-              bindless_heap_(parameters_, render_ctx_, device_),
-              rtv_heap_(parameters_, render_ctx_, device_),
-              dsv_heap_(parameters_, render_ctx_, device_),
               streaming_mgr_(device_, persist_mgr_, resident_mgr_, bindless_heap_, dma_engine_, worker_group_),
-              graph_(parameters_, ram_alloc_, render_ctx_, gram_alloc_, persist_mgr_, resident_mgr_, graphics_engine_, rtv_heap_, dsv_heap_, bindless_heap_),
-              gp_mgr_(device_),
-              cp_mgr_(device_),
-              pm_loader_(dma_engine_.GetBufferAllocator(), graph_, bindless_heap_, streaming_mgr_) {}
+              pm_loader_(dma_engine_.GetBufferAllocator(), graph_, streaming_mgr_),
+              cubemap_loader_(graph_, streaming_mgr_) {
+            graph_.ImportBackBuffer(render_ctx_.GetBackBuffers());
+        }
 
         void Start() {
             stop_flag_ = false;
@@ -135,7 +179,7 @@ namespace Prism {
                     ticker.Stop();
                     return;
                 }
-                streaming_mgr_.Update(render_ctx_.GetTotalFrames());
+                streaming_mgr_.Update();
                 LoopRender();
                 worker_group_.Clean();
             });
@@ -153,42 +197,28 @@ namespace Prism {
         float GetDeltaTime() const noexcept { return ticker_.GetDeltaTime(); }
         Ticker& GetTicker() { return ticker_; }
         const BootstrapParameters& GetBootParams() const { return parameters_; }
-        Window<PrismEngine>& GetWindow() { return window_; }
-        DXDevice& GetDevice() { return device_; }
-        TLSFRAMAllocator<HeapAllocator>& GetRAMAllocator() { return ram_alloc_; }
-        WorkerGroup& GetWorkerGroup() { return worker_group_; }
-        BufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>>& GetBufferAllocator() { return buf_alloc_; }
-        FenceSet& GetFences() { return fences_; }
-        GraphicsEngine& GetGraphicsEngine() { return graphics_engine_; }
-        DMACopyEngine& GetDMACopyEngine() { return dma_engine_; }
+        Window<PrismRenderEngine>& GetWindow() { return window_; }
         RenderContext& GetRenderContext() { return render_ctx_; }
-        TopGRAMAllocator& GetGRAMAllocator() { return gram_alloc_; }
-        PersistResourceManager& GetPersistResourceManager() { return persist_mgr_; }
-        ResidentResourceManager& GetResidentResourceManager() { return resident_mgr_; }
-        BindlessHeap& GetBindlessHeap() { return bindless_heap_; }
-        RTVHeap& GetRTVHeap() { return rtv_heap_; }
-        DSVHeap& GetDSVHeap() { return dsv_heap_; }
         StreamingAssetsManager& GetStreamingAssetsManager() { return streaming_mgr_; }
-        RenderGraph& GetRenderGraph() { return graph_; }
-        GraphicsPipelineManager& GetGraphicsPipelineManager() { return gp_mgr_; }
-        ComputePipelineManager& GetComputePipelineManager() { return cp_mgr_; }
         PrismModelLoader& GetPrismModelLoader() { return pm_loader_; }
+        CubeMapLoader& GetCubeMapLoader() { return cubemap_loader_; }
 
-        virtual ~PrismEngine() {
+        ~PrismRenderEngine() override {
             window_.Detach();
             Stop();
             graphics_engine_.Flush();
             dma_engine_.Flush();
+            graph_.ClearBackBuffer();
         }
 
-        virtual void OnClose(WPARAM) = 0;
-        virtual void OnActive(WPARAM wp) = 0;
-        virtual void OnKeyDown(WPARAM key) = 0;
-        virtual void OnKeyUp(WPARAM key) = 0;
-        virtual void OnMouseButtonDown(int button, int x, int y) = 0;
-        virtual void OnMouseButtonUp(int button) = 0;
-        virtual void OnMouseMove(int x, int y) = 0;
-        virtual void OnMouseWheel(int delta) = 0;
+        virtual void OnClose(WPARAM) {}
+        virtual void OnActive(WPARAM wp) {}
+        virtual void OnKeyDown(WPARAM key) {}
+        virtual void OnKeyUp(WPARAM key) {}
+        virtual void OnMouseButtonDown(int button, int x, int y) {}
+        virtual void OnMouseButtonUp(int button) {}
+        virtual void OnMouseMove(int x, int y) {}
+        virtual void OnMouseWheel(int delta) {}
 
         virtual void LoopRender() = 0;
     };

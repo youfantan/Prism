@@ -12,7 +12,7 @@ namespace Prism {
         }
 
     public:
-        UniCopyCommandTranspilerD3D12(UniCopyCommandList& cmdlist, RenderContext& ctx)
+        UniCopyCommandTranspilerD3D12(UniCopyCommandList& cmdlist, FrameContext& ctx)
             : UniCommandTranspilerD3D12(cmdlist, ctx, "UniCopyCommandTranspilerD3D12") {}
 
         void Translate(ID3D12GraphicsCommandList* list) {

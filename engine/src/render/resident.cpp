@@ -68,29 +68,42 @@ namespace Prism {
         resident_mgr_.MakeResidentEvicted(chunk.resource);
         chunk.dma_handles.clear();
         chunk.staging_buffer.reset();
+        chunk.acquire_count = 0;
+        chunk.last_acquire_seq = 0;
         chunk.state = StreamingState::Unloaded;
     }
 
-    void StreamingAssetsManager::EvictIfNeeded(uint64_t target_free_bytes, uint64_t current_frame, bool force_ignore_grace) {
-        if (resident_mgr_.GetAvailableBytes() >= target_free_bytes) return;
-        std::vector<ChunkEntry*> candidates;
-        for (auto& [_, c] : chunks_) {
-            if (c.state != StreamingState::Resident || c.pin_count > 0 || c.file_source == nullptr) continue;
-            if (c.last_used_frame >= current_frame) continue;
-            if (!force_ignore_grace && (current_frame - c.last_used_frame) < config_.evict_grace_frames) continue;
-            candidates.push_back(&c);
-        }
-        std::ranges::sort(candidates, [](const ChunkEntry* a, const ChunkEntry* b) {
-            if (a->last_used_frame != b->last_used_frame) return a->last_used_frame < b->last_used_frame;
-            return a->priority < b->priority;
-        });
-        uint64_t freed_estimate = 0;
+    bool StreamingAssetsManager::TryMakeResident(ChunkEntry& chunk) {
+        if (resident_mgr_.MakeResidentInstanced(chunk.resource)) return true;
+        resident_mgr_.TryReclaim();
+        if (resident_mgr_.MakeResidentInstanced(chunk.resource)) return true;
+
         const uint64_t avail = resident_mgr_.GetAvailableBytes();
-        for (auto* c : candidates) {
-            if (avail + freed_estimate >= target_free_bytes) break;
-            freed_estimate += c->estimated_vram_bytes;
-            EvictChunk(*c);
+        const uint64_t pending = resident_mgr_.GetPendingEvictBytes();
+        const uint64_t deficit = chunk.estimated_vram_bytes > avail + pending ? chunk.estimated_vram_bytes - (avail + pending) : 0;
+        if (deficit == 0 && pending > 0) return false;
+
+        std::vector<ChunkEntry*> candidates;
+        for (auto& [_, entry] : chunks_) {
+            if (entry.state != StreamingState::Resident || entry.pin_count > 0 || entry.file_source == nullptr) continue;
+            candidates.push_back(&entry);
         }
+        if (candidates.empty()) return false;
+
+        std::ranges::sort(candidates, [](const ChunkEntry* a, const ChunkEntry* b) {
+            if (a->acquire_count != b->acquire_count) return a->acquire_count < b->acquire_count;
+            return a->last_acquire_seq < b->last_acquire_seq;
+        });
+
+        uint64_t freed = 0;
+        for (auto* victim : candidates) {
+            EvictChunk(*victim);
+            freed += victim->estimated_vram_bytes;
+            resident_mgr_.TryReclaim();
+            if (resident_mgr_.MakeResidentInstanced(chunk.resource)) return true;
+            if (freed >= deficit) break;
+        }
+        return false;
     }
 
     void StreamingAssetsManager::SubmitChunkUpload(ChunkEntry& chunk) {
@@ -115,19 +128,19 @@ namespace Prism {
                 }
             }
         } else {
-            const uint16_t mips = chunk.resource->desc.MipLevels;
+            const uint32_t subresources = static_cast<uint32_t>(chunk.resource->desc.MipLevels) * chunk.resource->desc.DepthOrArraySize;
             uint64_t src_off = 0;
-            for (uint16_t mip = 0; mip < mips; ++mip) {
+            for (uint32_t sub = 0; sub < subresources; ++sub) {
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
                 UINT num_rows = 0;
                 UINT64 row_bytes = 0, total_bytes = 0;
-                device_->GetCopyableFootprints(&chunk.resource->desc, mip, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes);
+                device_->GetCopyableFootprints(&chunk.resource->desc, sub, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes);
                 const uint64_t packed_size = row_bytes * num_rows;
                 RUNTIME_ASSERT(src_off + packed_size <= staging.GetReadLimit());
-                FixedByteBuffer mip_buf(dma_.GetBufferAllocator(), packed_size);
-                std::memcpy(mip_buf.Data(), staging.Data() + src_off, packed_size);
-                chunk.dma_handles.push_back(dma_.UploadTexture(std::move(mip_buf), chunk.resource,
-                    DMACopyEngine::CopyTextureRegionInfo::UploadInfo(0, mip, 0)));
+                FixedByteBuffer sub_buf(dma_.GetBufferAllocator(), packed_size);
+                std::memcpy(sub_buf.Data(), staging.Data() + src_off, packed_size);
+                chunk.dma_handles.push_back(dma_.UploadTexture(std::move(sub_buf), chunk.resource,
+                    DMACopyEngine::CopyTextureRegionInfo::UploadInfo(0, sub, 0)));
                 src_off += packed_size;
             }
         }
@@ -192,12 +205,12 @@ namespace Prism {
         return h;
     }
 
-    void StreamingAssetsManager::Acquire(StreamingChunkHandle h, float priority, uint64_t current_frame) {
+    void StreamingAssetsManager::Acquire(StreamingChunkHandle h) {
         auto it = chunks_.find(h);
         if (it == chunks_.end()) return;
         auto& c = it->second;
-        c.last_used_frame = current_frame;
-        if (priority > c.priority) c.priority = priority;
+        ++c.acquire_count;
+        c.last_acquire_seq = ++acquire_seq_;
         if (c.state == StreamingState::Unloaded && c.file_source != nullptr) {
             c.state = StreamingState::QueuedIO;
             wanted_chunks_.push_back(h);
@@ -221,7 +234,7 @@ namespace Prism {
         return GetState(h) == StreamingState::Resident;
     }
 
-    void StreamingAssetsManager::Update(uint64_t current_frame) {
+    void StreamingAssetsManager::Update() {
         std::erase_if(uploading_chunks_, [&](StreamingChunkHandle h) {
             auto it = chunks_.find(h);
             if (it == chunks_.end()) return true;
@@ -250,33 +263,16 @@ namespace Prism {
             }
         }
 
-        const uint64_t cap = resident_mgr_.GetCapacity();
-        const uint64_t high_limit = static_cast<uint64_t>(static_cast<double>(cap) * config_.high_watermark);
-        const uint64_t low_limit = static_cast<uint64_t>(static_cast<double>(cap) * config_.low_watermark);
-        if (resident_mgr_.GetUsedBytes() > high_limit) EvictIfNeeded(cap - low_limit, current_frame, false);
-
-        std::ranges::sort(ready_to_upload_, [&](StreamingChunkHandle a, StreamingChunkHandle b) {
-            return chunks_.at(a).priority > chunks_.at(b).priority;
-        });
         std::erase_if(ready_to_upload_, [&](StreamingChunkHandle h) {
             auto it = chunks_.find(h);
             if (it == chunks_.end()) return true;
             auto& c = it->second;
-            if (!resident_mgr_.MakeResidentInstanced(c.resource)) {
-                EvictIfNeeded(c.estimated_vram_bytes, current_frame, false);
-                if (!resident_mgr_.MakeResidentInstanced(c.resource)) {
-                    EvictIfNeeded(c.estimated_vram_bytes, current_frame, true);
-                    if (!resident_mgr_.MakeResidentInstanced(c.resource)) return false;
-                }
-            }
+            if (!TryMakeResident(c)) return false;
             SubmitChunkUpload(c);
             return true;
         });
 
         if (!wanted_chunks_.empty()) {
-            std::ranges::sort(wanted_chunks_, [&](StreamingChunkHandle a, StreamingChunkHandle b) {
-                return chunks_.at(a).priority > chunks_.at(b).priority;
-            });
             std::vector<IORequest> to_dispatch;
             uint64_t io_bytes = 0;
             uint32_t io_count = 0;
@@ -289,7 +285,10 @@ namespace Prism {
                 }
                 c.state = StreamingState::ReadingIO;
                 to_dispatch.push_back(IORequest {
-                    .handle = h, .file_source = c.file_source, .file_offset = c.file_offset, .byte_size = c.byte_size
+                    .handle = h,
+                    .file_source = c.file_source,
+                    .file_offset = c.file_offset,
+                    .byte_size = c.byte_size
                 });
                 io_bytes += c.byte_size;
                 ++io_count;

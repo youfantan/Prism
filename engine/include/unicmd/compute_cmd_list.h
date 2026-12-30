@@ -4,7 +4,7 @@
 
 namespace Prism {
     struct UniComputeCommandList : UniCommandList {
-        UniComputeCommandList(BufferAllocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
+        UniComputeCommandList(BufferAllocator& allocator, FrameContext& rctx) : UniCommandList(allocator, rctx) {}
         UniComputeCommandList(const UniComputeCommandList&) = delete;
         UniComputeCommandList(UniComputeCommandList&& other) noexcept
             : UniCommandList(std::move(other)),
@@ -26,7 +26,7 @@ namespace Prism {
         void BindReadWriteSSBO(uint32_t index, VirtualResourceHandle handle, UniResourceStates states = UniResourceStates::COMPUTE_UAV, uint64_t offset = 0);
         void CopyBuffer(const UniBufferCopyRegion& region);
         void CopyTexture(const UniTextureCopyRegion& region);
-        void ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers);
+        void CrossPassResourceBarrier(VirtualResourceHandle res, UniResourceStates states);
         void Dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1);
         void Close();
     private:

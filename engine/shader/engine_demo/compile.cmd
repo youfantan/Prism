@@ -13,5 +13,7 @@ set "DIR=%~dp0"
 "%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%tone_mapping_vs.cso" "%DIR%tone_mapping.hlsl" || exit /b 1
 "%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%tone_mapping_ps.cso" "%DIR%tone_mapping.hlsl" || exit /b 1
 "%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%shadow_vs.cso" "%DIR%shadow.hlsl" || exit /b 1
+"%DXC%" -T vs_6_6 -E VSMain -Fo "%DIR%cubemap_vs.cso" "%DIR%cubemap.hlsl" || exit /b 1
+"%DXC%" -T ps_6_6 -E PSMain -Fo "%DIR%cubemap_ps.cso" "%DIR%cubemap.hlsl" || exit /b 1
 echo Compiled shaders successfully.
-pause
+if /i "%~1" neq "--nopause" pause

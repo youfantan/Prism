@@ -121,12 +121,14 @@ namespace Prism {
         ref_handles_.insert(region.dst);
     }
 
-    void UniComputeCommandList::ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers) {
-        UniComputeCommandResourceBarrier cmd {
-            .barriers_count = barriers.size()
-        };
-        AppendCommandWithArray(cmd, barriers.data(), barriers.size());
-        for (const auto& b : barriers) ref_handles_.insert(b.ref_resource);
+    void UniComputeCommandList::CrossPassResourceBarrier(VirtualResourceHandle res, UniResourceStates states) {
+        if (in_compute_pass_) LFATAL("Illegal UniComputeCommandList::CrossPassResourceBarrier call: must be outside a ComputePass");
+        auto& scope = sync_scopes_.emplace_back();
+        scope.cmd_idx_begin = cmd_idx_;
+        scope.cmd_idx_end = cmd_idx_;
+        scope.is_cross_pass = true;
+        scope.barriers[res].push_back(states);
+        ref_handles_.insert(res);
     }
 
     void UniComputeCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {

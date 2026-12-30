@@ -157,7 +157,40 @@ struct ToneMapping {
     using ToneMappingPipelineBindings = GraphicsPipelineBindings<ToneMappingTargetDeps, ToneMappingIADeps, ToneMappingResourceDeps, ToneMappingStaticSamplerDeps>;
 };
 
-class Demo : public PrismEngine {
+struct SkyBox {
+    struct SkyBoxConsts {
+        Mat4DFP32 world_transform;
+        uint32_t cubemap_bindless_index;
+        float intensity;
+    };
+
+    using VertexBinding = PerVertexSlotBinding<0,
+        IAElement<"POSITION", DXGI_FORMAT_R32G32B32_FLOAT, 0>
+    >;
+
+    using SkyBoxResourceDeps = GraphicsPipelineResourceDependencies<
+        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_PIXEL>,
+        Const32BitsBinding<SkyBoxConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>,
+        ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>
+    >;
+
+    using SkyBoxStaticSamplerDeps = GraphicsPipelineStaticSamplerDependencies<
+        LinearClampSampler<0, 0, D3D12_SHADER_VISIBILITY_PIXEL>
+    >;
+
+    using SkyBoxIADeps = GraphicsPipelineIADependencies<
+        VertexBinding
+    >;
+
+    using SkyBoxTargetDeps = GraphicsPipelineTargetDependencies<
+        DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>,
+        RenderTargetBinding<DXGI_FORMAT_R16G16B16A16_FLOAT>
+    >;
+
+    using SkyBoxPipelineBindings = GraphicsPipelineBindings<SkyBoxTargetDeps, SkyBoxIADeps, SkyBoxResourceDeps, SkyBoxStaticSamplerDeps>;
+};
+
+class Demo : public PrismRenderEngine {
     FreeCamera camera_;
     PerformanceMonitor perf_monitor_;
     RTVHeap::Handle backbuffer_rtv_ {};
@@ -166,8 +199,11 @@ class Demo : public PrismEngine {
     GraphicsPSOHandle shadow_pso_ { nullptr };
     GraphicsPSOHandle gbuffer_pso_ { nullptr };
     GraphicsPSOHandle lighting_pso_ { nullptr };
+    GraphicsPSOHandle skybox_pso_ { nullptr };
     GraphicsPSOHandle tone_mapping_pso_ { nullptr };
+    PersistResourceHandle cubemap_vertex_buffer_;
     ToneMapping::ToneMappingConsts tone_mapping_consts_;
+    PrismModelCubeMap skybox_;
 
     FixedByteBuffer LoadShaderBytecode(const std::string& filename) {
         if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), "../shader/engine_demo/" + filename)) return std::move(*buf);
@@ -186,13 +222,13 @@ class Demo : public PrismEngine {
 
 public:
     explicit Demo(const BootstrapParameters& params)
-        : PrismEngine(params),
+        : PrismRenderEngine(params),
           camera_(params.width, params.height, XMConvertToRadians(60.0f)) {
         camera_.SetPosition(0.0f, 2.5f, 8.0f);
         camera_.SetLookAt(0.0f, 1.5f, 0.0f);
         camera_.Aperture() = 4.0f;
         camera_.ShutterTime() = 1.0f / 60.0f;
-        camera_.ISO() = 800.0f;
+        camera_.ISO() = 400.0f;
 
         tone_mapping_consts_ = {
             .hdr_tex_offset = kInvalidU32,
@@ -201,9 +237,30 @@ public:
             .max_display_nits = 1000.0f
         };
 
-        backbuffer_rtv_ = GetRTVHeap().BindPersistResource(GetRenderGraph().GetBackBuffer());
-
-        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroExterior.pm")));
+        backbuffer_rtv_ = GetRenderGraph().BindPersistRTV(GetRenderGraph().GetBackBuffer());
+        skybox_ = GetCubeMapLoader().LoadCubeMap(FindAssets("san_giuseppe_bridge.penv"));
+        {
+            static constexpr Vec3DFP32 kCubeVertices[36] {
+                {  1.0f, -1.0f, -1.0f }, {  1.0f, -1.0f,  1.0f }, {  1.0f,  1.0f,  1.0f },
+                {  1.0f,  1.0f,  1.0f }, {  1.0f,  1.0f, -1.0f }, {  1.0f, -1.0f, -1.0f },
+                { -1.0f, -1.0f,  1.0f }, { -1.0f, -1.0f, -1.0f }, { -1.0f,  1.0f, -1.0f },
+                { -1.0f,  1.0f, -1.0f }, { -1.0f,  1.0f,  1.0f }, { -1.0f, -1.0f,  1.0f },
+                { -1.0f,  1.0f, -1.0f }, {  1.0f,  1.0f, -1.0f }, {  1.0f,  1.0f,  1.0f },
+                {  1.0f,  1.0f,  1.0f }, { -1.0f,  1.0f,  1.0f }, { -1.0f,  1.0f, -1.0f },
+                { -1.0f, -1.0f,  1.0f }, {  1.0f, -1.0f,  1.0f }, {  1.0f, -1.0f, -1.0f },
+                {  1.0f, -1.0f, -1.0f }, { -1.0f, -1.0f, -1.0f }, { -1.0f, -1.0f,  1.0f },
+                { -1.0f, -1.0f,  1.0f }, { -1.0f,  1.0f,  1.0f }, {  1.0f,  1.0f,  1.0f },
+                {  1.0f,  1.0f,  1.0f }, {  1.0f, -1.0f,  1.0f }, { -1.0f, -1.0f,  1.0f },
+                {  1.0f, -1.0f, -1.0f }, {  1.0f,  1.0f, -1.0f }, { -1.0f,  1.0f, -1.0f },
+                { -1.0f,  1.0f, -1.0f }, { -1.0f, -1.0f, -1.0f }, {  1.0f, -1.0f, -1.0f }
+            };
+            cubemap_vertex_buffer_ = GetRenderGraph().CreatePersistResource("SkyBox/CubeVB", ResourceDescHelper::Buffer(sizeof(kCubeVertices)));
+            FixedByteBuffer vb_data(GetDMACopyEngine().GetBufferAllocator(), sizeof(kCubeVertices));
+            std::memcpy(vb_data.Data(), kCubeVertices, sizeof(kCubeVertices));
+            auto upload_h = GetDMACopyEngine().UploadBuffer(std::move(vb_data), cubemap_vertex_buffer_);
+            GetDMACopyEngine().Sync(upload_h);
+        }
+        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroInterior.pm")));
         showcase_tex_slots_.reserve(showcase_pm_->textures.size());
         for (const auto& tex : showcase_pm_->textures) showcase_tex_slots_.push_back(tex.bindless_slot);
 
@@ -331,6 +388,51 @@ public:
             desc.SampleDesc = { .Count = 1, .Quality = 0 };
         });
 
+        auto skybox_vs_buf = LoadShaderBytecode("cubemap_vs.cso");
+        auto skybox_ps_buf = LoadShaderBytecode("cubemap_ps.cso");
+        skybox_pso_ = GetGraphicsPipelineManager().CreatePipeline<SkyBox::SkyBoxPipelineBindings>("SkyBox", [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+            desc.VS = { .pShaderBytecode = skybox_vs_buf.Data(), .BytecodeLength = skybox_vs_buf.GetReadLimit() };
+            desc.PS = { .pShaderBytecode = skybox_ps_buf.Data(), .BytecodeLength = skybox_ps_buf.GetReadLimit() };
+            desc.BlendState = {
+                .AlphaToCoverageEnable = FALSE,
+                .IndependentBlendEnable = FALSE,
+                .RenderTarget = {{
+                    .BlendEnable = FALSE,
+                    .LogicOpEnable = FALSE,
+                    .SrcBlend = D3D12_BLEND_ONE,
+                    .DestBlend = D3D12_BLEND_ZERO,
+                    .BlendOp = D3D12_BLEND_OP_ADD,
+                    .SrcBlendAlpha = D3D12_BLEND_ONE,
+                    .DestBlendAlpha = D3D12_BLEND_ZERO,
+                    .BlendOpAlpha = D3D12_BLEND_OP_ADD,
+                    .LogicOp = D3D12_LOGIC_OP_NOOP,
+                    .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL
+                }}
+            };
+            desc.SampleMask = UINT_MAX;
+            desc.RasterizerState = {
+                .FillMode = D3D12_FILL_MODE_SOLID,
+                .CullMode = D3D12_CULL_MODE_NONE,
+                .FrontCounterClockwise = TRUE,
+                .DepthBias = D3D12_DEFAULT_DEPTH_BIAS,
+                .DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                .SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
+                .DepthClipEnable = FALSE,
+                .MultisampleEnable = FALSE,
+                .AntialiasedLineEnable = FALSE,
+                .ForcedSampleCount = 0,
+                .ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            };
+            desc.DepthStencilState = {
+                .DepthEnable = TRUE,
+                .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO,
+                .DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                .StencilEnable = FALSE
+            };
+            desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            desc.SampleDesc = { .Count = 1, .Quality = 0 };
+        });
+
         auto tone_mapping_vs_buf = LoadShaderBytecode("tone_mapping_vs.cso");
         auto tone_mapping_ps_buf = LoadShaderBytecode("tone_mapping_ps.cso");
         tone_mapping_pso_ = GetGraphicsPipelineManager().CreatePipeline<ToneMapping::ToneMappingPipelineBindings>("ToneMapping", [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
@@ -389,9 +491,9 @@ public:
         *cam_cb = camera_.BuildCameraInfo();
 
         auto& streaming = GetStreamingAssetsManager();
-        const uint64_t frame_id = GetRenderContext().GetTotalFrames();
-        showcase_pm_->AcquireGeometry(streaming, 100.0f, frame_id);
-        showcase_pm_->AcquireAllTextures(streaming, 10.0f, frame_id);
+        showcase_pm_->AcquireGeometry(streaming);
+        showcase_pm_->AcquireAllTextures(streaming);
+        skybox_.Acquire();
         const bool pm_ready = showcase_pm_->IsGeometryReady(streaming);
         const auto& params = GetBootParams();
         auto gbuffer_ds = rg.AllocateTransientRemote("GBuffer/DepthStencilBuffer",
@@ -433,6 +535,9 @@ public:
         );
 
         auto gbuffer_depth_dsv = rg.BindTransientDSV(gbuffer_ds);
+        auto gbuffer_depth_ro_dsv = rg.BindTransientDSV(gbuffer_ds, [](D3D12_DEPTH_STENCIL_VIEW_DESC& desc) {
+            desc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        });
         auto gbuffer_rtv_albedo_ao = rg.BindTransientRTV(gbuffer_rt_albedo_ao);
         auto gbuffer_rtv_normal_roughness = rg.BindTransientRTV(gbuffer_rt_normal_roughness);
         auto gbuffer_rtv_emissive_metallic = rg.BindTransientRTV(gbuffer_rt_emissive_metallic);
@@ -601,6 +706,7 @@ public:
         auto hdr_srv = rg.BindTransientSRV(hdr_rt);
         tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(hdr_srv);
 
+
         rg.AddGraphicsPass(
             PBRDeferredLighting::LightingTargetDeps(
                 DepthStencilBinding<DXGI_FORMAT_UNKNOWN> {},
@@ -628,6 +734,43 @@ public:
             }
         );
 
+        if (skybox_.IsResident()) {
+            Mat4DFP32 skybox_world {};
+            XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(&skybox_world),
+                XMMatrixTranslation(cam_cb->camera_pos[0], cam_cb->camera_pos[1], cam_cb->camera_pos[2]));
+            const SkyBox::SkyBoxConsts skybox_consts {
+                .world_transform = skybox_world,
+                .cubemap_bindless_index = GetBindlessHeap().GetDescriptorIndex(skybox_.GetBindlessSlot()),
+                .intensity = 100.0f
+            };
+            rg.AddGraphicsPass(
+                SkyBox::SkyBoxTargetDeps(
+                    DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&GetDSVHeap(), gbuffer_depth_ro_dsv,
+                        UniLoadOp::LOAD, UniStoreOp::DONT_CARE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE,
+                        1.0f, uint8_t { 0 }, UniResourceStates::DEPTH_READ),
+                    RenderTargetBinding<DXGI_FORMAT_R16G16B16A16_FLOAT>(
+                        &GetRTVHeap(), std::array { hdr_rtv }, UniLoadOp::LOAD, UniStoreOp::STORE
+                    )
+                ), [this, cam_cb, skybox_consts, width = params.width, height = params.height](GraphicsPassRecorder<SkyBox::SkyBoxTargetDeps>& rec) {
+                    rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
+                    rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(width), .bottom = static_cast<int32_t>(height) } });
+                    rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
+                    SkyBox::SkyBoxPipelineBindings bindings(
+                        SkyBox::SkyBoxIADeps(
+                            SkyBox::VertexBinding(cubemap_vertex_buffer_, sizeof(Vec3DFP32))
+                        ),
+                        SkyBox::SkyBoxResourceDeps(
+                            BindlessHeapBinding<D3D12_SHADER_VISIBILITY_PIXEL>(&GetBindlessHeap(), std::vector { skybox_.GetBindlessSlot() }),
+                            Const32BitsBinding<SkyBox::SkyBoxConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>(skybox_consts),
+                            ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>(cam_cb.GetResource(), cam_cb.GetOffset())
+                        )
+                    );
+                    rec.BindPSO(skybox_pso_, bindings);
+                    rec->Draw(36);
+                }
+            );
+        }
+
         rg.AddGraphicsPass(
             ToneMapping::ToneMappingTargetDeps(
                 DepthStencilBinding<DXGI_FORMAT_UNKNOWN> {},
@@ -653,6 +796,7 @@ public:
 
         rg.Build();
         rg.Execute();
+        GetRenderContext().Present();
     }
 
     void OnClose(WPARAM) override {
@@ -715,11 +859,11 @@ int main() {
         .transient_resources_slots_hint = 512,
         .resident_resources_slots_hint = 2048,
         .main_tlsf_alloc_size = 512ull * 1024 * 1024,
-        .dma_tlsf_alloc_size = 512ull * 1024 * 1024,
-        .dma_upload_ringbuffer_size = 1024ull * 1024 * 1024,
+        .dma_tlsf_alloc_size = 256ull * 1024 * 1024,
+        .dma_upload_ringbuffer_size = 256ull * 1024 * 1024,
         .dma_download_ringbuffer_size = 256ull * 1024 * 1024,
         .persist_resource_size = 256ull * 1024 * 1024,
-        .resident_resource_size = 2048ull * 1024 * 1024,
+        .resident_resource_size = 1500ull * 1024 * 1024,
         .transient_remote_size_per_frame = 128ull * 1024 * 1024,
         .transient_upload_size_per_frame = 8ull * 1024 * 1024,
         .transient_readback_size_per_frame = 8ull * 1024 * 1024,

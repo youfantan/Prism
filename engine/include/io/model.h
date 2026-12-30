@@ -247,19 +247,19 @@ namespace Prism {
             return IsMetadataReady(mgr) && ready(vertex_buffer) && ready(index_buffer);
         }
 
-        void AcquireGeometry(StreamingAssetsManager& mgr, float priority, uint64_t current_frame) const {
-            if (vertex_buffer.stream_handle != kInvalidStreamingChunk) mgr.Acquire(vertex_buffer.stream_handle, priority, current_frame);
-            if (index_buffer.stream_handle != kInvalidStreamingChunk) mgr.Acquire(index_buffer.stream_handle, priority, current_frame);
+        void AcquireGeometry(StreamingAssetsManager& mgr) const {
+            if (vertex_buffer.stream_handle != kInvalidStreamingChunk) mgr.Acquire(vertex_buffer.stream_handle);
+            if (index_buffer.stream_handle != kInvalidStreamingChunk) mgr.Acquire(index_buffer.stream_handle);
         }
 
-        void AcquireTexture(StreamingAssetsManager& mgr, size_t idx, float priority, uint64_t current_frame) const {
+        void AcquireTexture(StreamingAssetsManager& mgr, size_t idx) const {
             RUNTIME_ASSERT(idx < textures.size());
-            if (textures[idx].stream_handle != kInvalidStreamingChunk) mgr.Acquire(textures[idx].stream_handle, priority, current_frame);
+            if (textures[idx].stream_handle != kInvalidStreamingChunk) mgr.Acquire(textures[idx].stream_handle);
         }
 
-        void AcquireAllTextures(StreamingAssetsManager& mgr, float priority, uint64_t current_frame) const {
+        void AcquireAllTextures(StreamingAssetsManager& mgr) const {
             for (const auto& tex : textures) {
-                if (tex.stream_handle != kInvalidStreamingChunk) mgr.Acquire(tex.stream_handle, priority, current_frame);
+                if (tex.stream_handle != kInvalidStreamingChunk) mgr.Acquire(tex.stream_handle);
             }
         }
     };
@@ -267,13 +267,11 @@ namespace Prism {
     class PrismModelLoader {
         BufferAllocator& allocator_;
         RenderGraph& graph_;
-        BindlessHeap& bindless_heap_;
         StreamingAssetsManager& streaming_mgr_;
 
     public:
-        PrismModelLoader(BufferAllocator& allocator, RenderGraph& graph,
-            BindlessHeap& bindless_heap, StreamingAssetsManager& streaming_mgr)
-            : allocator_(allocator), graph_(graph), bindless_heap_(bindless_heap), streaming_mgr_(streaming_mgr) {}
+        PrismModelLoader(BufferAllocator& allocator, RenderGraph& graph, StreamingAssetsManager& streaming_mgr)
+            : allocator_(allocator), graph_(graph), streaming_mgr_(streaming_mgr) {}
 
         PrismModel LoadModel(const std::string& path) {
             PrismModel model;
@@ -402,7 +400,7 @@ namespace Prism {
                 const auto& img = image_descs[i];
                 auto desc = ResourceDescHelper::Texture2D(img.width, img.height, TranslateDataFormatD3D12(img.format), img.mip_count);
                 auto res = graph_.DeclareResidentResource(std::format("{}/Image#{}", model.name, i), desc, 1, UniResourceStates::COMMON);
-                auto slot = bindless_heap_.ReserveResidentShaderResource(res, nullptr, fallback);
+                auto slot = graph_.ReserveResidentSRV(res, nullptr, fallback);
                 if (i == 0) model.bindless_slot_start = static_cast<uint32_t>(slot);
                 auto sh = streaming_mgr_.RegisterChunk(StreamingChunkDesc {
                     .resource = res,

@@ -50,8 +50,8 @@ namespace Prism {
         void* free_list_ {};
     public:
         explicit FixedPoolAllocator(size_t capacity, UpperAlloc&& upper_alloc = UpperAlloc{})
-            : upper_alloc_(std::move(upper_alloc)), capacity_(capacity), pool_bytes_(SlotSize * capacity + SlotAlign) {
-            if (capacity_ == 0) LFATAL("FixedPoolAllocator capacity must be greater than 0");
+            : upper_alloc_(std::move(upper_alloc)), capacity_(capacity), pool_bytes_(capacity > 0 ? (SlotSize * capacity + SlotAlign) : 0) {
+            if (capacity_ == 0) return;
             ptr_ = upper_alloc_.Allocate(pool_bytes_);
             const auto base = (reinterpret_cast<uintptr_t>(ptr_) + SlotAlign - 1) & ~(SlotAlign - 1);
             pool_begin_ = reinterpret_cast<uint8_t*>(base);

@@ -81,6 +81,21 @@ namespace Prism {
         };
     }
 
+    D3D12_RESOURCE_DESC ResourceDescHelper::TextureCube(uint32_t size, DXGI_FORMAT format, uint16_t mip_levels, D3D12_RESOURCE_FLAGS flags) {
+        return D3D12_RESOURCE_DESC {
+            .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Alignment = 0,
+            .Width = size,
+            .Height = size,
+            .DepthOrArraySize = 6,
+            .MipLevels = mip_levels,
+            .Format = format,
+            .SampleDesc = { .Count = 1, .Quality = 0 },
+            .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags = flags
+        };
+    }
+
     std::pair<ID3D12Resource*, NonIntrusiveVirtualTLSFAllocator::AllocInfo> PersistResourceManager::AllocateD3D12Resource(
         const std::string& alias, uint32_t layer, const D3D12_RESOURCE_DESC& desc,
         D3D12_RESOURCE_STATES initial_states, const std::optional<D3D12_CLEAR_VALUE>& val) {
@@ -130,7 +145,7 @@ namespace Prism {
         dying_handles_ = std::move(remaining);
     }
 
-    PersistResourceManager::PersistResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg)
+    PersistResourceManager::PersistResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg)
         : handle_allocator_(params.persist_resources_slots_hint), top_alloc_(top_gram_allocator), fences_(fences),
           v_tlsf_alloc_(params.persist_resource_size, 64 * 1024, 5), wg_(wg), gc_handle_(wg.Add(GCWorker(this))) {
         persist_remote_heap_ = top_alloc_.AllocateHeap("PersistResourceManager/RemoteHeap", D3D12_HEAP_TYPE_DEFAULT,
@@ -151,6 +166,10 @@ namespace Prism {
             auto [res, alloc_info] = AllocateD3D12Resource(alias, static_cast<uint32_t>(i), desc, d3d_init_state, h->clear_value);
             h->d3d12_resources[i] = res;
             h->alloc_infos[i] = alloc_info;
+#ifndef NDEBUG
+            h->d3d12_resources[i]->SetName(StringToWString(alias).c_str());
+            LDEBUG("Created remote persist resource (alias '{}')", alias);
+#endif
         }
         h->instanced = true;
         return h;
@@ -161,6 +180,9 @@ namespace Prism {
             std::lock_guard lock(mtx_);
             const auto found_it = std::ranges::find(resource_handles_.begin(), resource_handles_.end(), h->alias, &PersistResource::alias);
             if (found_it == resource_handles_.end()) LFATAL("Cannot destroy persist resource handle (alias '{}'): handle not found", h->alias);
+#ifndef NDEBUG
+            LDEBUG("Destroyed persist resource (alias '{}')", h->alias);
+#endif
             resource_handles_.erase(found_it);
         }
         gc_handle_.Access([h](GCWorker& worker) {
@@ -201,7 +223,7 @@ namespace Prism {
         return std::make_tuple(info.offset, info.size);
     }
 
-    TransientResourceManager::TransientResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator)
+    TransientResourceManager::TransientResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator)
         : handle_allocator_(params.transient_resources_slots_hint), top_alloc_(top_gram_allocator),
           v_tlsf_alloc_(params.transient_remote_size_per_frame, 64 * 1024, 5),
           v_linear_alloc_upload_(params.transient_upload_size_per_frame),
@@ -210,13 +232,17 @@ namespace Prism {
         transient_upload_heap_ = top_alloc_.AllocateHeap("TransientResourceManager/UploadHeap", D3D12_HEAP_TYPE_UPLOAD, params.transient_upload_size_per_frame, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
         transient_readback_heap_ = top_alloc_.AllocateHeap("TransientResourceManager/ReadBackHeap", D3D12_HEAP_TYPE_READBACK, params.transient_readback_size_per_frame, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
         auto& device = top_alloc_.GetDevice();
-        auto cb_desc = ResourceDescHelper::Buffer(params.transient_upload_size_per_frame);
-        auto rb_desc = ResourceDescHelper::Buffer(params.transient_readback_size_per_frame);
-        DXASSERT(device->CreatePlacedResource(transient_upload_heap_, 0, &cb_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&transient_upload_buffer_)));
-        DXASSERT(device->CreatePlacedResource(transient_readback_heap_, 0, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&transient_readback_buffer_)));
-        constexpr D3D12_RANGE read_range { 0, 0 };
-        DXASSERT(transient_upload_buffer_->Map(0, &read_range, reinterpret_cast<void**>(&upload_mapped_ptr_)));
-        DXASSERT(transient_readback_buffer_->Map(0, nullptr, reinterpret_cast<void**>(&readback_mapped_ptr_)));
+        if (transient_upload_heap_ != nullptr) {
+            auto cb_desc = ResourceDescHelper::Buffer(params.transient_upload_size_per_frame);
+            DXASSERT(device->CreatePlacedResource(transient_upload_heap_, 0, &cb_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&transient_upload_buffer_)));
+            constexpr D3D12_RANGE read_range { 0, 0 };
+            DXASSERT(transient_upload_buffer_->Map(0, &read_range, reinterpret_cast<void**>(&upload_mapped_ptr_)));
+        }
+        if (transient_readback_heap_ != nullptr) {
+            auto rb_desc = ResourceDescHelper::Buffer(params.transient_readback_size_per_frame);
+            DXASSERT(device->CreatePlacedResource(transient_readback_heap_, 0, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&transient_readback_buffer_)));
+            DXASSERT(transient_readback_buffer_->Map(0, nullptr, reinterpret_cast<void**>(&readback_mapped_ptr_)));
+        }
     }
 
     void TransientResourceManager::Reset() {
@@ -353,8 +379,8 @@ namespace Prism {
 
     TransientResourceManager::~TransientResourceManager() {
         Reset();
-        transient_upload_buffer_->Release();
-        transient_readback_buffer_->Release();
+        if (transient_upload_buffer_ != nullptr) transient_upload_buffer_->Release();
+        if (transient_readback_buffer_ != nullptr) transient_readback_buffer_->Release();
         top_alloc_.ReclaimHeap(transient_remote_heap_);
         top_alloc_.ReclaimHeap(transient_upload_heap_);
         top_alloc_.ReclaimHeap(transient_readback_heap_);
@@ -372,8 +398,12 @@ namespace Prism {
                 self_.fences_.GetCopyFence().IsCompleted(e.copy_fv) &&
                 self_.fences_.GetComputeFence().IsCompleted(e.compute_fv)) {
                 e.res->Release();
-                std::lock_guard lock(self_.mtx_);
-                self_.v_tlsf_alloc_.Reclaim(e.alloc_info);
+                const uint64_t reclaimed = e.alloc_info.GetSize();
+                {
+                    std::lock_guard lock(self_.mtx_);
+                    self_.v_tlsf_alloc_.Reclaim(e.alloc_info);
+                }
+                self_.pending_evict_bytes_.fetch_sub(reclaimed, std::memory_order_relaxed);
             } else {
                 remaining.push_back(e);
             }
@@ -381,7 +411,7 @@ namespace Prism {
         dying_entries_ = std::move(remaining);
     }
 
-    ResidentResourceManager::ResidentResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg)
+    ResidentResourceManager::ResidentResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg)
         : handle_allocator_(params.resident_resources_slots_hint), top_alloc_(top_gram_allocator), fences_(fences),
           v_tlsf_alloc_(params.resident_resource_size, 64 * 1024, 5), wg_(wg), gc_handle_(wg.Add(GCWorker(this))) {
         resident_remote_heap_ = top_alloc_.AllocateHeap("ResidentResourceManager/RemoteHeap", D3D12_HEAP_TYPE_DEFAULT,
@@ -397,6 +427,9 @@ namespace Prism {
                 ResourceLifetimeType::RESIDENCY, ResourceMemoryType::REMOTE,
                 layers, initial_state, std::move(clear_value))
         );
+#ifndef NDEBUG
+        LDEBUG("Created remote resident resource (alias '{}')", alias);
+#endif
         h->instanced = false;
         return h;
     }
@@ -429,6 +462,9 @@ namespace Prism {
             h->track_states[i] = h->init_state;
             total_bytes += infos[i].GetSize();
         }
+#ifndef NDEBUG
+        LDEBUG("Instanced remote resident resource (alias '{}')", h->alias);
+#endif
         h->alloc_bytes = total_bytes;
         h->instanced = true;
         return true;
@@ -457,6 +493,12 @@ namespace Prism {
             h->alloc_bytes = 0;
             h->instanced = false;
         }
+        uint64_t evicted_bytes = 0;
+        FORI(count) evicted_bytes += entries[i].alloc_info.GetSize();
+        pending_evict_bytes_.fetch_add(evicted_bytes, std::memory_order_relaxed);
+#ifndef NDEBUG
+        LDEBUG("Evicted remote resident resource (alias '{}')", h->alias);
+#endif
         gc_handle_.Access([&](GCWorker& worker) {
             FORI(count) worker.dying_entries_.push_back(entries[i]);
         });
@@ -479,6 +521,16 @@ namespace Prism {
     uint64_t ResidentResourceManager::GetAvailableBytes() const {
         std::lock_guard lock(mtx_);
         return v_tlsf_alloc_.GetAvailable();
+    }
+
+    uint64_t ResidentResourceManager::GetPendingEvictBytes() const noexcept {
+        return pending_evict_bytes_.load(std::memory_order_relaxed);
+    }
+
+    void ResidentResourceManager::TryReclaim() {
+        gc_handle_.Access([](GCWorker& worker) {
+            worker.Dispatch();
+        });
     }
 
     ResidentResourceManager::~ResidentResourceManager() {

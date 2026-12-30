@@ -16,6 +16,8 @@ namespace Prism {
             case UniDataFormat::BC5_UNORM: return DXGI_FORMAT_BC5_UNORM;
             case UniDataFormat::BC7_UNORM: return DXGI_FORMAT_BC7_UNORM;
             case UniDataFormat::BC7_UNORM_SRGB: return DXGI_FORMAT_BC7_UNORM_SRGB;
+            case UniDataFormat::R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+            case UniDataFormat::BC6H_UF16: return DXGI_FORMAT_BC6H_UF16;
             default: {
                 LFATAL("Unsupport UniDataFormat {}", static_cast<uint32_t>(format));
             }
@@ -108,6 +110,8 @@ namespace Prism {
             case UniDataFormat::BC5_UNORM: return DXGI_FORMAT_BC5_UNORM;
             case UniDataFormat::BC7_UNORM: return DXGI_FORMAT_BC7_UNORM;
             case UniDataFormat::BC7_UNORM_SRGB: return DXGI_FORMAT_BC7_UNORM_SRGB;
+            case UniDataFormat::R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+            case UniDataFormat::BC6H_UF16: return DXGI_FORMAT_BC6H_UF16;
             default: return DXGI_FORMAT_UNKNOWN;
         }
     }

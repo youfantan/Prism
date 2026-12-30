@@ -109,7 +109,7 @@ namespace Prism {
 
     private:
         DXDevice& device_;
-        RenderContext& rctx_;
+        FrameContext& rctx_;
         ComPtr<ID3D12DescriptorHeap> heap_;
         uint64_t total_ {};
         uint64_t persist_alloc_index_ {};
@@ -173,33 +173,8 @@ namespace Prism {
             return transient_bounds_[h.buf_index][h.index];
         }
 
-    public:
-        DescriptorHeap(const BootstrapParameters& params, RenderContext& rctx, DXDevice& device) : device_(device), rctx_(rctx) {
-            if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
-                persist_alloc_size_ = params.rtv_persist_slots_;
-                transient_alloc_size_ = params.rtv_transient_slots_per_frame_;
-            } else {
-                persist_alloc_size_ = params.dsv_persist_slots_;
-                transient_alloc_size_ = params.dsv_transient_slots_per_frame_;
-            }
-            persist_alloc_index_ = 0;
-            FORI(params.buffers) {
-                transient_alloc_index_[i] = persist_alloc_size_ + i * transient_alloc_size_;
-            }
-            increment_size_ = device_->GetDescriptorHandleIncrementSize(Type);
-            total_ = persist_alloc_size_ + transient_alloc_size_ * params.buffers;
-            D3D12_DESCRIPTOR_HEAP_DESC desc {
-                .Type = Type,
-                .NumDescriptors = static_cast<UINT>(total_),
-                .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                .NodeMask = 0
-            };
-            DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
-        }
-        NO_COPY_MOVE(DescriptorHeap);
-
         Handle BindPersistResource(VirtualResourceHandle res, const DescType* desc = nullptr) {
-            RUNTIME_ASSERT(res != nullptr && res->Instanced());
+            RUNTIME_ASSERT(res != nullptr && res->lifetime_type == ResourceLifetimeType::PERSIST && res->Instanced());
             if (persist_alloc_index_ + res->layers > persist_alloc_size_) {
                 LFATAL("Cannot bind persist resource (alias '{}') to {} heap: out of bounds ({}/{})",
                     res->alias, kDebugName, persist_alloc_index_ + res->layers, persist_alloc_size_);
@@ -218,7 +193,7 @@ namespace Prism {
 
         template<std::invocable<DescType&> Fn>
         Handle BindPersistResource(VirtualResourceHandle res, Fn&& pred) {
-            RUNTIME_ASSERT(res != nullptr && res->Instanced());
+            RUNTIME_ASSERT(res != nullptr && res->lifetime_type == ResourceLifetimeType::PERSIST && res->Instanced());
             auto desc = MakeDefaultDesc(res->desc);
             std::forward<Fn>(pred)(desc);
             return BindPersistResource(res, &desc);
@@ -250,6 +225,40 @@ namespace Prism {
             return BindTransientResource(res, &desc, buffer_idx);
         }
 
+        void ResetTransient(uint64_t i) {
+            transient_alloc_index_[i] = persist_alloc_size_ + i * transient_alloc_size_;
+            transient_bounds_[i].clear();
+        }
+
+        friend class RenderGraph;
+
+    public:
+        DescriptorHeap(const CoreBootstrapParameters& params, FrameContext& rctx, DXDevice& device) : device_(device), rctx_(rctx) {
+            if constexpr (Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+                persist_alloc_size_ = params.rtv_persist_slots_;
+                transient_alloc_size_ = params.rtv_transient_slots_per_frame_;
+            } else {
+                persist_alloc_size_ = params.dsv_persist_slots_;
+                transient_alloc_size_ = params.dsv_transient_slots_per_frame_;
+            }
+            persist_alloc_index_ = 0;
+            FORI(params.buffers) {
+                transient_alloc_index_[i] = persist_alloc_size_ + i * transient_alloc_size_;
+            }
+            increment_size_ = device_->GetDescriptorHandleIncrementSize(Type);
+            total_ = persist_alloc_size_ + transient_alloc_size_ * params.buffers;
+            if (total_ > 0) {
+                D3D12_DESCRIPTOR_HEAP_DESC desc {
+                    .Type = Type,
+                    .NumDescriptors = static_cast<UINT>(total_),
+                    .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    .NodeMask = 0
+                };
+                DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
+            }
+        }
+        NO_COPY_MOVE(DescriptorHeap);
+
         uint32_t GetDescriptorIndex(Handle h, uint64_t layer = std::numeric_limits<uint64_t>::max()) const {
             const auto& b = GetBound(h);
             const uint64_t idx = b.handle->layers == 1 ? 0 : (layer == std::numeric_limits<uint64_t>::max() ? rctx_.GetBufferIndex() : layer);
@@ -276,11 +285,6 @@ namespace Prism {
 
         VirtualResourceHandle GetResourceHandle(Handle h) const {
             return GetBound(h).handle;
-        }
-
-        void ResetTransient(uint64_t i) {
-            transient_alloc_index_[i] = persist_alloc_size_ + i * transient_alloc_size_;
-            transient_bounds_[i].clear();
         }
 
         ID3D12DescriptorHeap* operator->() const { return heap_.Get(); }
@@ -313,7 +317,7 @@ namespace Prism {
         };
 
         DXDevice& device_;
-        RenderContext& rctx_;
+        FrameContext& rctx_;
         ComPtr<ID3D12DescriptorHeap> heap_;
         uint64_t total_ {};
         uint64_t increment_size_ {};
@@ -335,11 +339,6 @@ namespace Prism {
         void BindFallbackSRVUnlocked(Handle h, VirtualResourceHandle fallback);
         uint64_t ResolveLayerIndex(const Slot& slot, uint64_t layer) const;
 
-    public:
-        BindlessHeap(const BootstrapParameters& params, RenderContext& rctx, DXDevice& device);
-        NO_COPY_MOVE(BindlessHeap);
-
-        Handle AllocatePersistSRVRange(uint32_t count);
         Handle ReserveResidentShaderResource(ResidentResourceHandle res, const SRVDescType* desc = nullptr, VirtualResourceHandle fallback = nullptr);
 
         template<std::invocable<SRVDescType&> Fn>
@@ -404,12 +403,21 @@ namespace Prism {
         }
 
         void FlushTransient(uint64_t buffer_idx = std::numeric_limits<uint64_t>::max());
+        void ResetTransient(uint64_t i);
+
+        friend class RenderGraph;
+        friend class StreamingAssetsManager;
+
+    public:
+        BindlessHeap(const CoreBootstrapParameters& params, FrameContext& rctx, DXDevice& device);
+        NO_COPY_MOVE(BindlessHeap);
+
+        Handle AllocatePersistSRVRange(uint32_t count);
         void EvictHandle(Handle h);
         uint32_t GetDescriptorIndex(Handle h, uint64_t layer = std::numeric_limits<uint64_t>::max()) const;
         D3D12_CPU_DESCRIPTOR_HANDLE GetCPUHandle(Handle h, uint64_t layer = std::numeric_limits<uint64_t>::max());
         D3D12_GPU_DESCRIPTOR_HANDLE GetGPUHandle(Handle h, uint64_t layer = std::numeric_limits<uint64_t>::max());
         VirtualResourceHandle GetResourceHandle(Handle h) const;
-        void ResetTransient(uint64_t i);
 
         ID3D12DescriptorHeap* operator->() const;
         operator ID3D12DescriptorHeap*() const;

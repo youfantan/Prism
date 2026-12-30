@@ -125,6 +125,7 @@ namespace Prism
     struct ResourceDescHelper {
         static D3D12_RESOURCE_DESC Buffer(uint64_t size, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
         static D3D12_RESOURCE_DESC Texture2D(uint32_t width, uint32_t height, DXGI_FORMAT format, uint16_t mip_levels = 1, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
+        static D3D12_RESOURCE_DESC TextureCube(uint32_t size, DXGI_FORMAT format, uint16_t mip_levels = 1, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
     };
 
     class PersistResourceManager {
@@ -165,7 +166,7 @@ namespace Prism
         friend class StreamingAssetsManager;
 
     public:
-        PersistResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg);
+        PersistResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg);
         NO_COPY_MOVE(PersistResourceManager);
         ~PersistResourceManager();
     };
@@ -202,7 +203,7 @@ namespace Prism
         friend class RenderGraph;
 
     public:
-        TransientResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator);
+        TransientResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator);
         NO_COPY_MOVE(TransientResourceManager);
 
         void Reset();
@@ -221,6 +222,7 @@ namespace Prism
         NonIntrusiveVirtualTLSFAllocator v_tlsf_alloc_;
         WorkerGroup& wg_;
         mutable std::mutex mtx_;
+        std::atomic<uint64_t> pending_evict_bytes_ { 0 };
 
         struct EvictEntry {
             ID3D12Resource* res;
@@ -255,13 +257,55 @@ namespace Prism
         friend class StreamingAssetsManager;
 
     public:
-        ResidentResourceManager(const BootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg);
+        ResidentResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg);
         NO_COPY_MOVE(ResidentResourceManager);
 
         uint64_t CalcResourceSize(const D3D12_RESOURCE_DESC& desc, uint32_t layers = 1) const;
         uint64_t GetCapacity() const;
         uint64_t GetUsedBytes() const;
         uint64_t GetAvailableBytes() const;
+        uint64_t GetPendingEvictBytes() const noexcept;
+        void TryReclaim();
         ~ResidentResourceManager();
+    };
+
+    template<typename T>
+    requires std::is_trivially_copyable_v<T>
+    class StructuredConstantBufferView {
+        TransientResourceHandle handle_;
+        T* mapped_;
+    public:
+        explicit StructuredConstantBufferView(TransientResourceHandle h)
+            : handle_(h), mapped_(static_cast<T*>(h->GetMapped(0))) {}
+
+        T* operator->() { return mapped_; }
+        const T* operator->() const { return mapped_; }
+        T& operator*() { return *mapped_; }
+        const T& operator*() const { return *mapped_; }
+        TransientResourceHandle GetResource() const { return handle_; }
+        uint64_t GetOffset() const { return handle_->offset; }
+    };
+
+    template<typename T>
+    requires std::is_trivially_copyable_v<T>
+    class StructuredUploadArrayView {
+        TransientResourceHandle handle_;
+        T* mapped_;
+        uint32_t count_;
+    public:
+        StructuredUploadArrayView(TransientResourceHandle h, uint32_t count)
+            : handle_(h), mapped_(static_cast<T*>(h->GetMapped(0))), count_(count) {}
+
+        T& operator[](uint32_t index) { return mapped_[index]; }
+        const T& operator[](uint32_t index) const { return mapped_[index]; }
+        T* Data() { return mapped_; }
+        const T* Data() const { return mapped_; }
+        uint32_t Count() const { return count_; }
+        T* begin() { return mapped_; }
+        T* end() { return mapped_ + count_; }
+        const T* begin() const { return mapped_; }
+        const T* end() const { return mapped_ + count_; }
+        TransientResourceHandle GetResource() const { return handle_; }
+        uint64_t GetOffset() const { return handle_->offset; }
     };
 }

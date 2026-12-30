@@ -16,44 +16,6 @@ namespace Prism
         DXASSERT(queue_->SetName(L"GraphicsEngine Direct Queue"));
     }
 
-    GraphicsEngine::Handle GraphicsEngine::Commit(UniGraphicsCommandTranspilerD3D12& transpiler) {
-        auto& inflight_list = inflight_list_queue_.FetchList();
-        transpiler.Translate(inflight_list.GetList());
-        DXASSERT(inflight_list.GetList()->Close());
-        auto nfv = fences_.GetRenderFence().AssignAndIncrease();
-        auto [g_fv, cp_fv, cm_fv] = transpiler.SynchronizeResources<UniGraphicsCommandList>(nfv);
-        if (cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), cp_fv));
-        if (cm_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), cm_fv));
-        inflight_list.FenceValue() = nfv;
-        ID3D12CommandList* lists[1] = { inflight_list.GetList() };
-        queue_->ExecuteCommandLists(1, lists);
-        DXASSERT(queue_->Signal(fences_.GetRenderFence(), nfv));
-        return nfv;
-    }
-
-    GraphicsEngine::Handle GraphicsEngine::CommitBatch(std::deque<TranspilerVariant>& transpilers) {
-        if (transpilers.empty()) return Signal();
-        auto& inflight_list = inflight_list_queue_.FetchList();
-        auto* d3d_list = inflight_list.GetList();
-        auto nfv = fences_.GetRenderFence().AssignAndIncrease();
-        uint64_t max_cp_fv = 0, max_cm_fv = 0;
-        for (auto& tv : transpilers) {
-            std::visit([&](auto& transpiler) {
-                auto [g_fv, cp_fv, cm_fv] = transpiler.template SynchronizeResources<UniGraphicsCommandList>(nfv);
-                if (cp_fv > max_cp_fv) max_cp_fv = cp_fv;
-                if (cm_fv > max_cm_fv) max_cm_fv = cm_fv;
-                transpiler.Translate(d3d_list);
-            }, tv);
-        }
-        DXASSERT(d3d_list->Close());
-        if (max_cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), max_cp_fv));
-        if (max_cm_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), max_cm_fv));
-        inflight_list.FenceValue() = nfv;
-        ID3D12CommandList* lists[1] = { d3d_list };
-        queue_->ExecuteCommandLists(1, lists);
-        DXASSERT(queue_->Signal(fences_.GetRenderFence(), nfv));
-        return nfv;
-    }
 
     GraphicsEngine::Handle GraphicsEngine::Signal() {
         auto nfv = fences_.GetRenderFence().AssignAndIncrease();
@@ -74,6 +36,75 @@ namespace Prism
     ID3D12CommandQueue* GraphicsEngine::operator->() const { return queue_.Get(); }
     GraphicsEngine::operator ID3D12CommandQueue*() const { return queue_.Get(); }
     GraphicsEngine::~GraphicsEngine() { Flush(); }
+
+    AsyncComputeEngine::AsyncComputeEngine(DXDevice& device, FenceSet& fences, uint64_t initial_list_size, uint64_t max_list_size)
+        : device_(device), fences_(fences), inflight_list_queue_(device, fences, initial_list_size, max_list_size) {
+        const D3D12_COMMAND_QUEUE_DESC desc {
+            .Type = D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+            .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+            .NodeMask = 0
+        };
+        DXASSERT(device_->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue_)));
+        DXASSERT(queue_->SetName(L"AsyncComputeEngine Compute Queue"));
+    }
+
+    AsyncComputeEngine::Handle AsyncComputeEngine::Commit(UniComputeCommandTranspilerD3D12& transpiler) {
+        auto& inflight_list = inflight_list_queue_.FetchList();
+        transpiler.Translate(inflight_list.GetList());
+        DXASSERT(inflight_list.GetList()->Close());
+        auto nfv = fences_.GetComputeFence().AssignAndIncrease();
+        auto [g_fv, cp_fv, cm_fv] = transpiler.SynchronizeResources<UniComputeCommandList>(nfv);
+        if (g_fv > 0) DXASSERT(queue_->Wait(fences_.GetRenderFence(), g_fv));
+        if (cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), cp_fv));
+        inflight_list.FenceValue() = nfv;
+        ID3D12CommandList* lists[1] = { inflight_list.GetList() };
+        queue_->ExecuteCommandLists(1, lists);
+        DXASSERT(queue_->Signal(fences_.GetComputeFence(), nfv));
+        return nfv;
+    }
+
+    AsyncComputeEngine::Handle AsyncComputeEngine::BatchedCommit(std::deque<UniComputeCommandTranspilerD3D12>& transpilers) {
+        if (transpilers.empty()) return Signal();
+        auto& inflight_list = inflight_list_queue_.FetchList();
+        auto* d3d_list = inflight_list.GetList();
+        auto nfv = fences_.GetComputeFence().AssignAndIncrease();
+        uint64_t max_g_fv = 0, max_cp_fv = 0;
+        for (auto& transpiler : transpilers) {
+            auto [g_fv, cp_fv, cm_fv] = transpiler.SynchronizeResources<UniComputeCommandList>(nfv);
+            if (g_fv > max_g_fv) max_g_fv = g_fv;
+            if (cp_fv > max_cp_fv) max_cp_fv = cp_fv;
+            transpiler.Translate(d3d_list);
+        }
+        DXASSERT(d3d_list->Close());
+        if (max_g_fv > 0) DXASSERT(queue_->Wait(fences_.GetRenderFence(), max_g_fv));
+        if (max_cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), max_cp_fv));
+        inflight_list.FenceValue() = nfv;
+        ID3D12CommandList* lists[1] = { d3d_list };
+        queue_->ExecuteCommandLists(1, lists);
+        DXASSERT(queue_->Signal(fences_.GetComputeFence(), nfv));
+        return nfv;
+    }
+
+    AsyncComputeEngine::Handle AsyncComputeEngine::Signal() {
+        auto nfv = fences_.GetComputeFence().AssignAndIncrease();
+        DXASSERT(queue_->Signal(fences_.GetComputeFence(), nfv));
+        return nfv;
+    }
+
+    bool AsyncComputeEngine::IsCompleted(Handle h) const { return fences_.GetComputeFence().IsCompleted(h); }
+
+    void AsyncComputeEngine::Sync(Handle h) const {
+        if (h == 0 || fences_.GetComputeFence().IsCompleted(h)) return;
+        Synchronizer sync(fences_.GetComputeFence());
+        sync.GetFenceValue() = h;
+        sync.CPUSync();
+    }
+
+    void AsyncComputeEngine::Flush() { Sync(Signal()); }
+    ID3D12CommandQueue* AsyncComputeEngine::operator->() const { return queue_.Get(); }
+    AsyncComputeEngine::operator ID3D12CommandQueue*() const { return queue_.Get(); }
+    AsyncComputeEngine::~AsyncComputeEngine() { Flush(); }
 
     DMACopyEngine::CopyBufferRegionInfo DMACopyEngine::CopyBufferRegionInfo::UploadInfo(uint32_t dst_layer, uint64_t bytes, uint64_t dst_offset, uint64_t src_offset) {
         RUNTIME_ASSERT(bytes != 0 || (dst_offset == 0 && src_offset == 0));
@@ -143,10 +174,10 @@ namespace Prism
     DMACopyEngine::CopyTask::CopyTask(CopyTask&& other) noexcept
         : handle(other.handle), src(other.src), dst(other.dst), copy_info(other.copy_info) {}
 
-    DMACopyEngine::DownloadTask::DownloadTask(VirtualResourceHandle src, std::promise<FixedByteBuffer>&& promise, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info)
-        : src(src), promise(std::move(promise)), copy_info(copy_info) {}
+    DMACopyEngine::DownloadTask::DownloadTask(Handle handle, VirtualResourceHandle src, std::promise<FixedByteBuffer>&& promise, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info)
+        : handle(handle), src(src), promise(std::move(promise)), copy_info(copy_info) {}
     DMACopyEngine::DownloadTask::DownloadTask(DownloadTask&& other) noexcept
-        : src(other.src), promise(std::move(other.promise)), copy_info(other.copy_info) {}
+        : handle(other.handle), src(other.src), promise(std::move(other.promise)), copy_info(other.copy_info) {}
 
     DMACopyEngine::RingBuffer::RingBuffer(TopGRAMAllocator& ga, uint64_t upload_capacity, uint64_t download_capacity)
         : gram_alloc_(ga), upload_vra_(upload_capacity), download_vra_(download_capacity),
@@ -155,23 +186,25 @@ namespace Prism
         upload_heap_ = gram_alloc_.AllocateHeap("DMACopyEngine/UploadRingBuffer", D3D12_HEAP_TYPE_UPLOAD, upload_capacity_, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
         download_heap_ = gram_alloc_.AllocateHeap("DMACopyEngine/DownloadRingBuffer", D3D12_HEAP_TYPE_READBACK, download_capacity_, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
 
-        auto up_desc = ResourceDescHelper::Buffer(upload_capacity_);
-        auto dl_desc = ResourceDescHelper::Buffer(download_capacity_);
-        DXASSERT(device->CreatePlacedResource(upload_heap_, 0, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_buf_)));
-        DXASSERT(device->CreatePlacedResource(download_heap_, 0, &dl_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&download_buf_)));
-        DXASSERT(upload_buf_->SetName(L"DMACopyEngine/UploadRingBuffer"));
-        DXASSERT(download_buf_->SetName(L"DMACopyEngine/DownloadRingBuffer"));
-
-        constexpr D3D12_RANGE read_range { 0, 0 };
-        DXASSERT(upload_buf_->Map(0, &read_range, reinterpret_cast<void**>(&upload_mapping_)));
-        DXASSERT(download_buf_->Map(0, nullptr, reinterpret_cast<void**>(&download_mapping_)));
-
-        upload_vres_ = std::make_unique<VirtualResource>("DMACopyEngine/UploadRingBuffer", up_desc,
-            ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_UPLOAD, 1, UniResourceStates::COMMON,
-            std::vector<ID3D12Resource*> { upload_buf_ });
-        download_vres_ = std::make_unique<VirtualResource>("DMACopyEngine/DownloadRingBuffer", dl_desc,
-            ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_READBACK, 1, UniResourceStates::COPY_DESTINATION,
-            std::vector<ID3D12Resource*> { download_buf_ });
+        if (upload_heap_ != nullptr) {
+            auto up_desc = ResourceDescHelper::Buffer(upload_capacity_);
+            DXASSERT(device->CreatePlacedResource(upload_heap_, 0, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_buf_)));
+            DXASSERT(upload_buf_->SetName(L"DMACopyEngine/UploadRingBuffer"));
+            constexpr D3D12_RANGE read_range { 0, 0 };
+            DXASSERT(upload_buf_->Map(0, &read_range, reinterpret_cast<void**>(&upload_mapping_)));
+            upload_vres_ = std::make_unique<VirtualResource>("DMACopyEngine/UploadRingBuffer", up_desc,
+                ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_UPLOAD, 1, UniResourceStates::COMMON,
+                std::vector<ID3D12Resource*> { upload_buf_ });
+        }
+        if (download_heap_ != nullptr) {
+            auto dl_desc = ResourceDescHelper::Buffer(download_capacity_);
+            DXASSERT(device->CreatePlacedResource(download_heap_, 0, &dl_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&download_buf_)));
+            DXASSERT(download_buf_->SetName(L"DMACopyEngine/DownloadRingBuffer"));
+            DXASSERT(download_buf_->Map(0, nullptr, reinterpret_cast<void**>(&download_mapping_)));
+            download_vres_ = std::make_unique<VirtualResource>("DMACopyEngine/DownloadRingBuffer", dl_desc,
+                ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_READBACK, 1, UniResourceStates::COPY_DESTINATION,
+                std::vector<ID3D12Resource*> { download_buf_ });
+        }
     }
 
     DMACopyEngine::RingBuffer::RingBuffer(RingBuffer&& other) noexcept
@@ -341,7 +374,9 @@ namespace Prism
             submitted_handles.push_back(t.handle);
         }
 
-        for (auto& t : local_copy_) {
+        size_t copy_count = 0;
+        for (; copy_count < local_copy_.size(); ++copy_count) {
+            auto& t = local_copy_[copy_count];
             std::visit([&]<typename InfoT>(const InfoT& info) {
                 if constexpr (std::is_same_v<InfoT, CopyBufferRegionInfo>) {
                     cmdlist.CopyBuffer(UniBufferCopyRegion {
@@ -406,11 +441,12 @@ namespace Prism
                 }
             }, t.copy_info);
             if (!packed) break;
+            submitted_handles.push_back(t.handle);
         }
 
         const bool has_work = uploaded_count > 0 || !local_copy_.empty() || downloaded_count > 0;
         FORI(uploaded_count) local_upload_.pop_front();
-        local_copy_.clear();
+        FORI(copy_count) local_copy_.pop_front();
         FORI(downloaded_count) local_download_.pop_front();
         if (!has_work) return;
 
@@ -452,7 +488,7 @@ namespace Prism
         return h;
     }
 
-    DMACopyEngine::DMACopyEngine(DXDevice& device, TopGRAMAllocator& ga, FenceSet& fences, RenderContext& rctx,
+    DMACopyEngine::DMACopyEngine(DXDevice& device, TopGRAMAllocator& ga, FenceSet& fences, FrameContext& rctx,
         WorkerGroup& wg, uint64_t tlsf_alloc_size, uint64_t initial_list_size, uint64_t max_list_size,
         uint64_t upload_ringbuffer_size, uint64_t download_ringbuffer_size)
         : device_(device), ga_(ga), fences_(fences), rctx_(rctx), wg_(wg),
@@ -498,20 +534,22 @@ namespace Prism
         return h;
     }
 
-    std::future<FixedByteBuffer> DMACopyEngine::DownloadBuffer(VirtualResourceHandle src, const CopyBufferRegionInfo& info) {
+    std::tuple<DMACopyEngine::Handle, std::future<FixedByteBuffer>> DMACopyEngine::DownloadBuffer(VirtualResourceHandle src, const CopyBufferRegionInfo& info) {
         std::promise<FixedByteBuffer> promise;
+        const Handle h = AllocTaskHandle();
         auto future = promise.get_future();
         std::lock_guard lock(mtx_);
-        download_tasks_.emplace_back(src, std::move(promise), info);
-        return future;
+        download_tasks_.emplace_back(h, src, std::move(promise), info);
+        return { h, std::move(future) };
     }
 
-    std::future<FixedByteBuffer> DMACopyEngine::DownloadTexture(VirtualResourceHandle src, const CopyTextureRegionInfo& info) {
+    std::tuple<DMACopyEngine::Handle, std::future<FixedByteBuffer>> DMACopyEngine::DownloadTexture(VirtualResourceHandle src, const CopyTextureRegionInfo& info) {
         std::promise<FixedByteBuffer> promise;
+        const Handle h = AllocTaskHandle();
         auto future = promise.get_future();
         std::lock_guard lock(mtx_);
-        download_tasks_.emplace_back(src, std::move(promise), info);
-        return future;
+        download_tasks_.emplace_back(h, src, std::move(promise), info);
+        return { h, std::move(future) };
     }
 
     bool DMACopyEngine::IsCompleted(Handle h) {

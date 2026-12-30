@@ -207,12 +207,14 @@ namespace Prism {
         ref_handles_.insert(region.dst);
     }
 
-    void UniGraphicsCommandList::ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers) {
-        UniGraphicsCommandResourceBarrier cmd {
-            .barriers_count = barriers.size()
-        };
-        AppendCommandWithArray(cmd, barriers.data(), barriers.size());
-        for (const auto& b : barriers) ref_handles_.insert(b.ref_resource);
+    void UniGraphicsCommandList::CrossPassResourceBarrier(VirtualResourceHandle res, UniResourceStates states) {
+        if (in_render_pass_) LFATAL("Illegal UniGraphicsCommandList::CrossPassResourceBarrier call: must be outside a RenderPass");
+        auto& scope = sync_scopes_.emplace_back();
+        scope.cmd_idx_begin = cmd_idx_;
+        scope.cmd_idx_end = cmd_idx_;
+        scope.is_cross_pass = true;
+        scope.barriers[res].push_back(states);
+        ref_handles_.insert(res);
     }
 
     void UniGraphicsCommandList::Close() {

@@ -140,8 +140,52 @@ namespace Prism
         GraphicsEngine(DXDevice& device, FenceSet& fences, uint64_t initial_list_size, uint64_t max_list_size);
         NO_COPY_MOVE(GraphicsEngine);
 
-        Handle Commit(UniGraphicsCommandTranspilerD3D12& transpiler);
-        Handle CommitBatch(std::deque<TranspilerVariant>& transpilers);
+        template<typename Transpiler>
+        requires(std::is_same_v<Transpiler, UniGraphicsCommandTranspilerD3D12> || std::is_same_v<Transpiler, UniComputeCommandTranspilerD3D12>)
+        Handle Commit(Transpiler& transpiler) {
+            auto& inflight_list = inflight_list_queue_.FetchList();
+            transpiler.Translate(inflight_list.GetList());
+            DXASSERT(inflight_list.GetList()->Close());
+            auto nfv = fences_.GetRenderFence().AssignAndIncrease();
+            auto [g_fv, cp_fv, cm_fv] = transpiler.template SynchronizeResources<UniGraphicsCommandList>(nfv);
+            if (cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), cp_fv));
+            if (cm_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), cm_fv));
+            inflight_list.FenceValue() = nfv;
+            ID3D12CommandList* lists[1] = { inflight_list.GetList() };
+            queue_->ExecuteCommandLists(1, lists);
+            DXASSERT(queue_->Signal(fences_.GetRenderFence(), nfv));
+            return nfv;
+        }
+
+        template<typename Transpiler>
+        requires(std::is_same_v<Transpiler, TranspilerVariant> ||
+                 std::is_same_v<Transpiler, UniGraphicsCommandTranspilerD3D12> ||
+                 std::is_same_v<Transpiler, UniComputeCommandTranspilerD3D12>)
+        Handle BatchedCommit(std::deque<Transpiler>& transpilers) {
+            if (transpilers.empty()) return Signal();
+            auto& inflight_list = inflight_list_queue_.FetchList();
+            auto* d3d_list = inflight_list.GetList();
+            auto nfv = fences_.GetRenderFence().AssignAndIncrease();
+            uint64_t max_cp_fv = 0, max_cm_fv = 0;
+            auto run = [&](auto& transpiler) {
+                auto [g_fv, cp_fv, cm_fv] = transpiler.template SynchronizeResources<UniGraphicsCommandList>(nfv);
+                if (cp_fv > max_cp_fv) max_cp_fv = cp_fv;
+                if (cm_fv > max_cm_fv) max_cm_fv = cm_fv;
+                transpiler.Translate(d3d_list);
+            };
+            for (auto& tv : transpilers) {
+                if constexpr (std::is_same_v<Transpiler, TranspilerVariant>) std::visit(run, tv);
+                else run(tv);
+            }
+            DXASSERT(d3d_list->Close());
+            if (max_cp_fv > 0) DXASSERT(queue_->Wait(fences_.GetCopyFence(), max_cp_fv));
+            if (max_cm_fv > 0) DXASSERT(queue_->Wait(fences_.GetComputeFence(), max_cm_fv));
+            inflight_list.FenceValue() = nfv;
+            ID3D12CommandList* lists[1] = { d3d_list };
+            queue_->ExecuteCommandLists(1, lists);
+            DXASSERT(queue_->Signal(fences_.GetRenderFence(), nfv));
+            return nfv;
+        }
         Handle Signal();
         bool IsCompleted(Handle h) const;
         void Sync(Handle h) const;
@@ -149,6 +193,28 @@ namespace Prism
         ID3D12CommandQueue* operator->() const;
         operator ID3D12CommandQueue*() const;
         ~GraphicsEngine();
+    };
+
+    class AsyncComputeEngine {
+        DXDevice& device_;
+        FenceSet& fences_;
+        ComPtr<ID3D12CommandQueue> queue_;
+        InflightListQueue<ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_COMPUTE, false> inflight_list_queue_;
+    public:
+        using Handle = uint64_t;
+
+        AsyncComputeEngine(DXDevice& device, FenceSet& fences, uint64_t initial_list_size, uint64_t max_list_size);
+        NO_COPY_MOVE(AsyncComputeEngine);
+
+        Handle Commit(UniComputeCommandTranspilerD3D12& transpiler);
+        Handle BatchedCommit(std::deque<UniComputeCommandTranspilerD3D12>& transpilers);
+        Handle Signal();
+        bool IsCompleted(Handle h) const;
+        void Sync(Handle h) const;
+        void Flush();
+        ID3D12CommandQueue* operator->() const;
+        operator ID3D12CommandQueue*() const;
+        ~AsyncComputeEngine();
     };
 
     class DMACopyEngine {
@@ -202,7 +268,7 @@ namespace Prism
         DXDevice& device_;
         TopGRAMAllocator& ga_;
         FenceSet& fences_;
-        RenderContext& rctx_;
+        FrameContext& rctx_;
         WorkerGroup& wg_;
         TLSFRAMAllocator<HeapAllocator> tlsf_ram_alloc_;
         LockedBufferAllocatorAdapter<TLSFRAMAllocator<HeapAllocator>> buf_alloc_;
@@ -236,11 +302,12 @@ namespace Prism
         };
 
         struct DownloadTask {
+            Handle handle {};
             VirtualResourceHandle src;
             std::promise<FixedByteBuffer> promise;
             std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info;
 
-            DownloadTask(VirtualResourceHandle src, std::promise<FixedByteBuffer>&& promise, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info);
+            DownloadTask(Handle handle, VirtualResourceHandle src, std::promise<FixedByteBuffer>&& promise, std::variant<CopyBufferRegionInfo, CopyTextureRegionInfo> copy_info);
             DownloadTask(const DownloadTask&) = delete;
             DownloadTask(DownloadTask&& other) noexcept;
             NO_COPY_MOVE_ASSIGNOP(DownloadTask);
@@ -330,7 +397,7 @@ namespace Prism
             std::deque<InflightUpload> inflight_uploads_;
             std::deque<InflightDownload> inflight_downloads_;
             std::deque<UploadTask> local_upload_;
-            std::vector<CopyTask> local_copy_;
+            std::deque<CopyTask> local_copy_;
             std::deque<DownloadTask> local_download_;
         };
 
@@ -338,7 +405,7 @@ namespace Prism
         Handle AllocTaskHandle();
 
     public:
-        DMACopyEngine(DXDevice& device, TopGRAMAllocator& ga, FenceSet& fences, RenderContext& rctx,
+        DMACopyEngine(DXDevice& device, TopGRAMAllocator& ga, FenceSet& fences, FrameContext& rctx,
             WorkerGroup& wg, uint64_t tlsf_alloc_size,
             uint64_t initial_list_size, uint64_t max_list_size,
             uint64_t upload_ringbuffer_size, uint64_t download_ringbuffer_size);
@@ -350,8 +417,8 @@ namespace Prism
         Handle UploadTexture(FixedByteBuffer&& src, VirtualResourceHandle dst, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::UploadInfo());
         Handle CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::CopyInfo());
         Handle CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::CopyInfo());
-        std::future<FixedByteBuffer> DownloadBuffer(VirtualResourceHandle src, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::DownloadInfo());
-        std::future<FixedByteBuffer> DownloadTexture(VirtualResourceHandle src, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::DownloadInfo());
+        std::tuple<Handle, std::future<FixedByteBuffer>> DownloadBuffer(VirtualResourceHandle src, const CopyBufferRegionInfo& info = CopyBufferRegionInfo::DownloadInfo());
+        std::tuple<Handle, std::future<FixedByteBuffer>> DownloadTexture(VirtualResourceHandle src, const CopyTextureRegionInfo& info = CopyTextureRegionInfo::DownloadInfo());
         bool IsCompleted(Handle h);
         void Sync(Handle h);
         void Flush();

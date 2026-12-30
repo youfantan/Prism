@@ -132,7 +132,7 @@ namespace Prism {
         return layer == std::numeric_limits<uint64_t>::max() ? rctx_.GetBufferIndex() : layer;
     }
 
-    BindlessHeap::BindlessHeap(const BootstrapParameters& params, RenderContext& rctx, DXDevice& device)
+    BindlessHeap::BindlessHeap(const CoreBootstrapParameters& params, FrameContext& rctx, DXDevice& device)
         : device_(device), rctx_(rctx),
           persist_srv_limit_(params.bindless_srv_persist_slots_),
           transient_srv_base_(persist_srv_limit_),
@@ -150,13 +150,15 @@ namespace Prism {
             transient_uav_indices_[i] = transient_uav_base_ + i * transient_uav_per_frame_;
         }
         slots_.resize(total_);
-        D3D12_DESCRIPTOR_HEAP_DESC desc {
-            .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            .NumDescriptors = static_cast<UINT>(total_),
-            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            .NodeMask = 0
-        };
-        DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
+        if (total_ > 0) {
+            D3D12_DESCRIPTOR_HEAP_DESC desc {
+                .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                .NumDescriptors = static_cast<UINT>(total_),
+                .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                .NodeMask = 0
+            };
+            DXASSERT(device_->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
+        }
     }
 
     BindlessHeap::Handle BindlessHeap::AllocatePersistSRVRange(uint32_t count) {

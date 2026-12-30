@@ -15,6 +15,33 @@ namespace Prism
         HEADLESS,
     };
 
+    struct CoreBootstrapParameters {
+        uint32_t buffers { 1 };
+        uint32_t parallel_threads_count { 1 };
+        uint32_t graphics_queue_lists { 4 };
+        uint32_t copy_queue_lists { 4 };
+        uint32_t rtv_persist_slots_ { 0 };
+        uint32_t rtv_transient_slots_per_frame_ { 0 };
+        uint32_t dsv_persist_slots_ { 0 };
+        uint32_t dsv_transient_slots_per_frame_ { 0 };
+        uint32_t bindless_srv_persist_slots_ { 0 };
+        uint32_t bindless_srv_transient_slots_per_frame_ { 0 };
+        uint32_t bindless_uav_persist_slots_ { 0 };
+        uint32_t bindless_uav_transient_slots_per_frame_ { 0 };
+        uint32_t persist_resources_slots_hint { 32 };
+        uint32_t transient_resources_slots_hint { 32 };
+        uint32_t resident_resources_slots_hint { 0 };
+        uint64_t main_tlsf_alloc_size { 64ull * 1024 * 1024 };
+        uint64_t dma_tlsf_alloc_size { 64ull * 1024 * 1024 };
+        uint64_t dma_upload_ringbuffer_size { 64ull * 1024 * 1024 };
+        uint64_t dma_download_ringbuffer_size { 64ull * 1024 * 1024 };
+        uint64_t persist_resource_size { 64ull * 1024 * 1024 };
+        uint64_t resident_resource_size { 0 };
+        uint64_t transient_remote_size_per_frame { 0 };
+        uint64_t transient_upload_size_per_frame { 8ull * 1024 * 1024 };
+        uint64_t transient_readback_size_per_frame { 0 };
+    };
+
     struct BootstrapParameters {
         uint32_t width;
         uint32_t height;
@@ -45,6 +72,35 @@ namespace Prism
         uint64_t transient_remote_size_per_frame;
         uint64_t transient_upload_size_per_frame;
         uint64_t transient_readback_size_per_frame;
+
+        CoreBootstrapParameters ToCoreParams() const noexcept {
+            return CoreBootstrapParameters {
+                .buffers = buffers,
+                .parallel_threads_count = parallel_threads_count,
+                .graphics_queue_lists = graphics_queue_lists,
+                .copy_queue_lists = copy_queue_lists,
+                .rtv_persist_slots_ = rtv_persist_slots_,
+                .rtv_transient_slots_per_frame_ = rtv_transient_slots_per_frame_,
+                .dsv_persist_slots_ = dsv_persist_slots_,
+                .dsv_transient_slots_per_frame_ = dsv_transient_slots_per_frame_,
+                .bindless_srv_persist_slots_ = bindless_srv_persist_slots_,
+                .bindless_srv_transient_slots_per_frame_ = bindless_srv_transient_slots_per_frame_,
+                .bindless_uav_persist_slots_ = bindless_uav_persist_slots_,
+                .bindless_uav_transient_slots_per_frame_ = bindless_uav_transient_slots_per_frame_,
+                .persist_resources_slots_hint = persist_resources_slots_hint,
+                .transient_resources_slots_hint = transient_resources_slots_hint,
+                .resident_resources_slots_hint = resident_resources_slots_hint,
+                .main_tlsf_alloc_size = main_tlsf_alloc_size,
+                .dma_tlsf_alloc_size = dma_tlsf_alloc_size,
+                .dma_upload_ringbuffer_size = dma_upload_ringbuffer_size,
+                .dma_download_ringbuffer_size = dma_download_ringbuffer_size,
+                .persist_resource_size = persist_resource_size,
+                .resident_resource_size = resident_resource_size,
+                .transient_remote_size_per_frame = transient_remote_size_per_frame,
+                .transient_upload_size_per_frame = transient_upload_size_per_frame,
+                .transient_readback_size_per_frame = transient_readback_size_per_frame,
+            };
+        }
     };
 
     template<typename Engine>

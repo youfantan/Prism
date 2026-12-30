@@ -6,7 +6,7 @@
 
 namespace Prism {
     struct UniGraphicsCommandList : UniCommandList {
-        UniGraphicsCommandList(BufferAllocator& allocator, RenderContext& rctx) : UniCommandList(allocator, rctx) {}
+        UniGraphicsCommandList(BufferAllocator& allocator, FrameContext& rctx) : UniCommandList(allocator, rctx) {}
         UniGraphicsCommandList(const UniGraphicsCommandList&) = delete;
         UniGraphicsCommandList(UniGraphicsCommandList&& other) noexcept
             : UniCommandList(std::move(other)),
@@ -35,7 +35,7 @@ namespace Prism {
         void DrawIndexed(uint32_t indices_per_instance, uint32_t instance_count, uint32_t start_index_location, int32_t base_vertex_location, uint32_t start_instance_location);
         void CopyBuffer(const UniBufferCopyRegion& region);
         void CopyTexture(const UniTextureCopyRegion& region);
-        void ResourceBarrier(const std::vector<UniResourceTransitionBarrier>& barriers);
+        void CrossPassResourceBarrier(VirtualResourceHandle res, UniResourceStates state);
         void Close();
     private:
         bool in_render_pass_ { false };

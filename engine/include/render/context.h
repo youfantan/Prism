@@ -13,21 +13,35 @@ namespace Prism
 {
     constexpr static uint32_t kMaxLayers = 3;
 
-    class RenderContext {
+    class FrameContext {
         DXDevice& device_;
-        ID3D12CommandQueue* queue_for_create_;
-        DXGI_SWAP_CHAIN_DESC swapchain_desc_ {};
-        ComPtr<IDXGISwapChain> swapchain_;
         std::atomic<uint64_t> buffer_count_ {};
         std::atomic<uint64_t> buffer_index_ {};
         std::atomic<uint64_t> total_frames_ {};
+    public:
+        FrameContext(DXDevice& device, uint64_t buffer_count = 1);
+        NO_COPY_MOVE(FrameContext);
+
+        void Reset(uint64_t buffer_count);
+        void AdvanceFrame();
+        uint64_t GetBufferCount() const;
+        uint64_t GetBufferIndex() const;
+        uint64_t GetTotalFrames() const;
+        DXDevice& GetDevice() const;
+    };
+
+    class RenderContext {
+        FrameContext& frame_ctx_;
+        ID3D12CommandQueue* queue_for_create_;
+        DXGI_SWAP_CHAIN_DESC swapchain_desc_ {};
+        ComPtr<IDXGISwapChain> swapchain_;
         std::vector<ID3D12Resource*> buffers_;
         bool allow_vsync_ { false };
         bool is_exclusive_fullscreen_ { false };
 
         void ReleaseBackBuffers();
     public:
-        RenderContext(DXDevice& device, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn);
+        RenderContext(FrameContext& frame_ctx, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn);
         NO_COPY_MOVE(RenderContext);
 
         const std::vector<ID3D12Resource*>& GetBackBuffers() const;
@@ -45,10 +59,7 @@ namespace Prism
     uint64_t CopyMaskTotal(copy_mask_t mask);
 
     template<typename Rp>
-    requires (requires(const Rp& rp, uint64_t i)
-    {
-        rp(i);
-    })
+    requires (requires(const Rp& rp, uint64_t i) { rp(i); })
     inline void ApplyCopyMask(copy_mask_t mask, const Rp& pred) {
         for (uint64_t i = 0; i < 64; ++i) {
             if (CopyMaskX(mask, i)) pred(i);

@@ -148,5 +148,7 @@ namespace Prism {
         BC5_UNORM,
         BC7_UNORM,
         BC7_UNORM_SRGB,
+        R32G32B32A32_FLOAT,
+        BC6H_UF16,
     };
 }

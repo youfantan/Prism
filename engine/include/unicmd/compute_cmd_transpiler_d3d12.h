@@ -18,7 +18,7 @@ namespace Prism {
         std::vector<InjectedBarrier> injected_barriers_;
 
     public:
-        UniComputeCommandTranspilerD3D12(UniComputeCommandList& list, RenderContext& ctx)
+        UniComputeCommandTranspilerD3D12(UniComputeCommandList& list, FrameContext& ctx)
             : UniCommandTranspilerD3D12(list, ctx, "UniComputeCommandTranspilerD3D12") {}
 
         template<typename Barrier>
@@ -118,19 +118,6 @@ namespace Prism {
                         TranslateCopyTextureD3D12(list, list_.rctx_.GetDevice(), cmd.region, src_res, dst_res);
                         break;
                     }
-                    case UniComputeCommandPrefix_ResourceBarrier: {
-                        const auto cmd = TryFetchCmd<UniComputeCommandResourceBarrier>(prefix);
-                        if (cmd.barriers_count == 0) break;
-                        std::vector<UniResourceTransitionBarrier> uni_barriers(cmd.barriers_count);
-                        TryFetchArray(uni_barriers.data(), cmd.barriers_count, prefix);
-                        std::vector<D3D12_RESOURCE_BARRIER> d3d_barriers;
-                        d3d_barriers.reserve(cmd.barriers_count);
-                        for (const auto& b : uni_barriers) {
-                            if (auto tb = TranslateBarrierD3D12(b, list_.GetBufferIndex())) d3d_barriers.push_back(*tb);
-                        }
-                        if (!d3d_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(d3d_barriers.size()), d3d_barriers.data());
-                        break;
-                    }
                     default: {
                         UNI_TRANSPILER_THROW("Unknown UniComputeCommand prefix '0x{:04X}'", prefix);
                     }
@@ -139,9 +126,11 @@ namespace Prism {
             }
             if (!stream_.Eof()) UNI_TRANSPILER_THROW("cannot fetch command prefix: command buffer is illegal(EOF)");
             std::vector<D3D12_RESOURCE_BARRIER> trailing_barriers;
+            while (inject_barrier_idx < injected_barriers_.size()) {
+                trailing_barriers.push_back(injected_barriers_[inject_barrier_idx++].barrier);
+            }
             while (barrier_idx < insert_barriers.size()) {
-                if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx].barrier, list_.GetBufferIndex())) trailing_barriers.push_back(*b);
-                ++barrier_idx;
+                if (auto b = TranslateBarrierD3D12(insert_barriers[barrier_idx++].barrier, list_.GetBufferIndex())) trailing_barriers.push_back(*b);
             }
             if (!trailing_barriers.empty()) list->ResourceBarrier(static_cast<uint32_t>(trailing_barriers.size()), trailing_barriers.data());
         }

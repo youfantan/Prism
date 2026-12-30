@@ -53,9 +53,6 @@ namespace Prism {
     constexpr StreamingChunkHandle kInvalidStreamingChunk = 0;
 
     struct StreamingBudgetConfig {
-        float high_watermark { 0.85f };
-        float low_watermark { 0.75f };
-        uint64_t evict_grace_frames { 60 };
         uint64_t max_io_bytes_per_frame { 64 * 1024 * 1024 };
         uint32_t max_io_requests_per_frame { 16 };
     };
@@ -82,8 +79,8 @@ namespace Prism {
             uint64_t estimated_vram_bytes {};
             StreamingState state { StreamingState::Unloaded };
             uint32_t pin_count {};
-            float priority {};
-            uint64_t last_used_frame {};
+            uint64_t acquire_count {};
+            uint64_t last_acquire_seq {};
             std::optional<FixedByteBuffer> staging_buffer {};
             std::vector<DMACopyEngine::Handle> dma_handles {};
         };
@@ -121,6 +118,7 @@ namespace Prism {
         PersistResourceHandle fallback_tex_ {};
 
         uint64_t next_handle_ { 1 };
+        uint64_t acquire_seq_ { 0 };
         std::unordered_map<StreamingChunkHandle, ChunkEntry> chunks_;
         std::vector<StreamingChunkHandle> wanted_chunks_;
         std::vector<StreamingChunkHandle> ready_to_upload_;
@@ -131,7 +129,7 @@ namespace Prism {
         WorkerGroup::DispatchableHandle<IOWorker> io_handle_;
 
         void EvictChunk(ChunkEntry& chunk);
-        void EvictIfNeeded(uint64_t target_free_bytes, uint64_t current_frame, bool force_ignore_grace);
+        bool TryMakeResident(ChunkEntry& chunk);
         void SubmitChunkUpload(ChunkEntry& chunk);
 
     public:
@@ -144,12 +142,12 @@ namespace Prism {
         StreamingChunkHandle RegisterChunk(const StreamingChunkDesc& desc);
         StreamingChunkHandle RegisterMemoryChunk(ResidentResourceHandle resource, std::optional<BindlessHeap::Handle> bindless_slot,
             StreamingResourceKind kind, FixedByteBuffer&& data, bool pinned = true);
-        void Acquire(StreamingChunkHandle h, float priority, uint64_t current_frame);
+        void Acquire(StreamingChunkHandle h);
         void Pin(StreamingChunkHandle h);
         void Unpin(StreamingChunkHandle h);
         StreamingState GetState(StreamingChunkHandle h) const;
         bool IsResident(StreamingChunkHandle h) const;
-        void Update(uint64_t current_frame);
+        void Update();
         ~StreamingAssetsManager();
     };
 }
