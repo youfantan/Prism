@@ -167,6 +167,8 @@ namespace Prism {
             uint32_t indices_offset;
             uint32_t indices_count;
             Mat4DFP32 transform;
+            Vec3DFP32 aabb_center;
+            Vec3DFP32 aabb_extents;
         };
 
         using PrismModelInstanceDesc = struct {
@@ -199,11 +201,15 @@ namespace Prism {
             uint32_t indices_count {};
             Mat4DFP32 transform {};
             uint32_t primitive_id {};
+            Vec3DFP32 aabb_center {};
+            Vec3DFP32 aabb_extents {};
         };
 
         struct DrawableInstance {
             uint64_t id {};
             std::vector<DrawablePrimitive> primitives;
+            std::vector<uint32_t> cached_sort;
+            std::vector<std::pair<uint32_t, float>> sort_scratch;
         };
 
         struct StreamedBuffer {
@@ -221,6 +227,7 @@ namespace Prism {
         std::string name;
         std::shared_ptr<FileSource> file_source;
         std::vector<DrawableInstance> instances;
+        std::vector<PrismModelSerialize::PrismModelMaterialDesc> materials;
         std::vector<PrismModelSerialize::PrismModelLightDesc> lights;
         std::vector<PrismModelSerialize::PrismModelSamplerDesc> samplers;
 
@@ -232,6 +239,12 @@ namespace Prism {
 
         uint32_t bindless_slot_start { kInvalidU32 };
         std::vector<StreamedTexture> textures;
+
+        PrismModel() = default;
+        PrismModel(PrismModel&&) noexcept = default;
+        PrismModel& operator=(PrismModel&&) noexcept = default;
+        PrismModel(const PrismModel&) = delete;
+        PrismModel& operator=(const PrismModel&) = delete;
 
         bool IsMetadataReady(const StreamingAssetsManager& mgr) const {
             auto ready = [&](const StreamedBuffer& b) {
@@ -261,6 +274,50 @@ namespace Prism {
             for (const auto& tex : textures) {
                 if (tex.stream_handle != kInvalidStreamingChunk) mgr.Acquire(tex.stream_handle);
             }
+        }
+
+        AlphaMode GetAlphaMode(const DrawablePrimitive& prim) const noexcept {
+            const uint32_t mat_idx = prim.primitive_desc.material_index;
+            if (mat_idx == kInvalidU32 || mat_idx >= materials.size()) return AlphaMode::A_OPAQUE;
+            return static_cast<AlphaMode>(materials[mat_idx].alpha_mode);
+        }
+
+        bool IsTransparent(const DrawablePrimitive& prim) const noexcept { return GetAlphaMode(prim) == AlphaMode::A_BLEND; }
+
+        bool IsDoubleSided(const DrawablePrimitive& prim) const noexcept {
+            const uint32_t mat_idx = prim.primitive_desc.material_index;
+            return mat_idx != kInvalidU32 && mat_idx < materials.size() && materials[mat_idx].double_sided != 0;
+        }
+
+        struct AlwaysTruePred { bool operator()(const DrawablePrimitive&) const noexcept { return true; } };
+
+        template<bool AscendingOrder, typename Pred = AlwaysTruePred>
+        requires std::predicate<Pred, const DrawablePrimitive&>
+        const std::vector<uint32_t>& SortInstancePrimitivesByDistance(uint64_t instance_id, const Vec3DFP32& base, Pred&& pred = {}, const Mat4DFP32* world_transform = nullptr) {
+            const XMVECTOR base_v = XMVectorSet(base.x, base.y, base.z, 0.0f);
+            const XMMATRIX world_m = world_transform ? XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(world_transform)) : XMMatrixIdentity();
+            for (auto& [id, primitives, cached_sort, sort_scratch] : instances) {
+                if (id != instance_id) continue;
+                sort_scratch.clear();
+                for (uint32_t i = 0; i < static_cast<uint32_t>(primitives.size()); ++i) {
+                    const auto& prim = primitives[i];
+                    if (!pred(prim)) continue;
+                    const XMMATRIX base_m = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(&prim.transform));
+                    const XMVECTOR local_c = XMVectorSet(prim.aabb_center.x, prim.aabb_center.y, prim.aabb_center.z, 1.0f);
+                    const XMVECTOR world_c = XMVector3TransformCoord(local_c, world_transform ? (base_m * world_m) : base_m);
+                    const float dist_sq = XMVectorGetX(XMVector3LengthSq(XMVectorSubtract(world_c, base_v)));
+                    sort_scratch.emplace_back(i, dist_sq);
+                }
+                std::ranges::sort(sort_scratch, [](const auto& a, const auto& b) {
+                    return AscendingOrder ? a.second < b.second : a.second > b.second;
+                });
+                cached_sort.clear();
+                cached_sort.reserve(sort_scratch.size());
+                for (const auto& [idx, _] : sort_scratch) cached_sort.push_back(idx);
+                return cached_sort;
+            }
+            LFATAL("Cannot execute SortInstancePrimitivesByDistance: instance (uid '{}') not exists", instance_id);
+            return instances[0].cached_sort;
         }
     };
 
@@ -307,13 +364,11 @@ namespace Prism {
             model.samplers.resize(model_desc.sampler_desc_count);
             streaming_fetch_vector(image_descs);
             streaming_fetch_vector(model.samplers);
-
+            model.materials.resize(model_desc.material_desc_count);
+            streaming_fetch_vector(model.materials);
             const uint64_t material_bytes = sizeof(MaterialDesc) * model_desc.material_desc_count;
             FixedByteBuffer material_buf(allocator_, material_bytes);
-            if (material_bytes > 0) {
-                in.read(reinterpret_cast<char*>(material_buf.Data()), static_cast<std::streamsize>(material_bytes));
-                if (!in) LFATAL("Failed to parse model {}: failed reading material_desc", path);
-            }
+            if (material_bytes > 0) std::memcpy(material_buf.Data(), model.materials.data(), material_bytes);
 
             model.lights.resize(model_desc.light_desc_count);
             std::vector<PrismModelSerialize::PrismModelPrimitiveDesc> primitive_descs(model_desc.drawable_primitive_count);
@@ -355,7 +410,9 @@ namespace Prism {
                         .indices_offset = src.indices_offset / static_cast<uint32_t>(sizeof(uint32_t)),
                         .indices_count = src.indices_count,
                         .transform = src.transform,
-                        .primitive_id = pid
+                        .primitive_id = pid,
+                        .aabb_center = src.aabb_center,
+                        .aabb_extents = src.aabb_extents
                     };
                 }
                 current_prim_idx += count;

@@ -180,6 +180,8 @@ struct GLBMesh {
         PrimitiveDesc desc {};
         uint32_t indices_offset {};
         uint32_t indices_count {};
+        Vec3DFP32 aabb_center {};
+        Vec3DFP32 aabb_extents {};
     };
 
     std::vector<GLBPrimitive> primitives;
@@ -451,7 +453,9 @@ std::tuple<FixedByteBuffer, FixedByteBuffer, std::vector<PrismModelSerialize::Pr
                         .primitive_desc = context.instances[i].meshes[j].mesh->primitives[k].desc,
                         .indices_offset = context.instances[i].meshes[j].mesh->primitives[k].indices_offset,
                         .indices_count = context.instances[i].meshes[j].mesh->primitives[k].indices_count,
-                        .transform = context.instances[i].meshes[j].trs
+                        .transform = context.instances[i].meshes[j].trs,
+                        .aabb_center = context.instances[i].meshes[j].mesh->primitives[k].aabb_center,
+                        .aabb_extents = context.instances[i].meshes[j].mesh->primitives[k].aabb_extents
                     });
                     ++primitive_count;
                 }
@@ -885,6 +889,21 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
             }
         }
     };
+    auto generate_aabb = [](const FixedByteBuffer& positions, const FixedByteBuffer& indices) {
+        ByteBufferArrayView<const Vec3DFP32> pos_arr(positions, 0, positions.GetReadLimit() / sizeof(Vec3DFP32));
+        ByteBufferArrayView<const uint32_t> idx_arr(indices, 0, indices.GetReadLimit() / sizeof(uint32_t));
+        Vec3DFP32 bmin { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+        Vec3DFP32 bmax { std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest() };
+        for (const uint32_t idx : idx_arr) {
+            const auto& p = pos_arr[idx];
+            bmin.x = std::min(bmin.x, p.x); bmin.y = std::min(bmin.y, p.y); bmin.z = std::min(bmin.z, p.z);
+            bmax.x = std::max(bmax.x, p.x); bmax.y = std::max(bmax.y, p.y); bmax.z = std::max(bmax.z, p.z);
+        }
+        return std::make_pair(
+            Vec3DFP32 { (bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f, (bmin.z + bmax.z) * 0.5f },
+            Vec3DFP32 { (bmax.x - bmin.x) * 0.5f, (bmax.y - bmin.y) * 0.5f, (bmax.z - bmin.z) * 0.5f }
+        );
+    };
     for (uint64_t i = 0; i < meshes.size(); ++i) {
         RUNTIME_ASSERT(meshes[i].is_object() && meshes[i].contains("primitives") && meshes[i]["primitives"].is_array());
         LDEBUG("Parsing mesh '{}' of model {}", ParseName(meshes[i], "name"), context.path);
@@ -986,6 +1005,11 @@ void ParseMeshes(const json& meshes, GLBContext& context) {
                 ByteBufferArrayView<uint32_t> u32_view(u32_buffer);
                 for (uint32_t e = 0; e < expected_vertex_count; ++e) u32_view[e] = e;
                 context.meshes[i].primitives[p].index.construct(std::move(u32_buffer));
+            }
+            {
+                auto [center, extents] = generate_aabb(cur_prim.position.get(), cur_prim.index.get());
+                cur_prim.aabb_center = center;
+                cur_prim.aabb_extents = extents;
             }
             constexpr uint32_t kTangentReqMask = kAttrPosExistsMask | kAttrNormalExistsMask | kAttrTexcoord0ExistsMask;
             if (cur_prim.topology == GLBMesh::GLBPrimitive::Topology::TRIANGLES && (attr_exists_info & (kTangentReqMask | kAttrTangentExistsMask)) == kTangentReqMask) {

@@ -195,6 +195,41 @@ struct SkyBox {
     using SkyBoxPipelineBindings = GraphicsPipelineBindings<SkyBoxTargetDeps, SkyBoxIADeps, SkyBoxResourceDeps, SkyBoxStaticSamplerDeps>;
 };
 
+struct ForwardTransparent {
+    using DrawConstsBinding = Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>;
+    using CameraCBBinding = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>;
+    using LightCBBinding = ConstantBufferBinding<2, 0, D3D12_SHADER_VISIBILITY_PIXEL>;
+
+    using TransparentResourceDeps = PipelineResourceDependencies<
+        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_PIXEL>,
+        ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* VertexBuffer SSBO Binding */
+        ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* PrimitiveDesc SSBO Binding */
+        ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_PIXEL>, /* MaterialDesc SSBO Binding */
+        ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_VERTEX>, /* MotionDesc SSBO Binding */
+        ReadOnlySSBOBinding<4, 0, D3D12_SHADER_VISIBILITY_PIXEL>, /* LightDesc SSBO Binding */
+        DrawConstsBinding, /* b0 Draw Constants */
+        CameraCBBinding, /* b1 Camera Constants */
+        LightCBBinding /* b2 Light Constants */
+    >;
+
+    using TransparentIADeps = GraphicsPipelineIADependencies<
+        IndexBufferBinding<DXGI_FORMAT_R32_UINT> /* IndexBuffer */
+    >;
+
+    using TransparentTargetDeps = GraphicsPipelineTargetDependencies<
+        DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>,
+        RenderTargetBinding<DXGI_FORMAT_R16G16B16A16_FLOAT>
+    >;
+
+    using TransparentStaticSamplerDeps = GraphicsPipelineStaticSamplerDependencies<
+        LinearWrapSampler<0, 0, D3D12_SHADER_VISIBILITY_PIXEL>,
+        ShadowComparisonSampler<1, 0, D3D12_SHADER_VISIBILITY_PIXEL>,
+        LinearClampSampler<2, 0, D3D12_SHADER_VISIBILITY_PIXEL>
+    >;
+    using TransparentPipelineBindings = GraphicsPipelineBindings<TransparentTargetDeps, TransparentIADeps, TransparentResourceDeps, TransparentStaticSamplerDeps>;
+    static constexpr uint32_t kDrawConstsRPI = TransparentResourceDeps::RootParamIndex<DrawConstsBinding>();
+};
+
 class Demo : public PrismRenderEngine {
     FreeCamera camera_;
     PerformanceMonitor perf_monitor_;
@@ -205,14 +240,16 @@ class Demo : public PrismRenderEngine {
     GraphicsPSOHandle gbuffer_pso_ { nullptr };
     GraphicsPSOHandle lighting_pso_ { nullptr };
     GraphicsPSOHandle skybox_pso_ { nullptr };
+    GraphicsPSOHandle transparent_back_pso_ { nullptr };
+    GraphicsPSOHandle transparent_front_pso_ { nullptr };
     GraphicsPSOHandle tone_mapping_pso_ { nullptr };
     PersistResourceHandle cubemap_vertex_buffer_;
     ToneMapping::ToneMappingConsts tone_mapping_consts_;
     PrismModelCubeMap skybox_;
 
     FixedByteBuffer LoadShaderBytecode(const std::string& filename) {
-        if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), "../shader/engine_demo/" + filename)) return std::move(*buf);
-        if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), "shader/engine_demo/" + filename)) return std::move(*buf);
+        if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), "../shader/engine_demo_pbr/" + filename)) return std::move(*buf);
+        if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), "shader/engine_demo_pbr/" + filename)) return std::move(*buf);
         if (auto buf = ReadFileIntoBuffer(GetBufferAllocator(), filename)) return std::move(*buf);
         LFATAL("Cannot load compiled shader bytecode '{}'", filename);
         return FixedByteBuffer(GetBufferAllocator(), 0);
@@ -438,6 +475,55 @@ public:
             desc.SampleDesc = { .Count = 1, .Quality = 0 };
         });
 
+        auto transparent_vs_buf = LoadShaderBytecode("transparent_vs.cso");
+        auto transparent_ps_buf = LoadShaderBytecode("transparent_ps.cso");
+        auto build_transparent_pso = [&](const char* name, D3D12_CULL_MODE cull_mode) {
+            return GetGraphicsPipelineManager().CreatePipeline<ForwardTransparent::TransparentPipelineBindings>(name, [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+                desc.VS = { .pShaderBytecode = transparent_vs_buf.Data(), .BytecodeLength = transparent_vs_buf.GetReadLimit() };
+                desc.PS = { .pShaderBytecode = transparent_ps_buf.Data(), .BytecodeLength = transparent_ps_buf.GetReadLimit() };
+                desc.BlendState = {
+                    .AlphaToCoverageEnable = FALSE,
+                    .IndependentBlendEnable = FALSE,
+                    .RenderTarget = {{
+                        .BlendEnable = TRUE,
+                        .LogicOpEnable = FALSE,
+                        .SrcBlend = D3D12_BLEND_ONE,
+                        .DestBlend = D3D12_BLEND_INV_SRC_ALPHA,
+                        .BlendOp = D3D12_BLEND_OP_ADD,
+                        .SrcBlendAlpha = D3D12_BLEND_ONE,
+                        .DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA,
+                        .BlendOpAlpha = D3D12_BLEND_OP_ADD,
+                        .LogicOp = D3D12_LOGIC_OP_NOOP,
+                        .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL
+                    }}
+                };
+                desc.SampleMask = UINT_MAX;
+                desc.RasterizerState = {
+                    .FillMode = D3D12_FILL_MODE_SOLID,
+                    .CullMode = cull_mode,
+                    .FrontCounterClockwise = TRUE,
+                    .DepthBias = D3D12_DEFAULT_DEPTH_BIAS,
+                    .DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                    .SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
+                    .DepthClipEnable = TRUE,
+                    .MultisampleEnable = FALSE,
+                    .AntialiasedLineEnable = FALSE,
+                    .ForcedSampleCount = 0,
+                    .ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+                };
+                desc.DepthStencilState = {
+                    .DepthEnable = TRUE,
+                    .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO,
+                    .DepthFunc = D3D12_COMPARISON_FUNC_LESS,
+                    .StencilEnable = FALSE
+                };
+                desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                desc.SampleDesc = { .Count = 1, .Quality = 0 };
+            });
+        };
+        transparent_back_pso_ = build_transparent_pso("ForwardTransparentBack", D3D12_CULL_MODE_FRONT);
+        transparent_front_pso_ = build_transparent_pso("ForwardTransparentFront", D3D12_CULL_MODE_BACK);
+
         auto tone_mapping_vs_buf = LoadShaderBytecode("tone_mapping_vs.cso");
         auto tone_mapping_ps_buf = LoadShaderBytecode("tone_mapping_ps.cso");
         tone_mapping_pso_ = GetGraphicsPipelineManager().CreatePipeline<ToneMapping::ToneMappingPipelineBindings>("ToneMapping", [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
@@ -558,6 +644,7 @@ public:
             gbuffer_srv_emissive_metallic,
             gbuffer_srv_depth
         };
+        std::vector<BindlessHeap::Handle> transparent_srv_handles = showcase_tex_slots_;
 
         struct DirectionalShadowTask {
             uint32_t light_index;
@@ -597,6 +684,7 @@ public:
                     auto shadow_map_dsv = rg.BindTransientDSV(shadow_map);
                     auto shadow_map_srv = rg.BindTransientSRV(shadow_map);
                     gbuffer_srv_handles.push_back(shadow_map_srv);
+                    transparent_srv_handles.push_back(shadow_map_srv);
                     dir_shadow_tasks.push_back({ .light_index = static_cast<uint32_t>(i), .dsv = shadow_map_dsv });
 
                     light_descs[i].bindless_shadow_map_index = GetBindlessHeap().GetDescriptorIndex(shadow_map_srv);
@@ -612,6 +700,7 @@ public:
         if (skybox_.IsIrradianceResident()) {
             const auto irr_slot = skybox_.GetIrradianceBindlessSlot();
             gbuffer_srv_handles.push_back(irr_slot);
+            transparent_srv_handles.push_back(irr_slot);
             irradiance_tex_offset = GetBindlessHeap().GetDescriptorIndex(irr_slot);
         }
         uint32_t prefiltered_tex_offset = kInvalidU32;
@@ -619,6 +708,7 @@ public:
         if (skybox_.IsPrefilteredResident()) {
             const auto pref_slot = skybox_.GetPrefilteredBindlessSlot();
             gbuffer_srv_handles.push_back(pref_slot);
+            transparent_srv_handles.push_back(pref_slot);
             prefiltered_tex_offset = GetBindlessHeap().GetDescriptorIndex(pref_slot);
             prefiltered_max_mip = static_cast<float>(skybox_.prefiltered.desc.mip_levels - 1u);
         }
@@ -664,6 +754,7 @@ public:
 
                     for (const auto& inst : pm.instances) {
                         for (const auto& prim : inst.primitives) {
+                            if (pm.IsTransparent(prim)) continue;
                             DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
                             rec->BindPushConstants(ShadowMap::kDrawConstsRPI, dc);
                             rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
@@ -704,6 +795,7 @@ public:
 
                 for (const auto& inst : pm.instances) {
                     for (const auto& prim : inst.primitives) {
+                        if (pm.IsTransparent(prim)) continue;
                         DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
                         rec->BindPushConstants(GBuffer::kDrawConstsRPI, dc);
                         rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
@@ -796,6 +888,59 @@ public:
         }
 
         rg.AddGraphicsPass(
+            ForwardTransparent::TransparentTargetDeps(
+                DepthStencilBinding<DXGI_FORMAT_D32_FLOAT>(&GetDSVHeap(), gbuffer_depth_ro_dsv,
+                    UniLoadOp::LOAD, UniStoreOp::DONT_CARE, UniLoadOp::DONT_CARE, UniStoreOp::DONT_CARE,
+                    1.0f, uint8_t { 0 }, UniResourceStates::DEPTH_READ),
+                RenderTargetBinding<DXGI_FORMAT_R16G16B16A16_FLOAT>(
+                    &GetRTVHeap(), std::array { hdr_rtv }, UniLoadOp::LOAD, UniStoreOp::STORE
+                )
+            ),
+            [this, pm_ready, cam_cb, light_descs, light_cb, transparent_srv_handles = std::move(transparent_srv_handles), width = params.width, height = params.height](GraphicsPassRecorder<ForwardTransparent::TransparentTargetDeps>& rec) {
+                rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
+                rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(width), .bottom = static_cast<int32_t>(height) } });
+                rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
+
+                if (!pm_ready) return;
+                auto& pm = *showcase_pm_;
+
+                ForwardTransparent::TransparentPipelineBindings bindings(
+                    ForwardTransparent::TransparentIADeps(IndexBufferBinding<DXGI_FORMAT_R32_UINT>(pm.index_buffer.resource)),
+                    ForwardTransparent::TransparentResourceDeps(
+                        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_PIXEL>(&GetBindlessHeap(), transparent_srv_handles),
+                        ReadOnlySSBOBinding<0, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.vertex_buffer.resource),
+                        ReadOnlySSBOBinding<1, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.primitive_buffer.resource),
+                        ReadOnlySSBOBinding<2, 0, D3D12_SHADER_VISIBILITY_PIXEL>(pm.material_buffer.resource),
+                        ReadOnlySSBOBinding<3, 0, D3D12_SHADER_VISIBILITY_VERTEX>(pm.motion_buffer.resource),
+                        ReadOnlySSBOBinding<4, 0, D3D12_SHADER_VISIBILITY_PIXEL>(light_descs.GetResource(), light_descs.GetOffset()),
+                        ForwardTransparent::DrawConstsBinding {},
+                        ForwardTransparent::CameraCBBinding(cam_cb.GetResource(), cam_cb.GetOffset()),
+                        ForwardTransparent::LightCBBinding(light_cb.GetResource(), light_cb.GetOffset())
+                    )
+                );
+
+                const Vec3DFP32 cam_pos { cam_cb->camera_pos[0], cam_cb->camera_pos[1], cam_cb->camera_pos[2] };
+                for (const auto& inst : pm.instances) {
+                    const auto& transparent_draws = pm.SortInstancePrimitivesByDistance<false>(inst.id, cam_pos, [&](const PrismModel::DrawablePrimitive& prim) {
+                        return pm.IsTransparent(prim);
+                    });
+                    for (const uint32_t idx : transparent_draws) {
+                        const auto& prim = inst.primitives[idx];
+                        DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
+                        if (pm.IsDoubleSided(prim)) {
+                            rec.BindPSO(transparent_back_pso_, bindings);
+                            rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
+                            rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
+                        }
+                        rec.BindPSO(transparent_front_pso_, bindings);
+                        rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
+                        rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
+                    }
+                }
+            }
+        );
+
+        rg.AddGraphicsPass(
             ToneMapping::ToneMappingTargetDeps(
                 DepthStencilBinding<DXGI_FORMAT_UNKNOWN> {},
                 RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>(
@@ -867,7 +1012,7 @@ int main() {
         .buffers = 3,
         .fps_limit = 0,
         .allow_vsync = false,
-        .full_screen = WindowMode::WINDOWED,
+        .full_screen = WindowMode::BORDERLESS_FULL_SCREEN,
         .parallel_threads_count = 2,
         .graphics_queue_lists = 32,
         .copy_queue_lists = 32,

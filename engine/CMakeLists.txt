@@ -62,8 +62,9 @@ if (MSVC)
 endif()
 target_link_libraries(prism-engine PUBLIC d3d12 dxgi dxguid bcrypt)
 
-add_executable(engine-demo demo/engine_demo.cpp)
-target_link_libraries(engine-demo PRIVATE prism-engine Freetype::Freetype)
+add_executable(engine-demo-pbr demo/engine_demo_pbr.cpp)
+# add_executable(engine-demo-raytracing demo/engine_demo_raytracing.cpp)
+target_link_libraries(engine-demo-pbr PRIVATE prism-engine)
 
 add_executable(prism-tools-glb2pm src/tools/glb_to_pm.cpp src/io/image.cpp)
 target_compile_definitions(prism-tools-glb2pm PRIVATE UNICODE NOMINMAX)

@@ -923,7 +923,7 @@ def build_half_transparent(mats, col):
 
 
 def build_full_transparent(mats, col):
-    # 1. Centerpiece Triangular Optical Crystal Prism ("Prism" engine_demo signature!)
+    # 1. Centerpiece Triangular Optical Crystal Prism ("Prism" engine_demo_pbr signature!)
     add_prism(
         "Hero_Crystal_Prism", radius=0.56, height=1.15, sides=3,
         loc=(0.0, 0.0, 1.10 + 0.58), mat=mats["crystal_prism"], col=col,
