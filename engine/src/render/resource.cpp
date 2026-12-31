@@ -131,7 +131,7 @@ namespace Prism {
             }
             if (idle) {
                 std::lock_guard lock(self_.mtx_);
-                if (h->instanced) {
+                if (h->instanced && h->mem_type != ResourceMemoryType::HOSTED_REMOTE) {
                     for (uint32_t i = 0; i < h->layers; ++i) {
                         if (h->d3d12_resources[i] != nullptr) h->d3d12_resources[i]->Release();
                         self_.v_tlsf_alloc_.Reclaim(h->alloc_infos[i]);
@@ -166,6 +166,25 @@ namespace Prism {
             auto [res, alloc_info] = AllocateD3D12Resource(alias, static_cast<uint32_t>(i), desc, d3d_init_state, h->clear_value);
             h->d3d12_resources[i] = res;
             h->alloc_infos[i] = alloc_info;
+#ifndef NDEBUG
+            h->d3d12_resources[i]->SetName(StringToWString(alias).c_str());
+            LDEBUG("Created remote persist resource (alias '{}')", alias);
+#endif
+        }
+        h->instanced = true;
+        return h;
+    }
+
+    PersistResourceHandle PersistResourceManager::CreateHostedResource(const std::string& alias, UniResourceStates initial_states, const std::vector<ID3D12Resource*>& resources) {
+        std::lock_guard lock(mtx_);
+        RUNTIME_ASSERT(!resources.empty());
+        auto desc = resources[0]->GetDesc();
+        auto h = resource_handles_.emplace_back(
+            handle_allocator_.Construct(alias, desc, ResourceLifetimeType::PERSIST,
+                ResourceMemoryType::HOSTED_REMOTE, resources.size(),initial_states, resources)
+        );
+        FORI(resources.size()) {
+            h->d3d12_resources[i] = resources[i];
 #ifndef NDEBUG
             h->d3d12_resources[i]->SetName(StringToWString(alias).c_str());
             LDEBUG("Created remote persist resource (alias '{}')", alias);

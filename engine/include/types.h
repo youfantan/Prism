@@ -3,8 +3,9 @@
 #include "base.h"
 #include "utils.h"
 
-
 namespace Prism {
+    constexpr static uint32_t kMaxLayers = 3;
+
     class RenderGraph;
 
     enum class ResourceMemoryType;

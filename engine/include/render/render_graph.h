@@ -85,7 +85,7 @@ namespace Prism {
         RTVHeap &rtv_heap_;
         DSVHeap &dsv_heap_;
         BindlessHeap &bindless_heap_;
-        std::optional<VirtualResource> backbuffer_res_;
+        PersistResourceHandle backbuffer_ {};
 
         struct FrameResource {
             TransientResourceManager transient_mgr_;
@@ -130,25 +130,8 @@ namespace Prism {
 
         NO_COPY_MOVE(RenderGraph);
 
-        void ImportBackBuffer(const std::vector<ID3D12Resource*> &bbs) {
-            RUNTIME_ASSERT(!bbs.empty());
-            backbuffer_res_.emplace(IMPORT_BUILTIN_BACKBUFFER_ALIAS, bbs.back()->GetDesc(),
-                ResourceLifetimeType::PERSIST, ResourceMemoryType::HOSTED_REMOTE,
-                static_cast<uint32_t>(bbs.size()), UniResourceStates::COMMON, bbs
-            );
-        }
-
-        void ClearBackBuffer() {
-            backbuffer_res_.reset();
-        }
-
-        bool HasBackBuffer() const noexcept {
-            return backbuffer_res_.has_value();
-        }
-
-        VirtualResourceHandle GetBackBuffer() {
-            RUNTIME_ASSERT(backbuffer_res_.has_value());
-            return &backbuffer_res_.value();
+        void ImportBackBuffer(PersistResourceHandle backbuffer) {
+            backbuffer_ = backbuffer;
         }
 
         PersistResourceHandle CreatePersistResource(const std::string &alias, const D3D12_RESOURCE_DESC &desc, uint32_t layers = 1,
@@ -430,12 +413,11 @@ namespace Prism {
                 }, fr.compiled_passes_[pid]);
             }
 
-            if (backbuffer_res_.has_value()) {
-                auto *bb = &backbuffer_res_.value();
-                auto &bb_state = bb->GetTrackStates(static_cast<uint32_t>(frame_idx));
+            if (backbuffer_ != nullptr) {
+                auto &bb_state = backbuffer_->GetTrackStates(static_cast<uint32_t>(frame_idx));
                 if (bb_state != UniResourceStates::COMMON && bb_state != UniResourceStates::PRESENT) {
                     fr.present_cmd_.emplace(buf_alloc_, frame_ctx_);
-                    fr.present_cmd_->CrossPassResourceBarrier(bb, UniResourceStates::PRESENT);
+                    fr.present_cmd_->CrossPassResourceBarrier(backbuffer_, UniResourceStates::PRESENT);
                     fr.present_cmd_->Close();
                     transpilers.emplace_back(std::in_place_type<UniGraphicsCommandTranspilerD3D12>, *fr.present_cmd_, frame_ctx_);
                 }

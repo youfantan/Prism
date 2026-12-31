@@ -1,4 +1,5 @@
 #include "../../include/render/context.h"
+#include "../../include/render/resource.h"
 
 namespace Prism
 {
@@ -27,12 +28,14 @@ namespace Prism
         buffers_.clear();
     }
 
-    RenderContext::RenderContext(FrameContext& frame_ctx, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn)
-        : frame_ctx_(frame_ctx), queue_for_create_(queue_for_create), allow_vsync_(allow_vsync) {
+    RenderContext::RenderContext(FrameContext& frame_ctx, PersistResourceManager& mgr, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn)
+        : frame_ctx_(frame_ctx), queue_for_create_(queue_for_create), allow_vsync_(allow_vsync), mgr_(mgr) {
         RebuildSwapChain(desc_fill_fn);
     }
 
-    const std::vector<ID3D12Resource*>& RenderContext::GetBackBuffers() const { return buffers_; }
+    PersistResourceHandle RenderContext::GetBackBuffer() const {
+        return backbuffer_;
+    }
 
     void RenderContext::RebuildSwapChain(const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn) {
         if (swapchain_ != nullptr && is_exclusive_fullscreen_) {
@@ -53,6 +56,7 @@ namespace Prism
         for (uint64_t i = 0; i < swapchain_desc_.BufferCount; ++i) {
             DXASSERT(swapchain_->GetBuffer(static_cast<UINT>(i), IID_PPV_ARGS(&buffers_[i])));
         }
+        backbuffer_ = mgr_.CreateHostedResource("BackBuffer", UniResourceStates::COMMON, buffers_);
     }
 
     void RenderContext::SetFullscreenState(bool fullscreen) {
@@ -79,6 +83,7 @@ namespace Prism
             swapchain_->SetFullscreenState(FALSE, nullptr);
             is_exclusive_fullscreen_ = false;
         }
+        mgr_.DestroyPersistResource(backbuffer_);
         ReleaseBackBuffers();
     }
 

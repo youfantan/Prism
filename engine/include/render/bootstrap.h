@@ -143,7 +143,7 @@ namespace Prism {
               parameters_(boot_params),
               ticker_(parameters_.fps_limit == 0 ? 0.0f : 1.0f / static_cast<float>(parameters_.fps_limit)),
               window_(hinst, boot_params.width, boot_params.height, this, boot_params.full_screen),
-              render_ctx_(frame_ctx_, graphics_engine_, parameters_.allow_vsync != 0, [&](DXGI_SWAP_CHAIN_DESC& desc) {
+              render_ctx_(frame_ctx_, persist_mgr_, graphics_engine_, parameters_.allow_vsync != 0, [&](DXGI_SWAP_CHAIN_DESC& desc) {
                   desc.BufferCount = parameters_.buffers;
                   desc.BufferDesc.Width = parameters_.width;
                   desc.BufferDesc.Height = parameters_.height;
@@ -162,7 +162,7 @@ namespace Prism {
               streaming_mgr_(device_, persist_mgr_, resident_mgr_, bindless_heap_, dma_engine_, worker_group_),
               pm_loader_(dma_engine_.GetBufferAllocator(), graph_, streaming_mgr_),
               cubemap_loader_(graph_, streaming_mgr_) {
-            graph_.ImportBackBuffer(render_ctx_.GetBackBuffers());
+            graph_.ImportBackBuffer(render_ctx_.GetBackBuffer());
         }
 
         void Start() {
@@ -208,7 +208,6 @@ namespace Prism {
             Stop();
             graphics_engine_.Flush();
             dma_engine_.Flush();
-            graph_.ClearBackBuffer();
         }
 
         virtual void OnClose(WPARAM) {}

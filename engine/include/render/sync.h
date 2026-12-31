@@ -2,7 +2,6 @@
 
 #include "framework.h"
 #include "../base.h"
-#include "../utils.h"
 #include "../parallel/threads.h"
 
 namespace Prism

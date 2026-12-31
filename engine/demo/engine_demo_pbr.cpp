@@ -230,10 +230,32 @@ struct ForwardTransparent {
     static constexpr uint32_t kDrawConstsRPI = TransparentResourceDeps::RootParamIndex<DrawConstsBinding>();
 };
 
+struct Blur {
+    struct BlurConsts {
+        uint32_t depth_buffer_bindless_offset;
+        uint32_t back_buffer_bindless_offset;
+        uint32_t blur_buffer_bindless_offset;
+        uint32_t pick_x;
+        uint32_t pick_y;
+    };
+    using BlurCB = Const32BitsBinding<BlurConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>;
+    using BlurCameraCB = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>;
+
+    using BlurResourceDeps = ComputePipelineResourceDependencies<
+        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>,
+        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>,
+        BlurCB,
+        BlurCameraCB
+    >;
+    using BlurStaticSamplerDeps = ComputePipelineStaticSamplerDependencies<LinearClampSampler<0, 0, D3D12_SHADER_VISIBILITY_ALL>>;
+    using BlurPipelineBindings = ComputePipelineBindings<BlurResourceDeps, BlurStaticSamplerDeps>;
+};
+
 class Demo : public PrismRenderEngine {
     FreeCamera camera_;
     PerformanceMonitor perf_monitor_;
     RTVHeap::Handle backbuffer_rtv_ {};
+    BindlessHeap::Handle backbuffer_srv_ {};
     std::optional<PrismModel> showcase_pm_;
     std::vector<BindlessHeap::Handle> showcase_tex_slots_;
     GraphicsPSOHandle shadow_pso_ { nullptr };
@@ -243,6 +265,7 @@ class Demo : public PrismRenderEngine {
     GraphicsPSOHandle transparent_back_pso_ { nullptr };
     GraphicsPSOHandle transparent_front_pso_ { nullptr };
     GraphicsPSOHandle tone_mapping_pso_ { nullptr };
+    ComputePSOHandle blur_pso_ { nullptr };
     PersistResourceHandle cubemap_vertex_buffer_;
     ToneMapping::ToneMappingConsts tone_mapping_consts_;
     PrismModelCubeMap skybox_;
@@ -279,7 +302,8 @@ public:
             .max_display_nits = 1000.0f
         };
 
-        backbuffer_rtv_ = GetRenderGraph().BindPersistRTV(GetRenderGraph().GetBackBuffer());
+        backbuffer_rtv_ = GetRenderGraph().BindPersistRTV(GetRenderContext().GetBackBuffer());
+        backbuffer_srv_ = GetRenderGraph().BindPersistSRV(GetRenderContext().GetBackBuffer());
         skybox_ = GetCubeMapLoader().LoadCubeMap(FindAssets("san_giuseppe_bridge.penv"));
         {
             static constexpr Vec3DFP32 kCubeVertices[36] {
@@ -473,6 +497,10 @@ public:
             };
             desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
             desc.SampleDesc = { .Count = 1, .Quality = 0 };
+        });
+        auto blur_cs_buf = LoadShaderBytecode("blur_cs.cso");
+        blur_pso_ = GetComputePipelineManager().CreatePipeline<Blur::BlurPipelineBindings>("Blur", [&](D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
+            desc.CS = { .pShaderBytecode = blur_cs_buf.Data(), .BytecodeLength = blur_cs_buf.GetReadLimit() };
         });
 
         auto transparent_vs_buf = LoadShaderBytecode("transparent_vs.cso");
@@ -820,8 +848,6 @@ public:
         );
         auto hdr_rtv = rg.BindTransientRTV(hdr_rt);
         auto hdr_srv = rg.BindTransientSRV(hdr_rt);
-        tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(hdr_srv);
-
 
         rg.AddGraphicsPass(
             PBRDeferredLighting::LightingTargetDeps(
@@ -949,20 +975,48 @@ public:
             }
         );
 
+        auto blur_buffer = rg.AllocateTransientRemote("BlurBuffer",
+            ResourceDescHelper::Texture2D(GetBootParams().width, GetBootParams().height, DXGI_FORMAT_R16G16B16A16_UNORM, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        auto blur_buffer_uav = rg.BindTransientUAV(blur_buffer);
+        auto blur_buffer_srv = rg.BindTransientSRV(blur_buffer);
+        tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(blur_buffer_srv);
+        rg.AddComputePass([&](ComputePassRecorder& rec) {
+            Blur::BlurPipelineBindings bindings(
+                Blur::BlurResourceDeps(
+                    BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), std::vector { gbuffer_srv_depth, backbuffer_srv_ }, UniResourceStates::COMPUTE_SHADER_RESOURCE),
+                    BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), std::vector { blur_buffer_uav }, UniResourceStates::COMPUTE_UAV),
+                    Blur::BlurCB(Blur::BlurConsts {
+                        .depth_buffer_bindless_offset = GetBindlessHeap().GetDescriptorIndex(gbuffer_srv_depth),
+                        .back_buffer_bindless_offset = GetBindlessHeap().GetDescriptorIndex(hdr_srv),
+                        .blur_buffer_bindless_offset = GetBindlessHeap().GetDescriptorIndex(blur_buffer_uav),
+                        .pick_x = 960,
+                        .pick_y = 540
+                    }),
+                    Blur::BlurCameraCB(cam_cb.GetResource(), cam_cb.GetOffset())
+                )
+            );
+            constexpr uint32_t kGroupSize = 8;
+            auto dispatch_x = (GetBootParams().width + kGroupSize - 1) / (kGroupSize);
+            auto dispatch_y = (GetBootParams().height + kGroupSize - 1) / (kGroupSize);
+            rec.BindPSO(blur_pso_, bindings);
+            rec->Dispatch(dispatch_x, dispatch_y, 1);
+        });
+
         rg.AddGraphicsPass(
             ToneMapping::ToneMappingTargetDeps(
                 DepthStencilBinding<DXGI_FORMAT_UNKNOWN> {},
                 RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>(
                     &GetRTVHeap(), std::array { backbuffer_rtv_ }, UniLoadOp::DONT_CARE, UniStoreOp::STORE
                 )
-            ), [this, hdr_srv, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<ToneMapping::ToneMappingTargetDeps>& rec) {
+            ), [this, blur_buffer_srv, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<ToneMapping::ToneMappingTargetDeps>& rec) {
                 rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
                 rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(width), .bottom = static_cast<int32_t>(height) } });
                 rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
                 ToneMapping::ToneMappingPipelineBindings bindings(
                     ToneMapping::ToneMappingIADeps(),
                     ToneMapping::ToneMappingResourceDeps(
-                        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), std::vector { hdr_srv }),
+                        BindlessHeapBinding<D3D12_SHADER_VISIBILITY_ALL>(&GetBindlessHeap(), std::vector { blur_buffer_srv }),
                         Const32BitsBinding<ToneMapping::ToneMappingConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>(tone_mapping_consts_),
                         ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>(cam_cb.GetResource(), cam_cb.GetOffset())
                     )
@@ -1016,8 +1070,8 @@ public:
 int main() {
     microtrace::common_output_trait_with_console_and_file::configure(-1, _fileno(stdout));
     BootstrapParameters params {
-        .width = 2560,
-        .height = 1440,
+        .width = 1920,
+        .height = 1080,
         .buffers = 3,
         .fps_limit = 0,
         .allow_vsync = false,
@@ -1037,7 +1091,7 @@ int main() {
         .transient_resources_slots_hint = 512,
         .resident_resources_slots_hint = 2048,
         .main_tlsf_alloc_size = 1024ull * 1024 * 1024,
-        .dma_tlsf_alloc_size = 256ull * 1024 * 1024,
+        .dma_tlsf_alloc_size = 348ull * 1024 * 1024,
         .dma_upload_ringbuffer_size = 256ull * 1024 * 1024,
         .dma_download_ringbuffer_size = 256ull * 1024 * 1024,
         .persist_resource_size = 256ull * 1024 * 1024,

@@ -21,6 +21,8 @@ cbuffer CameraConstants : register(b1, space0) {
     float focal_length;
     float focus_distance;
     float sensor_height;
+    float nearz;
+    float farz;
 };
 
 SamplerState linear_clamp_sampler : register(s0, space0);

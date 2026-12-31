@@ -46,7 +46,8 @@ namespace Prism {
 
     class FreeCamera : public CineCamera {
         static constexpr float kMaxPitch = 1.55334303f; // ~89 deg
-
+        float far_z_ { 200.0f };
+        float near_z_ { 0.1f };
         uint32_t screen_width_;
         uint32_t screen_height_;
         XMFLOAT4 position_ { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -103,6 +104,8 @@ namespace Prism {
             float focal_length;
             float focus_distance;
             float sensor_height;
+            float nearz;
+            float farz;
         };
 
         CameraInfo BuildCameraInfo() const noexcept;

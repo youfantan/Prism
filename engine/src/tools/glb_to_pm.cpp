@@ -408,6 +408,8 @@ std::tuple<FixedByteBuffer, FixedByteBuffer, std::vector<PrismModelSerialize::Pr
                 primitive.indices_count = primitive.index.get().GetReadLimit() / sizeof(uint32_t);
                 append(primitive.index, index_buffers, index_offset, primitive.indices_offset);
                 primitive.desc.material_index = primitive.material;
+                primitive.desc.aabb_center = primitive.aabb_center;
+                primitive.desc.aabb_extents = primitive.aabb_extents;
             }
         }
         const uint64_t normal_base = position_offset;

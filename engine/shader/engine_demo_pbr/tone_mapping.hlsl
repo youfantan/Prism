@@ -26,6 +26,8 @@ cbuffer CameraConstants : register(b1, space0) {
     float focal_length;
     float focus_distance;
     float sensor_height;
+    float nearz;
+    float farz;
 };
 
 struct PSIn {

@@ -157,7 +157,7 @@ namespace Prism {
     }
 
     XMMATRIX FreeCamera::MakePerspectiveMatrix() const noexcept {
-        return XMMatrixPerspectiveFovRH(Fov(), aspect_, 0.1f, 200.0f);
+        return XMMatrixPerspectiveFovRH(Fov(), aspect_, near_z_, far_z_);
     }
 
     FreeCamera::CameraInfo FreeCamera::BuildCameraInfo() const noexcept {
@@ -183,7 +183,9 @@ namespace Prism {
             .aperture = aperture_,
             .focal_length = focal_length_,
             .focus_distance = focus_distance_,
-            .sensor_height = SensorHeight()
+            .sensor_height = SensorHeight(),
+            .nearz = near_z_,
+            .farz = far_z_
         };
         const XMMATRIX vp = MakeViewMatrix() * MakePerspectiveMatrix();
         XMStoreFloat4x4(&info.vp_matrix, vp);

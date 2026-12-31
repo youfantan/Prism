@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "context.h"
 #include "../io/gram_alloc.h"
 #include "sync.h"
 #include "../types.h"
@@ -160,10 +159,12 @@ namespace Prism
             uint32_t layers = 1,
             UniResourceStates initial_state = UniResourceStates::COMMON,
             std::optional<D3D12_CLEAR_VALUE> clear_value = std::nullopt);
+        PersistResourceHandle CreateHostedResource(const std::string& alias, UniResourceStates initial_states, const std::vector<ID3D12Resource*>& resources);
         void DestroyPersistResource(PersistResourceHandle h);
 
         friend class RenderGraph;
         friend class StreamingAssetsManager;
+        friend class RenderContext;
 
     public:
         PersistResourceManager(const CoreBootstrapParameters& params, TopGRAMAllocator& top_gram_allocator, FenceSet& fences, WorkerGroup& wg);

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "context.h"
 #include "../base.h"
 #include "framework.h"
 #include "resource.h"

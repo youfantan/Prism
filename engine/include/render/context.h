@@ -11,8 +11,6 @@
 
 namespace Prism
 {
-    constexpr static uint32_t kMaxLayers = 3;
-
     class FrameContext {
         DXDevice& device_;
         std::atomic<uint64_t> buffer_count_ {};
@@ -31,6 +29,7 @@ namespace Prism
     };
 
     class RenderContext {
+        PersistResourceManager& mgr_;
         FrameContext& frame_ctx_;
         ID3D12CommandQueue* queue_for_create_;
         DXGI_SWAP_CHAIN_DESC swapchain_desc_ {};
@@ -38,16 +37,18 @@ namespace Prism
         std::vector<ID3D12Resource*> buffers_;
         bool allow_vsync_ { false };
         bool is_exclusive_fullscreen_ { false };
+        PersistResourceHandle backbuffer_;
 
         void ReleaseBackBuffers();
     public:
-        RenderContext(FrameContext& frame_ctx, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn);
+        RenderContext(FrameContext& frame_ctx, PersistResourceManager& mgr, ID3D12CommandQueue* queue_for_create, bool allow_vsync, const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn);
         NO_COPY_MOVE(RenderContext);
 
-        const std::vector<ID3D12Resource*>& GetBackBuffers() const;
+        PersistResourceHandle GetBackBuffer() const;
         void RebuildSwapChain(const std::function<void(DXGI_SWAP_CHAIN_DESC&)>& desc_fill_fn);
         void SetFullscreenState(bool fullscreen);
         void Present();
+
         uint64_t GetBufferCount() const;
         uint64_t GetBufferIndex() const;
         uint64_t GetTotalFrames() const;
