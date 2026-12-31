@@ -52,10 +52,15 @@ cbuffer LightConstants : register(b2, space0) {
     float ambient_intensity;
     float3 sky_color;
     uint light_count;
+    uint irradiance_tex_offset;
+    uint prefiltered_tex_offset;
+    float prefiltered_max_mip;
+    float ibl_intensity;
 };
 
 StructuredBuffer<LightDesc> light_descs : register(t0, space0);
 SamplerComparisonState shadow_sampler : register(s0, space0);
+SamplerState ibl_sampler : register(s1, space0);
 
 struct PSIn {
     float4 pos : SV_Position;
@@ -97,6 +102,13 @@ float3 FresnelSchlick(float HdotV, float3 F0) {
     float x = saturate(1.0f - HdotV);
     float x2 = x * x;
     return F0 + (1.0f - F0) * (x2 * x2 * x);
+}
+
+float3 FresnelSchlickRoughness(float cos_theta, float3 F0, float roughness) {
+    float x = saturate(1.0f - cos_theta);
+    float x2 = x * x;
+    float3 max_f = max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), F0);
+    return F0 + (max_f - F0) * (x2 * x2 * x);
 }
 
 float3 EvaluateDirectBRDF(float3 N, float3 V, float3 L, float3 albedo, float roughness, float metallic, float3 F0) {
@@ -214,8 +226,29 @@ float4 PSMain(PSIn i) : SV_Target0 {
         }
     }
 
-    float3 ambient_diff = ambient_color * ambient_intensity * albedo * (1.0f - metallic) * ao;
-    float3 ambient_spec = ambient_color * ambient_intensity * F0 * (1.0f - roughness) * 0.25f * ao;
+    float NdotV = max(dot(N, V), 1e-4f);
+    float3 F_ibl = FresnelSchlickRoughness(NdotV, F0, roughness);
+
+    float3 ambient_diff;
+    if (irradiance_tex_offset != INVALID_OFFSET) {
+        TextureCube<float4> irradiance_map = ResourceDescriptorHeap[irradiance_tex_offset];
+        float3 k_d = (1.0f - F_ibl) * (1.0f - metallic);
+        float3 irradiance = irradiance_map.SampleLevel(ibl_sampler, N, 0.0f).rgb;
+        ambient_diff = k_d * albedo * irradiance * ibl_intensity * ao;
+    } else {
+        ambient_diff = ambient_color * ambient_intensity * albedo * (1.0f - metallic) * ao;
+    }
+
+    float3 ambient_spec;
+    if (prefiltered_tex_offset != INVALID_OFFSET) {
+        TextureCube<float4> prefiltered_map = ResourceDescriptorHeap[prefiltered_tex_offset];
+        float3 R = reflect(-V, N);
+        float3 prefiltered = prefiltered_map.SampleLevel(ibl_sampler, R, roughness * prefiltered_max_mip).rgb;
+        float spec_ao = saturate(pow(NdotV + ao, exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
+        ambient_spec = prefiltered * F_ibl * ibl_intensity * spec_ao;
+    } else {
+        ambient_spec = ambient_color * ambient_intensity * F0 * (1.0f - roughness) * 0.25f * ao;
+    }
     float3 luminance = Lo + ambient_diff + ambient_spec + emissive;
 
     return float4(luminance * exposure, 1.0f);

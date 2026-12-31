@@ -97,6 +97,10 @@ struct PBRDeferredLighting {
         float ambient_intensity;
         float sky_color[3];
         uint32_t light_count;
+        uint32_t irradiance_tex_offset;
+        uint32_t prefiltered_tex_offset;
+        float prefiltered_max_mip;
+        float ibl_intensity;
     };
 
     using GBufferOutputBinding = Const32BitsBinding<GBufferOutputConsts, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL>;
@@ -120,7 +124,8 @@ struct PBRDeferredLighting {
     >;
 
     using LightingStaticSamplerDeps = GraphicsPipelineStaticSamplerDependencies<
-        ShadowComparisonSampler<0>
+        ShadowComparisonSampler<0>,
+        LinearClampSampler<1, 0, D3D12_SHADER_VISIBILITY_PIXEL>
     >;
     using LightingPipelineBindings = GraphicsPipelineBindings<LightingTargetDeps, LightingIADeps, LightingResourceDeps, LightingStaticSamplerDeps>;
 };
@@ -260,7 +265,7 @@ public:
             auto upload_h = GetDMACopyEngine().UploadBuffer(std::move(vb_data), cubemap_vertex_buffer_);
             GetDMACopyEngine().Sync(upload_h);
         }
-        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroInterior.pm")));
+        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("showcase.pm")));
         showcase_tex_slots_.reserve(showcase_pm_->textures.size());
         for (const auto& tex : showcase_pm_->textures) showcase_tex_slots_.push_back(tex.bindless_slot);
 
@@ -603,12 +608,31 @@ public:
             }
         }
 
+        uint32_t irradiance_tex_offset = kInvalidU32;
+        if (skybox_.IsIrradianceResident()) {
+            const auto irr_slot = skybox_.GetIrradianceBindlessSlot();
+            gbuffer_srv_handles.push_back(irr_slot);
+            irradiance_tex_offset = GetBindlessHeap().GetDescriptorIndex(irr_slot);
+        }
+        uint32_t prefiltered_tex_offset = kInvalidU32;
+        float prefiltered_max_mip = 0.0f;
+        if (skybox_.IsPrefilteredResident()) {
+            const auto pref_slot = skybox_.GetPrefilteredBindlessSlot();
+            gbuffer_srv_handles.push_back(pref_slot);
+            prefiltered_tex_offset = GetBindlessHeap().GetDescriptorIndex(pref_slot);
+            prefiltered_max_mip = static_cast<float>(skybox_.prefiltered.desc.mip_levels - 1u);
+        }
+
         auto light_cb = rg.AllocateConstantBuffer<PBRDeferredLighting::LightConstants>();
         *light_cb = {
             .ambient_color = { 1.0f, 1.0f, 1.0f },
             .ambient_intensity = 50.0f,
             .sky_color = { 52.0f, 88.0f, 92.0f },
-            .light_count = light_count
+            .light_count = light_count,
+            .irradiance_tex_offset = irradiance_tex_offset,
+            .prefiltered_tex_offset = prefiltered_tex_offset,
+            .prefiltered_max_mip = prefiltered_max_mip,
+            .ibl_intensity = 100.0f
         };
 
         for (const auto& task : dir_shadow_tasks) {

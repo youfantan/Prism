@@ -4,7 +4,8 @@ static const float INV_2PI = 0.15915494309f;
 cbuffer CubeMapBakeConsts : register(b0, space0) {
     uint input_bindless_offset;
     uint output_bindless_offset;
-    uint cubemap_size;
+    uint mip_size;
+    float hdr_mip_level;
 };
 
 SamplerState equirect_sampler : register(s0, space0);
@@ -42,9 +43,9 @@ float SanitizeChannel(float v) {
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= cubemap_size || dtid.y >= cubemap_size || dtid.z >= 6u) return;
+    if (dtid.x >= mip_size || dtid.y >= mip_size || dtid.z >= 6u) return;
 
-    float2 uv_face = (float2(dtid.xy) + 0.5f) / float(cubemap_size);
+    float2 uv_face = (float2(dtid.xy) + 0.5f) / float(mip_size);
     float a = uv_face.x * 2.0f - 1.0f;
     float b = uv_face.y * 2.0f - 1.0f;
 
@@ -54,7 +55,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
     Texture2D<float4> hdr_tex = ResourceDescriptorHeap[input_bindless_offset];
     RWTexture2DArray<float4> cubemap_out = ResourceDescriptorHeap[output_bindless_offset];
 
-    float3 color = hdr_tex.SampleLevel(equirect_sampler, equirect_uv, 0.0f).rgb;
+    float3 color = hdr_tex.SampleLevel(equirect_sampler, equirect_uv, hdr_mip_level).rgb;
     color = float3(SanitizeChannel(color.x), SanitizeChannel(color.y), SanitizeChannel(color.z));
     cubemap_out[dtid] = float4(color, 1.0f);
 }

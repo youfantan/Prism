@@ -7,5 +7,7 @@ if not exist "%DXC%" (
 )
 set "DIR=%~dp0"
 "%DXC%" -T cs_6_6 -E CSMain -Fo "%DIR%equirect_to_cubemap_cs.cso" "%DIR%equirect_to_cubemap.hlsl" || exit /b 1
-echo Compiled env_bakery shaders successfully.
+"%DXC%" -T cs_6_6 -E CSMain -Fo "%DIR%irradiance_bake.cso" "%DIR%irradiance_bake.hlsl" || exit /b 1
+"%DXC%" -T cs_6_6 -E CSMain -Fo "%DIR%prefilter_env_cs.cso" "%DIR%prefilter_env.hlsl" || exit /b 1
+echo Compiled shaders successfully.
 if /i "%~1" neq "--nopause" pause

@@ -63,6 +63,14 @@ cbuffer CameraConstants : register(b1, space0) {
     uint screen_height;
     float aspect;
     float fov;
+    float ev100;
+    float exposure;
+    float shutter_time;
+    float iso;
+    float aperture;
+    float focal_length;
+    float focus_distance;
+    float sensor_height;
 };
 
 ByteAddressBuffer vertex_buffer : register(t0, space0);
