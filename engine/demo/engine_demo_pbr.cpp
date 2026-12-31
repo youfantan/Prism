@@ -270,7 +270,7 @@ public:
         camera_.SetLookAt(0.0f, 1.5f, 0.0f);
         camera_.Aperture() = 4.0f;
         camera_.ShutterTime() = 1.0f / 60.0f;
-        camera_.ISO() = 400.0f;
+        camera_.ISO() = 100.0f;
 
         tone_mapping_consts_ = {
             .hdr_tex_offset = kInvalidU32,
@@ -302,7 +302,7 @@ public:
             auto upload_h = GetDMACopyEngine().UploadBuffer(std::move(vb_data), cubemap_vertex_buffer_);
             GetDMACopyEngine().Sync(upload_h);
         }
-        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("showcase.pm")));
+        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroInterior_Wine.pm")));
         showcase_tex_slots_.reserve(showcase_pm_->textures.size());
         for (const auto& tex : showcase_pm_->textures) showcase_tex_slots_.push_back(tex.bindless_slot);
 
@@ -918,7 +918,8 @@ public:
                         ForwardTransparent::LightCBBinding(light_cb.GetResource(), light_cb.GetOffset())
                     )
                 );
-
+                std::vector<const PrismModel::DrawablePrimitive*> front_primitives;
+                std::vector<const PrismModel::DrawablePrimitive*> back_primitives;
                 const Vec3DFP32 cam_pos { cam_cb->camera_pos[0], cam_cb->camera_pos[1], cam_cb->camera_pos[2] };
                 for (const auto& inst : pm.instances) {
                     const auto& transparent_draws = pm.SortInstancePrimitivesByDistance<false>(inst.id, cam_pos, [&](const PrismModel::DrawablePrimitive& prim) {
@@ -926,16 +927,24 @@ public:
                     });
                     for (const uint32_t idx : transparent_draws) {
                         const auto& prim = inst.primitives[idx];
-                        DrawConsts dc { .primitive_id = prim.primitive_id, .bindless_slot_start = pm.bindless_slot_start };
                         if (pm.IsDoubleSided(prim)) {
-                            rec.BindPSO(transparent_back_pso_, bindings);
-                            rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
-                            rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
+                            back_primitives.push_back(&prim);
                         }
-                        rec.BindPSO(transparent_front_pso_, bindings);
-                        rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
-                        rec->DrawIndexed(prim.indices_count, 1, prim.indices_offset, 0, 0);
+                        front_primitives.push_back(&prim);
                     }
+                }
+                DrawConsts dc { .bindless_slot_start = pm.bindless_slot_start };
+                rec.BindPSO(transparent_front_pso_, bindings);
+                for (auto* p : front_primitives) {
+                    dc.primitive_id = p->primitive_id;
+                    rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
+                    rec->DrawIndexed(p->indices_count, 1, p->indices_offset, 0, 0);
+                }
+                rec.BindPSO(transparent_back_pso_, bindings);
+                for (auto* p : back_primitives) {
+                    dc.primitive_id = p->primitive_id;
+                    rec->BindPushConstants(ForwardTransparent::kDrawConstsRPI, dc);
+                    rec->DrawIndexed(p->indices_count, 1, p->indices_offset, 0, 0);
                 }
             }
         );
@@ -1007,8 +1016,8 @@ public:
 int main() {
     microtrace::common_output_trait_with_console_and_file::configure(-1, _fileno(stdout));
     BootstrapParameters params {
-        .width = 1920,
-        .height = 1080,
+        .width = 2560,
+        .height = 1440,
         .buffers = 3,
         .fps_limit = 0,
         .allow_vsync = false,
@@ -1027,13 +1036,13 @@ int main() {
         .persist_resources_slots_hint = 256,
         .transient_resources_slots_hint = 512,
         .resident_resources_slots_hint = 2048,
-        .main_tlsf_alloc_size = 512ull * 1024 * 1024,
+        .main_tlsf_alloc_size = 1024ull * 1024 * 1024,
         .dma_tlsf_alloc_size = 256ull * 1024 * 1024,
         .dma_upload_ringbuffer_size = 256ull * 1024 * 1024,
         .dma_download_ringbuffer_size = 256ull * 1024 * 1024,
         .persist_resource_size = 256ull * 1024 * 1024,
         .resident_resource_size = 1500ull * 1024 * 1024,
-        .transient_remote_size_per_frame = 128ull * 1024 * 1024,
+        .transient_remote_size_per_frame = 256ull * 1024 * 1024,
         .transient_upload_size_per_frame = 8ull * 1024 * 1024,
         .transient_readback_size_per_frame = 8ull * 1024 * 1024,
     };
