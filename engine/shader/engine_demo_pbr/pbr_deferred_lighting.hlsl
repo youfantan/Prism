@@ -1,8 +1,6 @@
-static const uint INVALID_OFFSET = 0xFFFFFFFFu;
+#include "../common_desc.hlsli"
+
 static const float PI = 3.14159265359f;
-static const uint LIGHT_TYPE_DIRECTIONAL = 0u;
-static const uint LIGHT_TYPE_POINT       = 1u;
-static const uint LIGHT_TYPE_SPOT        = 2u;
 
 cbuffer GBufferOutput : register(b0, space0) {
     uint albedo_ao_tex_offset;
@@ -11,43 +9,7 @@ cbuffer GBufferOutput : register(b0, space0) {
     uint depth_stencil_tex_offset;
 };
 
-cbuffer CameraConstants : register(b1, space0) {
-    float4x4 vp_matrix;
-    float4x4 inv_vp_matrix;
-    float4 camera_pos;
-    float4 lookat_pos;
-    uint screen_width;
-    uint screen_height;
-    float aspect;
-    float fov;
-    float ev100;
-    float exposure;
-    float shutter_time;
-    float iso;
-    float aperture;
-    float focal_length;
-    float focus_distance;
-    float sensor_height;
-    float nearz;
-    float farz;
-};
-
-struct LightDesc {
-    float3 color;
-    float intensity;
-    float3 direction;
-    uint bindless_shadow_map_index;
-    float3 position;
-    float range;
-    float4x4 shadow_vp;
-    float shadow_bias;
-    float shadow_normal_bias;
-    float shadow_texel_size;
-    float inner_cone_angle;
-    float outer_cone_angle;
-    uint type;
-    float2 _padding;
-};
+ConstantBuffer<FreeCameraConsts> camera_consts : register(b1, space0);
 
 cbuffer LightConstants : register(b2, space0) {
     float3 ambient_color;
@@ -60,7 +22,7 @@ cbuffer LightConstants : register(b2, space0) {
     float ibl_intensity;
 };
 
-StructuredBuffer<LightDesc> light_descs : register(t0, space0);
+StructuredBuffer<PMLightDesc> light_descs : register(t0, space0);
 SamplerComparisonState shadow_sampler : register(s0, space0);
 SamplerState ibl_sampler : register(s1, space0);
 
@@ -79,7 +41,7 @@ PSIn VSMain(uint vid : SV_VertexID) {
 
 float3 ReconstructWorldPos(float2 uv, float depth) {
     float2 ndc_xy = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-    float4 world_h = mul(inv_vp_matrix, float4(ndc_xy, depth, 1.0f));
+    float4 world_h = mul(camera_consts.inv_vp_matrix, float4(ndc_xy, depth, 1.0f));
     return world_h.xyz / world_h.w;
 }
 
@@ -133,7 +95,7 @@ float3 EvaluateDirectBRDF(float3 N, float3 V, float3 L, float3 albedo, float rou
     return (diffuse + specular) * NdotL;
 }
 
-float SampleDirectionalShadow(Texture2D<float> shadow_map, LightDesc light, float3 world_pos, float3 N, float3 L) {
+float SampleDirectionalShadow(Texture2D<float> shadow_map, PMLightDesc light, float3 world_pos, float3 N, float3 L) {
     float NdotL = saturate(dot(N, L));
     float normal_offset = light.shadow_normal_bias * (1.0f - NdotL * 0.5f);
     float3 biased_pos = world_pos + N * normal_offset;
@@ -169,7 +131,7 @@ float4 PSMain(PSIn i) : SV_Target0 {
     float depth = depth_tex.Load(pixel);
 
     if (depth >= 1.0f) {
-        return float4(sky_color * exposure, 1.0f);
+        return float4(sky_color * camera_consts.exposure, 1.0f);
     }
 
     float4 rt0 = rt0_tex.Load(pixel);
@@ -184,13 +146,13 @@ float4 PSMain(PSIn i) : SV_Target0 {
     float  metallic = saturate(rt2.a);
 
     float3 world_pos = ReconstructWorldPos(i.uv, depth);
-    float3 V = normalize(camera_pos.xyz - world_pos);
+    float3 V = normalize(camera_consts.camera_pos.xyz - world_pos);
     float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metallic);
 
     float3 Lo = float3(0.0f, 0.0f, 0.0f);
 
     for (uint idx = 0; idx < light_count; ++idx) {
-        LightDesc light = light_descs[idx];
+        PMLightDesc light = light_descs[idx];
         if (light.intensity <= 0.0f) continue;
 
         if (light.type == LIGHT_TYPE_DIRECTIONAL) {
@@ -253,5 +215,5 @@ float4 PSMain(PSIn i) : SV_Target0 {
     }
     float3 luminance = Lo + ambient_diff + ambient_spec + emissive;
 
-    return float4(luminance * exposure, 1.0f);
+    return float4(luminance * camera_consts.exposure, 1.0f);
 }

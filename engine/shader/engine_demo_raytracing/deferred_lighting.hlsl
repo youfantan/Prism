@@ -1,0 +1,159 @@
+#include "../common_desc.hlsli"
+
+static const float PI = 3.14159265359f;
+
+cbuffer GBufferOutput : register(b0, space0) {
+    uint albedo_ao_tex_offset;
+    uint normal_roughness_tex_offset;
+    uint emissive_metal_tex_offset;
+    uint depth_stencil_tex_offset;
+    uint rt_shadow_mask_tex_offset;
+};
+
+ConstantBuffer<FreeCameraConsts> camera_consts : register(b1, space0);
+
+cbuffer LightConstants : register(b2, space0) {
+    float3 ambient_color;
+    float ambient_intensity;
+    float3 sky_color;
+    uint light_count;
+};
+
+StructuredBuffer<PMLightDesc> light_descs : register(t0, space0);
+
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+PSIn VSMain(uint vid : SV_VertexID) {
+    PSIn o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    return o;
+}
+
+float3 ReconstructWorldPos(float2 uv, float depth) {
+    float2 ndc_xy = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float4 world_h = mul(camera_consts.inv_vp_matrix, float4(ndc_xy, depth, 1.0f));
+    return world_h.xyz / world_h.w;
+}
+
+float DistributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * denom * denom, 1e-12f);
+}
+
+float GeometrySchlickGGX(float NdotX, float roughness) {
+    float r = roughness + 1.0f;
+    float k = (r * r) / 8.0f;
+    return NdotX / (NdotX * (1.0f - k) + k);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float roughness) {
+    return GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
+}
+
+float3 FresnelSchlick(float HdotV, float3 F0) {
+    float x = saturate(1.0f - HdotV);
+    float x2 = x * x;
+    return F0 + (1.0f - F0) * (x2 * x2 * x);
+}
+
+float3 EvaluateDirectBRDF(float3 N, float3 V, float3 L, float3 albedo, float roughness, float metallic, float3 F0) {
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 0.0f) return float3(0.0f, 0.0f, 0.0f);
+
+    float NdotV = max(dot(N, V), 1e-4f);
+    float3 H = normalize(V + L);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = DistributionGGX(NdotH, roughness);
+    float G = GeometrySmith(NdotV, NdotL, roughness);
+    float3 F = FresnelSchlick(HdotV, F0);
+
+    float3 specular = (D * G * F) / max(4.0f * NdotV * NdotL, 1e-5f);
+    float3 k_d = (1.0f - F) * (1.0f - metallic);
+    float3 diffuse = k_d * albedo / PI;
+    return (diffuse + specular) * NdotL;
+}
+
+float4 PSMain(PSIn i) : SV_Target0 {
+    Texture2D<float4> rt0_tex = ResourceDescriptorHeap[albedo_ao_tex_offset];
+    Texture2D<float4> rt1_tex = ResourceDescriptorHeap[normal_roughness_tex_offset];
+    Texture2D<float4> rt2_tex = ResourceDescriptorHeap[emissive_metal_tex_offset];
+    Texture2D<float> depth_tex = ResourceDescriptorHeap[depth_stencil_tex_offset];
+
+    int3 pixel = int3(int2(i.pos.xy), 0);
+    float depth = depth_tex.Load(pixel);
+    if (depth >= 1.0f) {
+        return float4(sky_color * camera_consts.exposure, 1.0f);
+    }
+
+    float4 rt0 = rt0_tex.Load(pixel);
+    float4 rt1 = rt1_tex.Load(pixel);
+    float4 rt2 = rt2_tex.Load(pixel);
+
+    float3 albedo = rt0.rgb;
+    float ao = rt0.a;
+    float3 N = normalize(rt1.rgb);
+    float roughness = clamp(rt1.a, 0.04f, 1.0f);
+    float3 emissive = rt2.rgb;
+    float metallic = saturate(rt2.a);
+
+    uint shadow_mask = 0xFFFFFFFFu;
+    if (rt_shadow_mask_tex_offset != INVALID_OFFSET) {
+        Texture2D<uint> shadow_mask_tex = ResourceDescriptorHeap[rt_shadow_mask_tex_offset];
+        shadow_mask = shadow_mask_tex.Load(pixel);
+    }
+
+    float3 world_pos = ReconstructWorldPos(i.uv, depth);
+    float3 V = normalize(camera_consts.camera_pos.xyz - world_pos);
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metallic);
+
+    float3 Lo = float3(0.0f, 0.0f, 0.0f);
+    for (uint idx = 0; idx < light_count; ++idx) {
+        PMLightDesc light = light_descs[idx];
+        if (light.intensity <= 0.0f) continue;
+
+        float shadow = (idx < 32u) ? float((shadow_mask >> idx) & 1u) : 1.0f;
+        if (shadow <= 0.0f) continue;
+
+        if (light.type == LIGHT_TYPE_DIRECTIONAL) {
+            float3 L = normalize(-light.direction);
+            Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (light.color * light.intensity) * shadow;
+        } else {
+            float3 to_light = light.position - world_pos;
+            float dist_sq = dot(to_light, to_light);
+            float attenuation = 1.0f / max(dist_sq, 0.01f);
+            if (light.range > 0.0f) {
+                float range_sq = light.range * light.range;
+                if (dist_sq >= range_sq) continue;
+                float ratio2 = dist_sq / range_sq;
+                float window = saturate(1.0f - ratio2 * ratio2);
+                attenuation *= window * window;
+            }
+            float dist = sqrt(max(dist_sq, 1e-6f));
+            float3 L = to_light / dist;
+
+            if (light.type == LIGHT_TYPE_SPOT) {
+                float cos_theta = dot(-L, normalize(light.direction));
+                float cos_outer = cos(light.outer_cone_angle);
+                float cos_inner = cos(light.inner_cone_angle);
+                float spot_atten = saturate((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4f));
+                attenuation *= spot_atten * spot_atten;
+                if (attenuation <= 0.0f) continue;
+            }
+            Lo += EvaluateDirectBRDF(N, V, L, albedo, roughness, metallic, F0) * (light.color * light.intensity * attenuation) * shadow;
+        }
+    }
+
+    float3 ambient_diff = ambient_color * ambient_intensity * albedo * (1.0f - metallic) * ao;
+    float3 ambient_spec = ambient_color * ambient_intensity * F0 * (1.0f - roughness) * 0.25f * ao;
+    float3 luminance = Lo + ambient_diff + ambient_spec + emissive;
+    return float4(luminance * camera_consts.exposure, 1.0f);
+}

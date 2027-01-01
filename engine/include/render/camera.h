@@ -71,6 +71,22 @@ namespace Prism {
         FreeCamera(uint64_t screen_width, uint64_t screen_height) noexcept;
         FreeCamera(uint64_t screen_width, uint64_t screen_height, float fov) noexcept;
 
+        void SetFarZ(float far_z) {
+            far_z_ = far_z;
+        }
+
+        void SetNearZ(float near_z) {
+            far_z_ = near_z;
+        }
+
+        float GetFarZ() const {
+            return far_z_;
+        }
+
+        float GetNearZ() const {
+            return near_z_;
+        }
+
         void SetScreenSize(uint32_t width, uint32_t height) noexcept;
         void SetMoveSpeed(float speed) noexcept;
         void SetMouseSensitivity(float sens) noexcept;

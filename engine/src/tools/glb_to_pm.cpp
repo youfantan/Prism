@@ -396,6 +396,7 @@ std::tuple<FixedByteBuffer, FixedByteBuffer, std::vector<PrismModelSerialize::Pr
         for (uint64_t i = 0; i < context.meshes.size(); ++i) {
             for (uint64_t j = 0; j < context.meshes[i].primitives.size(); ++j) {
                 auto& primitive = context.meshes[i].primitives[j];
+                primitive.desc.vertices_count = primitive.position.get().GetReadLimit() / sizeof(Vec3DFP32);
                 append(primitive.position, position_buffers, position_offset, primitive.desc.pos_offset);
                 append(primitive.normal, normal_buffers, normal_offset, primitive.desc.normal_offset);
                 append(primitive.tangent, tangent_buffers, tangent_offset, primitive.desc.tangent_offset);
@@ -406,10 +407,9 @@ std::tuple<FixedByteBuffer, FixedByteBuffer, std::vector<PrismModelSerialize::Pr
                 append(primitive.uv2, uv2_buffers, uv2_offset, primitive.desc.uv2_offset);
                 append(primitive.uv3, uv3_buffers, uv3_offset, primitive.desc.uv3_offset);
                 primitive.indices_count = primitive.index.get().GetReadLimit() / sizeof(uint32_t);
+                primitive.desc.indices_count = primitive.indices_count;
                 append(primitive.index, index_buffers, index_offset, primitive.indices_offset);
                 primitive.desc.material_index = primitive.material;
-                primitive.desc.aabb_center = primitive.aabb_center;
-                primitive.desc.aabb_extents = primitive.aabb_extents;
             }
         }
         const uint64_t normal_base = position_offset;

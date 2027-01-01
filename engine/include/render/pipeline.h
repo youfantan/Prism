@@ -115,6 +115,54 @@ namespace Prism {
     };
 
     template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
+    struct AccelerationStructureBinding {
+        constexpr static uint32_t BaseReg = BaseShaderReg;
+        constexpr static uint32_t RegSpace = ShaderRegSpace;
+        constexpr static D3D12_SHADER_VISIBILITY Visibility = ShaderVisibility;
+        constexpr static bool OccupiesRootParam = true;
+        constexpr static bool BindBeforeRootSignature = false;
+        constexpr static D3D12_ROOT_SIGNATURE_FLAGS RootSignatureFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        constexpr static UniResourceStates DefaultStates() {
+            return UniResourceStates::ACCELERATION_STRUCTURE_READ;
+        }
+
+        struct RuntimeBinding {
+            VirtualResourceHandle res_handle;
+            uint64_t offset { 0 };
+            UniResourceStates required_states { UniResourceStates::UNDEFINED };
+        } binding;
+
+        AccelerationStructureBinding(VirtualResourceHandle handle, uint64_t offset = 0, UniResourceStates required_states = UniResourceStates::UNDEFINED)
+            : binding { handle, offset, required_states } {}
+        AccelerationStructureBinding(const AccelerationStructureBinding&) = delete;
+        AccelerationStructureBinding(AccelerationStructureBinding&& other) noexcept : binding(std::move(other.binding)) {
+            other.binding.res_handle = nullptr;
+        }
+        NO_COPY_MOVE_ASSIGNOP(AccelerationStructureBinding);
+
+        static void BindRootParams(std::vector<D3D12_ROOT_PARAMETER>& rp) {
+            rp.push_back({
+                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
+                .Descriptor = {
+                    .ShaderRegister = BaseShaderReg,
+                    .RegisterSpace = ShaderRegSpace
+                },
+                .ShaderVisibility = ShaderVisibility
+            });
+        }
+
+        static void BindGraphicsCommands(UniGraphicsCommandList& cmdlist, uint32_t rpi, const AccelerationStructureBinding& real) {
+            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle,
+                DefaultStates());
+        }
+
+        static void BindComputeCommands(UniComputeCommandList& cmdlist, uint32_t rpi, const AccelerationStructureBinding& real) {
+            cmdlist.BindReadOnlySSBO(rpi, real.binding.res_handle,
+                DefaultStates());
+        }
+    };
+
+    template<uint32_t BaseShaderReg, uint32_t ShaderRegSpace, D3D12_SHADER_VISIBILITY ShaderVisibility>
     struct ReadWriteSSBOBinding {
         constexpr static uint32_t BaseReg = BaseShaderReg;
         constexpr static uint32_t RegSpace = ShaderRegSpace;

@@ -36,6 +36,7 @@ namespace Prism {
         DEPTH_READ = 1u << 8,
         COPY_SOURCE = 1u << 9,
         RESOLVE_SOURCE = 1u << 10,
+        ACCELERATION_STRUCTURE_READ = 1u << 11,
         /* WriteOnly States */
         RENDER_TARGET = 1u << 16,
         DEPTH_WRITE = 1u << 17,
@@ -44,6 +45,7 @@ namespace Prism {
         COPY_DESTINATION = 1u << 20,
         RESOLVE_DESTINATION = 1u << 21,
         PRESENT = 1u << 22,
+        ACCELERATION_STRUCTURE_WRITE = 1u << 23,
     };
 
     struct UniResourceTransitionBarrier {
@@ -101,6 +103,8 @@ namespace Prism {
     struct UniVertexBufferBinding;
     struct UniBufferCopyRegion;
     struct UniTextureCopyRegion;
+    struct UniBLASBuildDesc;
+    struct UniTLASBuildDesc;
 
     struct UniCommandList;
     struct UniGraphicsCommandList;

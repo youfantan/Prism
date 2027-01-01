@@ -28,6 +28,8 @@ namespace Prism {
         void CopyTexture(const UniTextureCopyRegion& region);
         void CrossPassResourceBarrier(VirtualResourceHandle res, UniResourceStates states);
         void Dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1);
+        void BuildBLAS(const UniBLASBuildDesc& desc);
+        void BuildTLAS(const UniTLASBuildDesc& desc);
         void Close();
     private:
         bool in_compute_pass_ { false };

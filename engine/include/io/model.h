@@ -30,7 +30,8 @@ namespace Prism {
         uint32_t color1_offset { kInvalidU32 };
         uint32_t uv2_offset { kInvalidU32 };
         uint32_t uv3_offset { kInvalidU32 };
-        float _padding[2];
+        uint32_t vertices_count { 0 };
+        uint32_t indices_count { 0 };
     };
 
     struct MaterialDesc {
@@ -195,6 +196,9 @@ namespace Prism {
     };
 
     struct PrismModel {
+        static constexpr D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS kBLASBuildFlags =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+
         struct DrawablePrimitive {
             PrimitiveDesc primitive_desc {};
             uint32_t indices_offset {};
@@ -210,6 +214,10 @@ namespace Prism {
             std::vector<DrawablePrimitive> primitives;
             std::vector<uint32_t> cached_sort;
             std::vector<std::pair<uint32_t, float>> sort_scratch;
+            PersistResourceHandle blas_buffer {};
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blas_prebuild {};
+            std::vector<uint32_t> blas_primitive_indices;
+            bool blas_built { false };
         };
 
         struct StreamedBuffer {
@@ -265,6 +273,58 @@ namespace Prism {
             if (index_buffer.stream_handle != kInvalidStreamingChunk) mgr.Acquire(index_buffer.stream_handle);
         }
 
+        void PinGeometry(StreamingAssetsManager& mgr) const {
+            if (vertex_buffer.stream_handle != kInvalidStreamingChunk) mgr.Pin(vertex_buffer.stream_handle);
+            if (index_buffer.stream_handle != kInvalidStreamingChunk) mgr.Pin(index_buffer.stream_handle);
+        }
+
+        bool IsBLASBuilt() const noexcept {
+            return std::ranges::all_of(instances, [](const DrawableInstance& inst) {
+                return inst.blas_buffer == nullptr || inst.blas_built;
+            });
+        }
+
+        static XMFLOAT3X4 ToRTTransform3x4(const Mat4DFP32& mat) noexcept {
+            return {
+                mat.x0, mat.y0, mat.z0, mat.w0,
+                mat.x1, mat.y1, mat.z1, mat.w1,
+                mat.x2, mat.y2, mat.z2, mat.w2
+            };
+        }
+
+        std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> BuildInstanceBLASGeometryDescs(
+            const DrawableInstance& inst, StructuredUploadArrayView<XMFLOAT3X4>& transforms_upload) const {
+            RUNTIME_ASSERT(vertex_buffer.resource != nullptr && vertex_buffer.resource->Instanced());
+            RUNTIME_ASSERT(index_buffer.resource != nullptr && index_buffer.resource->Instanced());
+            RUNTIME_ASSERT(transforms_upload.Count() >= inst.blas_primitive_indices.size());
+            const auto vb_base = vertex_buffer.resource->GetResourcePtr(0)->GetGPUVirtualAddress();
+            const auto ib_base = index_buffer.resource->GetResourcePtr(0)->GetGPUVirtualAddress();
+            const auto tf_base = transforms_upload.GetResource()->GetResourcePtr(0)->GetGPUVirtualAddress() + transforms_upload.GetOffset();
+            std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> descs;
+            descs.reserve(inst.blas_primitive_indices.size());
+            for (uint32_t i = 0; i < static_cast<uint32_t>(inst.blas_primitive_indices.size()); ++i) {
+                const auto& p = inst.primitives[inst.blas_primitive_indices[i]];
+                transforms_upload[i] = ToRTTransform3x4(p.transform);
+                descs.push_back(D3D12_RAYTRACING_GEOMETRY_DESC {
+                    .Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    .Flags = GetAlphaMode(p) == AlphaMode::A_OPAQUE ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                    .Triangles = {
+                        .Transform3x4 = tf_base + sizeof(XMFLOAT3X4) * i,
+                        .IndexFormat = DXGI_FORMAT_R32_UINT,
+                        .VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT,
+                        .IndexCount = p.indices_count,
+                        .VertexCount = p.primitive_desc.vertices_count,
+                        .IndexBuffer = ib_base + static_cast<uint64_t>(p.indices_offset) * sizeof(uint32_t),
+                        .VertexBuffer = {
+                            .StartAddress = vb_base + p.primitive_desc.pos_offset,
+                            .StrideInBytes = sizeof(Vec3DFP32)
+                        }
+                    }
+                });
+            }
+            return descs;
+        }
+
         void AcquireTexture(StreamingAssetsManager& mgr, size_t idx) const {
             RUNTIME_ASSERT(idx < textures.size());
             if (textures[idx].stream_handle != kInvalidStreamingChunk) mgr.Acquire(textures[idx].stream_handle);
@@ -296,25 +356,25 @@ namespace Prism {
         const std::vector<uint32_t>& SortInstancePrimitivesByDistance(uint64_t instance_id, const Vec3DFP32& base, Pred&& pred = {}, const Mat4DFP32* world_transform = nullptr) {
             const XMVECTOR base_v = XMVectorSet(base.x, base.y, base.z, 0.0f);
             const XMMATRIX world_m = world_transform ? XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(world_transform)) : XMMatrixIdentity();
-            for (auto& [id, primitives, cached_sort, sort_scratch] : instances) {
-                if (id != instance_id) continue;
-                sort_scratch.clear();
-                for (uint32_t i = 0; i < static_cast<uint32_t>(primitives.size()); ++i) {
-                    const auto& prim = primitives[i];
+            for (auto& inst : instances) {
+                if (inst.id != instance_id) continue;
+                inst.sort_scratch.clear();
+                for (uint32_t i = 0; i < static_cast<uint32_t>(inst.primitives.size()); ++i) {
+                    const auto& prim = inst.primitives[i];
                     if (!pred(prim)) continue;
                     const XMMATRIX base_m = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(&prim.transform));
                     const XMVECTOR local_c = XMVectorSet(prim.aabb_center.x, prim.aabb_center.y, prim.aabb_center.z, 1.0f);
                     const XMVECTOR world_c = XMVector3TransformCoord(local_c, world_transform ? (base_m * world_m) : base_m);
                     const float dist_sq = XMVectorGetX(XMVector3LengthSq(XMVectorSubtract(world_c, base_v)));
-                    sort_scratch.emplace_back(i, dist_sq);
+                    inst.sort_scratch.emplace_back(i, dist_sq);
                 }
-                std::ranges::sort(sort_scratch, [](const auto& a, const auto& b) {
+                std::ranges::sort(inst.sort_scratch, [](const auto& a, const auto& b) {
                     return AscendingOrder ? a.second < b.second : a.second > b.second;
                 });
-                cached_sort.clear();
-                cached_sort.reserve(sort_scratch.size());
-                for (const auto& [idx, _] : sort_scratch) cached_sort.push_back(idx);
-                return cached_sort;
+                inst.cached_sort.clear();
+                inst.cached_sort.reserve(inst.sort_scratch.size());
+                for (const auto& [idx, _] : inst.sort_scratch) inst.cached_sort.push_back(idx);
+                return inst.cached_sort;
             }
             LFATAL("Cannot execute SortInstancePrimitivesByDistance: instance (uid '{}') not exists", instance_id);
             return instances[0].cached_sort;
@@ -451,6 +511,52 @@ namespace Prism {
             model.vertex_buffer = register_file_buffer("VertexBuffer", model_desc.vertex_buffer_offset, model_desc.vertex_buffer_length);
             model.index_buffer = register_file_buffer("IndexBuffer", model_desc.index_buffer_offset, model_desc.index_buffer_length);
 
+            auto& device = graph_.GetContext().GetDevice();
+            for (const auto [inst_idx, inst] : JointForEach(model.instances)) {
+                std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geo_descs;
+                inst.blas_primitive_indices.reserve(inst.primitives.size());
+                geo_descs.reserve(inst.primitives.size());
+                for (const auto [i, p] : JointForEach(inst.primitives)) {
+                    if (model.IsTransparent(p)) continue;
+                    RUNTIME_ASSERT(p.primitive_desc.vertices_count > 0);
+                    inst.blas_primitive_indices.push_back(static_cast<uint32_t>(i));
+                    geo_descs.push_back(D3D12_RAYTRACING_GEOMETRY_DESC {
+                        .Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                        .Flags = model.GetAlphaMode(p) == AlphaMode::A_OPAQUE ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                        .Triangles = {
+                            .Transform3x4 = 0,
+                            .IndexFormat = DXGI_FORMAT_R32_UINT,
+                            .VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT,
+                            .IndexCount = p.indices_count,
+                            .VertexCount = p.primitive_desc.vertices_count,
+                            .IndexBuffer = 0,
+                            .VertexBuffer = {
+                                .StartAddress = 0,
+                                .StrideInBytes = sizeof(Vec3DFP32)
+                            }
+                        }
+                    });
+                }
+                if (geo_descs.empty()) {
+                    inst.blas_built = true;
+                    continue;
+                }
+                const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs {
+                    .Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                    .Flags = PrismModel::kBLASBuildFlags,
+                    .NumDescs = static_cast<uint32_t>(geo_descs.size()),
+                    .DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY,
+                    .pGeometryDescs = geo_descs.data()
+                };
+                device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &inst.blas_prebuild);
+                if (inst.blas_prebuild.ResultDataMaxSizeInBytes > 0) {
+                    inst.blas_buffer = graph_.CreatePersistResource(
+                        std::format("{}/BLAS#{}", model.name, inst_idx),
+                        ResourceDescHelper::Buffer(inst.blas_prebuild.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                        1, UniResourceStates::ACCELERATION_STRUCTURE_READ
+                    );
+                }
+            }
             model.textures.reserve(image_descs.size());
             auto fallback = streaming_mgr_.GetFallbackTexture();
             for (size_t i = 0; i < image_descs.size(); ++i) {

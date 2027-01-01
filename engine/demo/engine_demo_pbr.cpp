@@ -3,6 +3,16 @@
 
 using namespace Prism;
 
+std::string FindAssets(std::string_view file_name) {
+    if (std::string path = std::format("./{}", file_name); std::ifstream(path, std::ios::in).good()) return path;
+    if (std::string path = std::format("../assets/{}", file_name); std::ifstream(path, std::ios::in).good()) return path;
+    LFATAL("Cannot found assets {}", file_name);
+    return {};
+}
+
+constexpr static std::string_view kEnvPath = "san_giuseppe_bridge.penv";
+constexpr static std::string_view kModelPath = "EmeraldSquare_Day.pm";
+
 struct GBuffer {
     using DrawConstsBinding = Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_ALL>;
     using CameraCBBinding = ConstantBufferBinding<1, 0, D3D12_SHADER_VISIBILITY_ALL>;
@@ -41,8 +51,6 @@ struct GBuffer {
 struct ShadowMap {
     static constexpr uint32_t kResolution = 2048;
     static constexpr float kOrthoSize = 40.0f;
-    static constexpr float kNearZ = 0.1f;
-    static constexpr float kFarZ = 100.0f;
 
     using DrawConstsBinding = Const32BitsBinding<DrawConsts, 0, 0, D3D12_SHADER_VISIBILITY_VERTEX>;
     using ShadowConstsBinding = Const32BitsBinding<uint32_t, 1, 0, D3D12_SHADER_VISIBILITY_VERTEX>;
@@ -69,15 +77,15 @@ struct ShadowMap {
     using ShadowPipelineBindings = GraphicsPipelineBindings<ShadowTargetDeps, ShadowIADeps, ShadowResourceDeps, ShadowStaticSamplerDeps>;
     static constexpr uint32_t kDrawConstsRPI = ShadowResourceDeps::RootParamIndex<DrawConstsBinding>();
 
-    static Mat4DFP32 BuildLightVP(const Vec3DFP32& light_dir, const float center[3]) {
+    static Mat4DFP32 BuildLightVP(FreeCamera& camera, const Vec3DFP32& light_dir, const float center[3]) {
         const XMVECTOR dir = XMVector3Normalize(XMVectorSet(light_dir.x, light_dir.y, light_dir.z, 0.0f));
         const XMVECTOR focus = XMVectorSet(center[0], center[1], center[2], 1.0f);
-        const XMVECTOR eye = XMVectorSubtract(focus, XMVectorScale(dir, kFarZ * 0.5f));
+        const XMVECTOR eye = XMVectorSubtract(focus, XMVectorScale(dir, camera.GetFarZ() * 0.5f));
         const XMVECTOR up = std::abs(XMVectorGetY(dir)) > 0.99f
             ? XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f)
             : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
         const XMMATRIX view = XMMatrixLookAtRH(eye, focus, up);
-        const XMMATRIX proj = XMMatrixOrthographicRH(kOrthoSize, kOrthoSize, kNearZ, kFarZ);
+        const XMMATRIX proj = XMMatrixOrthographicRH(kOrthoSize, kOrthoSize, camera.GetNearZ(), camera.GetFarZ());
         Mat4DFP32 out {};
         XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(&out), view * proj);
         return out;
@@ -278,13 +286,6 @@ class Demo : public PrismRenderEngine {
         return FixedByteBuffer(GetBufferAllocator(), 0);
     }
 
-    std::string FindAssets(const std::string& file_name) {
-        if (std::string path = std::format("./{}", file_name); std::ifstream(path, std::ios::in).good()) return path;
-        if (std::string path = std::format("../assets/{}", file_name); std::ifstream(path, std::ios::in).good()) return path;
-        LFATAL("Cannot found assets {}", file_name);
-        return {};
-    }
-
 public:
     explicit Demo(const BootstrapParameters& params)
         : PrismRenderEngine(params),
@@ -292,8 +293,9 @@ public:
         camera_.SetPosition(0.0f, 2.5f, 8.0f);
         camera_.SetLookAt(0.0f, 1.5f, 0.0f);
         camera_.Aperture() = 4.0f;
-        camera_.ShutterTime() = 1.0f / 60.0f;
+        camera_.ShutterTime() = 1.0f / 400.0f;
         camera_.ISO() = 100.0f;
+        camera_.SetFarZ(1000.0f);
 
         tone_mapping_consts_ = {
             .hdr_tex_offset = kInvalidU32,
@@ -304,7 +306,7 @@ public:
 
         backbuffer_rtv_ = GetRenderGraph().BindPersistRTV(GetRenderContext().GetBackBuffer());
         backbuffer_srv_ = GetRenderGraph().BindPersistSRV(GetRenderContext().GetBackBuffer());
-        skybox_ = GetCubeMapLoader().LoadCubeMap(FindAssets("san_giuseppe_bridge.penv"));
+        skybox_ = GetCubeMapLoader().LoadCubeMap(FindAssets(kEnvPath));
         {
             static constexpr Vec3DFP32 kCubeVertices[36] {
                 {  1.0f, -1.0f, -1.0f }, {  1.0f, -1.0f,  1.0f }, {  1.0f,  1.0f,  1.0f },
@@ -326,7 +328,7 @@ public:
             auto upload_h = GetDMACopyEngine().UploadBuffer(std::move(vb_data), cubemap_vertex_buffer_);
             GetDMACopyEngine().Sync(upload_h);
         }
-        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets("BistroInterior_Wine.pm")));
+        showcase_pm_.emplace(GetPrismModelLoader().LoadModel(FindAssets(kModelPath)));
         showcase_tex_slots_.reserve(showcase_pm_->textures.size());
         for (const auto& tex : showcase_pm_->textures) showcase_tex_slots_.push_back(tex.bindless_slot);
 
@@ -716,7 +718,7 @@ public:
                     dir_shadow_tasks.push_back({ .light_index = static_cast<uint32_t>(i), .dsv = shadow_map_dsv });
 
                     light_descs[i].bindless_shadow_map_index = GetBindlessHeap().GetDescriptorIndex(shadow_map_srv);
-                    light_descs[i].shadow_vp = ShadowMap::BuildLightVP(light_descs[i].direction, kSceneCenter);
+                    light_descs[i].shadow_vp = ShadowMap::BuildLightVP(camera_, light_descs[i].direction, kSceneCenter);
                     light_descs[i].shadow_bias = 0.0005f;
                     light_descs[i].shadow_normal_bias = 0.04f;
                     light_descs[i].shadow_texel_size = 1.0f / static_cast<float>(ShadowMap::kResolution);
@@ -980,7 +982,7 @@ public:
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         auto blur_buffer_uav = rg.BindTransientUAV(blur_buffer);
         auto blur_buffer_srv = rg.BindTransientSRV(blur_buffer);
-        tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(blur_buffer_srv);
+        tone_mapping_consts_.hdr_tex_offset = GetBindlessHeap().GetDescriptorIndex(hdr_srv);
         rg.AddComputePass([&](ComputePassRecorder& rec) {
             Blur::BlurPipelineBindings bindings(
                 Blur::BlurResourceDeps(
@@ -1009,7 +1011,7 @@ public:
                 RenderTargetBinding<DXGI_FORMAT_R8G8B8A8_UNORM>(
                     &GetRTVHeap(), std::array { backbuffer_rtv_ }, UniLoadOp::DONT_CARE, UniStoreOp::STORE
                 )
-            ), [this, blur_buffer_srv, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<ToneMapping::ToneMappingTargetDeps>& rec) {
+            ), [this, blur_buffer_srv, hdr_srv, cam_cb, width = params.width, height = params.height](GraphicsPassRecorder<ToneMapping::ToneMappingTargetDeps>& rec) {
                 rec->SetViewPorts({ UniViewport { .x = 0.0f, .y = 0.0f, .width = static_cast<float>(width), .height = static_cast<float>(height) } });
                 rec->SetScissorRects({ UniRect { .left = 0, .top = 0, .right = static_cast<int32_t>(width), .bottom = static_cast<int32_t>(height) } });
                 rec->SetPrimitiveTopology(UniPrimitiveTopology::TRIANGLE_LIST);
@@ -1094,8 +1096,8 @@ int main() {
         .dma_tlsf_alloc_size = 348ull * 1024 * 1024,
         .dma_upload_ringbuffer_size = 256ull * 1024 * 1024,
         .dma_download_ringbuffer_size = 256ull * 1024 * 1024,
-        .persist_resource_size = 256ull * 1024 * 1024,
-        .resident_resource_size = 1500ull * 1024 * 1024,
+        .persist_resource_size = 1024ull * 1024 * 1024,
+        .resident_resource_size = 2048ull * 1024 * 1024,
         .transient_remote_size_per_frame = 256ull * 1024 * 1024,
         .transient_upload_size_per_frame = 8ull * 1024 * 1024,
         .transient_readback_size_per_frame = 8ull * 1024 * 1024,

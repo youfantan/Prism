@@ -28,7 +28,7 @@ namespace Prism {
             }
         }
 
-        void Translate(ID3D12GraphicsCommandList* list) {
+        void Translate(ID3D12GraphicsCommandList4* list) {
             stream_.ReadPosition() = 0;
             cmd_idx_ = 0;
             bound_srv_heap_ = nullptr;
@@ -116,6 +116,26 @@ namespace Prism {
                         auto* src_res = ResolveResource(cmd.region.src, "CopyTexture");
                         auto* dst_res = ResolveResource(cmd.region.dst, "CopyTexture");
                         TranslateCopyTextureD3D12(list, list_.rctx_.GetDevice(), cmd.region, src_res, dst_res);
+                        break;
+                    }
+                    case UniComputeCommandPrefix_BuildBLAS: {
+                        const auto cmd = TryFetchCmd<UniComputeCommandBuildBLAS>(prefix);
+                        std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geo_descs(cmd.geometry_desc_count);
+                        TryFetchArray(geo_descs.data(), cmd.geometry_desc_count, prefix);
+                        auto* dest = ResolveResource(cmd.dest_blas, "BuildBLAS");
+                        auto* scratch = ResolveResource(cmd.scratch, "BuildBLAS");
+                        auto* src = cmd.source_blas ? ResolveResource(cmd.source_blas, "BuildBLAS") : nullptr;
+                        TranslateBuildBLASD3D12(list, dest, scratch, src, cmd.flags, geo_descs.data(), cmd.geometry_desc_count);
+                        break;
+                    }
+                    case UniComputeCommandPrefix_BuildTLAS: {
+                        const auto cmd = TryFetchCmd<UniComputeCommandBuildTLAS>(prefix);
+                        auto* dest = ResolveResource(cmd.dest_tlas, "BuildTLAS");
+                        auto* scratch = ResolveResource(cmd.scratch, "BuildTLAS");
+                        auto* src = cmd.source_tlas ? ResolveResource(cmd.source_tlas, "BuildTLAS") : nullptr;
+                        auto* inst = cmd.instance_count > 0 ? ResolveResource(cmd.instance_descs, "BuildTLAS") : nullptr;
+                        const uint64_t inst_off = cmd.instance_descs ? (GetResourceSubOffset(cmd.instance_descs) + cmd.instance_descs_offset) : 0;
+                        TranslateBuildTLASD3D12(list, dest, scratch, src, inst, inst_off, cmd.instance_count, cmd.flags);
                         break;
                     }
                     default: {

@@ -254,8 +254,7 @@ namespace Prism
     class DXDevice {
         ComPtr<IDXGIFactory7> factory_;
         ComPtr<IDXGIAdapter> adapter_;
-        ComPtr<ID3D12Device> device_;
-
+        ComPtr<ID3D12Device7> device_;
     public:
         DXDevice() {
             DXASSERT(CreateDXGIFactory1(IID_PPV_ARGS(&factory_)));
@@ -275,18 +274,21 @@ namespace Prism
             info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, true);
             info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, true);
 #endif
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5;
+            DXASSERT(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)));
+            RUNTIME_ASSERT(opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1);
         }
-        DXDevice(ComPtr<ID3D12Device>&& dev) : device_(std::move(dev)) {}
+        DXDevice(ComPtr<ID3D12Device7>&& dev) : device_(std::move(dev)) {}
         DXDevice(const DXDevice&) = delete;
         DXDevice(DXDevice&& other) noexcept : device_(std::move(other.device_)) {}
         DXDevice& operator=(const DXDevice&) = delete;
         DXDevice& operator=(DXDevice&&) = delete;
 
-        operator ID3D12Device*() const {
+        operator ID3D12Device7*() const {
             return device_.Get();
         }
 
-        ID3D12Device* operator->() const {
+        ID3D12Device7* operator->() const {
             return device_.Get();
         }
 

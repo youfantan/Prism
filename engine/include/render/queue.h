@@ -132,7 +132,7 @@ namespace Prism
         DXDevice& device_;
         FenceSet& fences_;
         ComPtr<ID3D12CommandQueue> queue_;
-        InflightListQueue<ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_DIRECT, false> inflight_list_queue_;
+        InflightListQueue<ID3D12GraphicsCommandList4, D3D12_COMMAND_LIST_TYPE_DIRECT, false> inflight_list_queue_;
     public:
         using Handle = uint64_t;
         using TranspilerVariant = std::variant<UniGraphicsCommandTranspilerD3D12, UniComputeCommandTranspilerD3D12>;
@@ -199,7 +199,7 @@ namespace Prism
         DXDevice& device_;
         FenceSet& fences_;
         ComPtr<ID3D12CommandQueue> queue_;
-        InflightListQueue<ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_COMPUTE, false> inflight_list_queue_;
+        InflightListQueue<ID3D12GraphicsCommandList4, D3D12_COMMAND_LIST_TYPE_COMPUTE, false> inflight_list_queue_;
     public:
         using Handle = uint64_t;
 

@@ -39,6 +39,8 @@ namespace Prism {
 
         void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource = 0, uint32_t dst_subresource = 0, uint64_t buffer_offset = 0);
         void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void BuildBLAS(const UniBLASBuildDesc& desc) { cmd_.BuildBLAS(desc); }
+        void BuildTLAS(const UniTLASBuildDesc& desc) { cmd_.BuildTLAS(desc); }
         void CrossPassTransition(VirtualResourceHandle res, UniResourceStates states) {
             cross_pass_barriers_.emplace_back(res, states);
         }
@@ -63,6 +65,8 @@ namespace Prism {
         }
         void CopyTexture(VirtualResourceHandle src, VirtualResourceHandle dst, uint32_t src_subresource = 0, uint32_t dst_subresource = 0, uint64_t buffer_offset = 0);
         void CopyBuffer(VirtualResourceHandle src, VirtualResourceHandle dst);
+        void BuildBLAS(const UniBLASBuildDesc& desc) { cmd_.BuildBLAS(desc); }
+        void BuildTLAS(const UniTLASBuildDesc& desc) { cmd_.BuildTLAS(desc); }
         void CrossPassTransition(VirtualResourceHandle res, UniResourceStates states) {
             cross_pass_barriers_.emplace_back(res, states);
         }
@@ -450,6 +454,10 @@ namespace Prism {
             fr.compiled_passes_.clear();
             fr.present_cmd_.reset();
             fr.completed_ = true;
+        }
+
+        FrameContext& GetContext() {
+            return frame_ctx_;
         }
 
         ~RenderGraph() {

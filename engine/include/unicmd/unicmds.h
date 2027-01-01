@@ -49,6 +49,9 @@ namespace Prism {
     DECL_UNIGRAPCMD_PREFIX(CopyTexture, 0x301);
     DECL_UNIGRAPCMD_PREFIX(ResolveTexture, 0x302);
 
+    DECL_UNIGRAPCMD_PREFIX(BuildBLAS, 0x400);
+    DECL_UNIGRAPCMD_PREFIX(BuildTLAS, 0x401);
+
 
     DECL_UNICOPYCMD_PREFIX(CopyBuffer, 0x000);
     DECL_UNICOPYCMD_PREFIX(CopyTexture, 0x001);
@@ -70,6 +73,9 @@ namespace Prism {
 
     DECL_UNICOMPCMD_PREFIX(CopyBuffer,  0x300);
     DECL_UNICOMPCMD_PREFIX(CopyTexture, 0x301);
+
+    DECL_UNICOMPCMD_PREFIX(BuildBLAS, 0x400);
+    DECL_UNICOMPCMD_PREFIX(BuildTLAS, 0x401);
 
     enum class UniPrimitiveTopology : uint8_t {
         POINT_LIST,
@@ -164,13 +170,34 @@ namespace Prism {
         }
     };
 
+    struct UniBLASBuildDesc {
+        VirtualResourceHandle dest_blas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_blas {};
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE };
+        std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometry_descs;
+        std::vector<VirtualResourceHandle> ref_inputs;
+    };
+
+    struct UniTLASBuildDesc {
+        VirtualResourceHandle dest_tlas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_tlas {};
+        VirtualResourceHandle instance_descs {};
+        uint64_t instance_descs_offset { 0 };
+        uint32_t instance_count { 0 };
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD };
+        std::vector<VirtualResourceHandle> ref_blases;
+    };
+
 
 
     constexpr static uint32_t UNISTATES_READ_MASK = 0b0000'0000'0000'0000'1111'1111'1111'1111;
     constexpr static uint32_t UNISTATES_WRITE_MASK = 0b1111'1111'1111'1111'0000'0000'0000'0001;
-    constexpr static uint32_t UNISTATES_READ_ONLY_MASK = 0b0000'0000'0000'0000'0000'0111'1111'1110;
-    constexpr static uint32_t UNISTATES_WRITE_ONLY_MASK = static_cast<uint32_t>(UniResourceStates::RENDER_TARGET | UniResourceStates::DEPTH_WRITE | UniResourceStates::COPY_DESTINATION | UniResourceStates::RESOLVE_DESTINATION);
+    constexpr static uint32_t UNISTATES_READ_ONLY_MASK = 0b0000'0000'0000'0000'0000'1111'1111'1110;
+    constexpr static uint32_t UNISTATES_WRITE_ONLY_MASK = static_cast<uint32_t>(UniResourceStates::RENDER_TARGET | UniResourceStates::DEPTH_WRITE | UniResourceStates::COPY_DESTINATION | UniResourceStates::RESOLVE_DESTINATION | UniResourceStates::ACCELERATION_STRUCTURE_WRITE);
     constexpr static uint32_t UNISTATES_UAV_MASK = static_cast<uint32_t>(UniResourceStates::GRAPHICS_UAV | UniResourceStates::COMPUTE_UAV);
+    constexpr static uint32_t UNISTATES_AS_MASK = static_cast<uint32_t>(UniResourceStates::ACCELERATION_STRUCTURE_READ | UniResourceStates::ACCELERATION_STRUCTURE_WRITE);
     constexpr static uint32_t UNISTATES_BUFFER_ONLY_MASK = static_cast<uint32_t>(UniResourceStates::VERTEX_BUFFER | UniResourceStates::INDEX_BUFFER | UniResourceStates::CONSTANT_BUFFER | UniResourceStates::INDIRECT_DRAW);
 
     static UniResourceAccess GetStatesAccess(uint32_t state) {
@@ -279,6 +306,24 @@ namespace Prism {
         UniTextureCopyRegion region;
     };
 
+    DECL_UNIGRAPCMD(BuildBLAS) {
+        VirtualResourceHandle dest_blas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_blas {};
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE };
+        uint32_t geometry_desc_count {};
+    };
+
+    DECL_UNIGRAPCMD(BuildTLAS) {
+        VirtualResourceHandle dest_tlas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_tlas {};
+        VirtualResourceHandle instance_descs {};
+        uint64_t instance_descs_offset { 0 };
+        uint32_t instance_count { 0 };
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD };
+    };
+
 #define DECL_UNICOPYCMD(cmd) struct UniCopyCommand##cmd : UniCommandBase<UniCopyCommandPrefix_##cmd>
 
     DECL_UNICOPYCMD(CopyBuffer) {
@@ -339,6 +384,24 @@ namespace Prism {
 
     DECL_UNICOMPCMD(CopyTexture) {
         UniTextureCopyRegion region {};
+    };
+
+    DECL_UNICOMPCMD(BuildBLAS) {
+        VirtualResourceHandle dest_blas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_blas {};
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE };
+        uint32_t geometry_desc_count {};
+    };
+
+    DECL_UNICOMPCMD(BuildTLAS) {
+        VirtualResourceHandle dest_tlas {};
+        VirtualResourceHandle scratch {};
+        VirtualResourceHandle source_tlas {};
+        VirtualResourceHandle instance_descs {};
+        uint64_t instance_descs_offset { 0 };
+        uint32_t instance_count { 0 };
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD };
     };
 
 
@@ -413,6 +476,19 @@ namespace Prism {
             return (static_cast<uint32_t>(s) & ~UNISTATES_UAV_MASK) == 0;
         }
 
+        static bool IsASState(UniResourceStates s) {
+            if (s == UniResourceStates::UNDEFINED) return false;
+            return (static_cast<uint32_t>(s) & ~UNISTATES_AS_MASK) == 0;
+        }
+
+        static bool HasASState(UniResourceStates s) {
+            return (static_cast<uint32_t>(s) & UNISTATES_AS_MASK) != 0;
+        }
+
+        static bool IsRepeatBarrierState(UniResourceStates s) {
+            return IsUAVState(s) || s == UniResourceStates::ACCELERATION_STRUCTURE_WRITE;
+        }
+
         static bool IsExplicitTransitionState(UniResourceStates s) {
             return s == UniResourceStates::COMMON || s == UniResourceStates::PRESENT;
         }
@@ -421,10 +497,16 @@ namespace Prism {
             if (!IsReadOnlyStates(current) && !IsWriteOnlyStates(current) && !IsUAVState(current) && !IsExplicitTransitionState(current)) {
                 LFATAL("Invalid or unsupported UniResourceStates {} in sync scope", static_cast<uint32_t>(current));
             }
+            if (HasASState(current) && !IsASState(current)) {
+                LFATAL("Cannot mix acceleration structure state with non-AS state in sync scope (current: {})", static_cast<uint32_t>(current));
+            }
             if (HasAnyState(current, UniResourceStates::DEPTH_READ) && (static_cast<uint32_t>(current) & UNISTATES_BUFFER_ONLY_MASK) != 0) {
                 LFATAL("Cannot mix buffer-only read states with DEPTH_READ in sync scope (current: {})", static_cast<uint32_t>(current));
             }
             if (before == UniResourceStates::UNDEFINED) return current;
+            if (IsASState(before) != IsASState(current)) {
+                LFATAL("Cannot mix acceleration structure state with non-AS state in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
+            }
             if (IsExplicitTransitionState(before) || IsExplicitTransitionState(current)) {
                 if (before == current) return current;
                 LFATAL("Explicit transition state cannot be combined with other state in sync scope (before: {}, current: {})", static_cast<uint32_t>(before), static_cast<uint32_t>(current));
@@ -453,12 +535,16 @@ namespace Prism {
             merged.reserve(track.size());
 
             bool used_as_rt = false, used_as_ds = false, used_as_uav = false, used_as_buf_only = false;
+            bool used_as_as = false, used_as_non_as = false;
             for (const auto& record : track) {
+                if (IsASState(record.state)) used_as_as = true;
+                else used_as_non_as = true;
                 if (record.state == UniResourceStates::RENDER_TARGET) used_as_rt = true;
                 if (record.state == UniResourceStates::DEPTH_WRITE || HasAnyState(record.state, UniResourceStates::DEPTH_READ)) used_as_ds = true;
                 if (IsUAVState(record.state)) used_as_uav = true;
                 if ((static_cast<uint32_t>(record.state) & UNISTATES_BUFFER_ONLY_MASK) != 0) used_as_buf_only = true;
 
+                if (used_as_as && used_as_non_as) LFATAL("Resource cannot mix acceleration structure states with non-AS states in UniCommandList");
                 if (used_as_rt && used_as_ds) LFATAL("Resource cannot be used as both RenderTarget and DepthStencil in UniCommandList");
                 if (used_as_ds && used_as_uav) LFATAL("Resource cannot be used as both DepthStencil and UAV in UniCommandList");
                 if (used_as_buf_only && (used_as_rt || used_as_ds)) LFATAL("Resource cannot mix buffer-only states with RenderTarget/DepthStencil in UniCommandList");
@@ -477,7 +563,7 @@ namespace Prism {
                     last.state |= record.state;
                     continue;
                 }
-                if (!IsUAVState(record.state) && last.state == record.state) continue;
+                if (!IsRepeatBarrierState(record.state) && last.state == record.state) continue;
                 merged.push_back(record);
             }
             return merged;
@@ -502,7 +588,7 @@ namespace Prism {
                 auto merged_track = MergeOuterScopeStates(track);
                 if (merged_track.empty()) continue;
                 auto& track_state = res->GetTrackStates(static_cast<uint32_t>(buffer_idx_));
-                if (track_state != merged_track[0].state || (IsUAVState(track_state) && IsUAVState(merged_track[0].state))) {
+                if (track_state != merged_track[0].state || (IsRepeatBarrierState(track_state) && IsRepeatBarrierState(merged_track[0].state))) {
                     generated.push_back({
                         .cmd_idx = merged_track[0].cmd_idx,
                         .barrier = {
@@ -515,7 +601,7 @@ namespace Prism {
                 for (size_t i = 1; i < merged_track.size(); ++i) {
                     const auto prev = merged_track[i - 1].state;
                     const auto curr = merged_track[i].state;
-                    if (prev != curr || (IsUAVState(prev) && IsUAVState(curr))) {
+                    if (prev != curr || (IsRepeatBarrierState(prev) && IsRepeatBarrierState(curr))) {
                         generated.push_back({
                             .cmd_idx = merged_track[i].cmd_idx,
                             .barrier = {

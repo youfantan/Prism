@@ -46,6 +46,8 @@ namespace Prism {
         if (HasAnyState(s, UniResourceStates::COPY_DESTINATION)) out |= D3D12_RESOURCE_STATE_COPY_DEST;
         if (HasAnyState(s, UniResourceStates::RESOLVE_DESTINATION)) out |= D3D12_RESOURCE_STATE_RESOLVE_DEST;
         if (HasAnyState(s, UniResourceStates::PRESENT)) out |= D3D12_RESOURCE_STATE_PRESENT;
+        if (HasAnyState(s, UniResourceStates::ACCELERATION_STRUCTURE_READ | UniResourceStates::ACCELERATION_STRUCTURE_WRITE))
+            out |= D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
         return static_cast<D3D12_RESOURCE_STATES>(out);
     }
 
@@ -61,6 +63,23 @@ namespace Prism {
         };
         if constexpr (std::is_same_v<std::remove_cvref_t<Barrier>, UniResourceTransitionBarrier>) {
             auto* res = resolve(barrier.ref_resource);
+            const bool before_as = (static_cast<uint32_t>(barrier.before) & UNISTATES_AS_MASK) != 0;
+            const bool after_as = (static_cast<uint32_t>(barrier.after) & UNISTATES_AS_MASK) != 0;
+            if (before_as || after_as) {
+                if (!(before_as && after_as)) {
+                    LFATAL("Cannot transition Acceleration Structure resource '{}' between AS and non-AS states", barrier.ref_resource->alias);
+                }
+                if (barrier.before == UniResourceStates::ACCELERATION_STRUCTURE_READ && barrier.after == UniResourceStates::ACCELERATION_STRUCTURE_READ) {
+                    return std::nullopt;
+                }
+                return D3D12_RESOURCE_BARRIER {
+                    .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    .UAV = {
+                        .pResource = res
+                    }
+                };
+            }
             const bool before_uav = (static_cast<uint32_t>(barrier.before) & UNISTATES_UAV_MASK) != 0;
             const bool after_uav = (static_cast<uint32_t>(barrier.after) & UNISTATES_UAV_MASK) != 0;
             if (before_uav && after_uav) {
@@ -116,7 +135,6 @@ namespace Prism {
         }
     }
 
-
     inline uint64_t GetResourceSubOffset(VirtualResourceHandle h) noexcept {
         if (h != nullptr && h->lifetime_type == ResourceLifetimeType::TRANSIENT && !IsRemoteMemory(h->mem_type)) {
             return static_cast<const TransientResource*>(h)->offset;
@@ -168,6 +186,42 @@ namespace Prism {
         }
         D3D12_BOX src_box = r.ToSrcBox();
         list->CopyTextureRegion(&dst_loc, r.dst_x, r.dst_y, r.dst_z, &src_loc, r.HasSrcBox() ? &src_box : nullptr);
+    }
+
+    inline void TranslateBuildBLASD3D12(ID3D12GraphicsCommandList4* list, ID3D12Resource* dest_blas, ID3D12Resource* scratch,
+        ID3D12Resource* source_blas, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags,
+        const D3D12_RAYTRACING_GEOMETRY_DESC* geo_descs, uint32_t geo_count) {
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc {
+            .DestAccelerationStructureData = dest_blas->GetGPUVirtualAddress(),
+            .Inputs = {
+                .Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                .Flags = flags,
+                .NumDescs = geo_count,
+                .DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY,
+                .pGeometryDescs = geo_descs
+            },
+            .SourceAccelerationStructureData = source_blas ? source_blas->GetGPUVirtualAddress() : 0,
+            .ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress()
+        };
+        list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
+    }
+
+    inline void TranslateBuildTLASD3D12(ID3D12GraphicsCommandList4* list, ID3D12Resource* dest_tlas, ID3D12Resource* scratch,
+        ID3D12Resource* source_tlas, ID3D12Resource* instance_descs, uint64_t instance_descs_offset, uint32_t instance_count,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags) {
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc {
+            .DestAccelerationStructureData = dest_tlas->GetGPUVirtualAddress(),
+            .Inputs = {
+                .Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                .Flags = flags,
+                .NumDescs = instance_count,
+                .DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY,
+                .InstanceDescs = instance_count > 0 ? (instance_descs->GetGPUVirtualAddress() + instance_descs_offset) : 0
+            },
+            .SourceAccelerationStructureData = source_tlas ? source_tlas->GetGPUVirtualAddress() : 0,
+            .ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress()
+        };
+        list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
     }
 
     template<typename UniCommandListType>

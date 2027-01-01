@@ -217,6 +217,83 @@ namespace Prism {
         ref_handles_.insert(res);
     }
 
+    void UniGraphicsCommandList::BuildBLAS(const UniBLASBuildDesc& desc) {
+        RUNTIME_ASSERT(desc.dest_blas != nullptr && desc.scratch != nullptr && !desc.geometry_descs.empty());
+        if (in_render_pass_) sync_scopes_.back().cmd_idx_end = cmd_idx_;
+        auto& scope = sync_scopes_.emplace_back();
+        scope.cmd_idx_begin = cmd_idx_;
+        scope.barriers[desc.dest_blas].push_back(UniResourceStates::ACCELERATION_STRUCTURE_WRITE);
+        scope.barriers[desc.scratch].push_back(UniResourceStates::GRAPHICS_UAV);
+        ref_handles_.insert(desc.dest_blas);
+        ref_handles_.insert(desc.scratch);
+        if (desc.source_blas != nullptr) {
+            if (desc.source_blas != desc.dest_blas) scope.barriers[desc.source_blas].push_back(UniResourceStates::ACCELERATION_STRUCTURE_READ);
+            ref_handles_.insert(desc.source_blas);
+        }
+        for (auto in : desc.ref_inputs) {
+            if (in != nullptr) {
+                scope.barriers[in].push_back(UniResourceStates::NON_PIXEL_SHADER_RESOURCES);
+                ref_handles_.insert(in);
+            }
+        }
+        UniGraphicsCommandBuildBLAS cmd {
+            .dest_blas = desc.dest_blas,
+            .scratch = desc.scratch,
+            .source_blas = desc.source_blas,
+            .flags = desc.flags,
+            .geometry_desc_count = static_cast<uint32_t>(desc.geometry_descs.size())
+        };
+        AppendCommandWithArray(cmd, desc.geometry_descs.data(), desc.geometry_descs.size());
+        scope.cmd_idx_end = cmd_idx_;
+        if (in_render_pass_) {
+            auto& next = sync_scopes_.emplace_back();
+            next.cmd_idx_begin = cmd_idx_;
+            next.cmd_idx_end = cmd_idx_;
+        }
+    }
+
+    void UniGraphicsCommandList::BuildTLAS(const UniTLASBuildDesc& desc) {
+        RUNTIME_ASSERT(desc.dest_tlas != nullptr && desc.scratch != nullptr);
+        RUNTIME_ASSERT(desc.instance_count == 0 || desc.instance_descs != nullptr);
+        if (in_render_pass_) sync_scopes_.back().cmd_idx_end = cmd_idx_;
+        auto& scope = sync_scopes_.emplace_back();
+        scope.cmd_idx_begin = cmd_idx_;
+        scope.barriers[desc.dest_tlas].push_back(UniResourceStates::ACCELERATION_STRUCTURE_WRITE);
+        scope.barriers[desc.scratch].push_back(UniResourceStates::GRAPHICS_UAV);
+        ref_handles_.insert(desc.dest_tlas);
+        ref_handles_.insert(desc.scratch);
+        if (desc.source_tlas != nullptr) {
+            if (desc.source_tlas != desc.dest_tlas) scope.barriers[desc.source_tlas].push_back(UniResourceStates::ACCELERATION_STRUCTURE_READ);
+            ref_handles_.insert(desc.source_tlas);
+        }
+        if (desc.instance_descs != nullptr) {
+            scope.barriers[desc.instance_descs].push_back(UniResourceStates::NON_PIXEL_SHADER_RESOURCES);
+            ref_handles_.insert(desc.instance_descs);
+        }
+        for (auto blas : desc.ref_blases) {
+            if (blas != nullptr) {
+                scope.barriers[blas].push_back(UniResourceStates::ACCELERATION_STRUCTURE_READ);
+                ref_handles_.insert(blas);
+            }
+        }
+        UniGraphicsCommandBuildTLAS cmd {
+            .dest_tlas = desc.dest_tlas,
+            .scratch = desc.scratch,
+            .source_tlas = desc.source_tlas,
+            .instance_descs = desc.instance_descs,
+            .instance_descs_offset = desc.instance_descs_offset,
+            .instance_count = desc.instance_count,
+            .flags = desc.flags
+        };
+        AppendCommand(cmd);
+        scope.cmd_idx_end = cmd_idx_;
+        if (in_render_pass_) {
+            auto& next = sync_scopes_.emplace_back();
+            next.cmd_idx_begin = cmd_idx_;
+            next.cmd_idx_end = cmd_idx_;
+        }
+    }
+
     void UniGraphicsCommandList::Close() {
         if (in_render_pass_) LFATAL("Cannot close UniGraphicsCommandList: a RenderPass is still open");
         MergeScopeBarriers();

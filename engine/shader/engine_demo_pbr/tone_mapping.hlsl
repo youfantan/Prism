@@ -1,3 +1,5 @@
+#include "../common_desc.hlsli"
+
 static const uint OUTPUT_SDR_SRGB  = 0u;
 static const uint OUTPUT_HDR_SCRGB = 1u;
 static const uint OUTPUT_HDR10_PQ  = 2u;
@@ -9,26 +11,7 @@ cbuffer ToneMappingConsts : register(b0, space0) {
     float max_display_nits;
 };
 
-cbuffer CameraConstants : register(b1, space0) {
-    float4x4 vp_matrix;
-    float4x4 inv_vp_matrix;
-    float4 camera_pos;
-    float4 lookat_pos;
-    uint screen_width;
-    uint screen_height;
-    float aspect;
-    float fov;
-    float ev100;
-    float exposure;
-    float shutter_time;
-    float iso;
-    float aperture;
-    float focal_length;
-    float focus_distance;
-    float sensor_height;
-    float nearz;
-    float farz;
-};
+ConstantBuffer<FreeCameraConsts> camera_consts : register(b1, space0);
 
 struct PSIn {
     float4 pos : SV_Position;

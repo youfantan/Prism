@@ -1,23 +1,6 @@
-cbuffer CameraConstants : register(b1, space0) {
-    float4x4 vp_matrix;
-    float4x4 inv_vp_matrix;
-    float4 camera_pos;
-    float4 lookat_pos;
-    uint screen_width;
-    uint screen_height;
-    float aspect;
-    float fov;
-    float ev100;
-    float exposure;
-    float shutter_time;
-    float iso;
-    float aperture;
-    float focal_length;
-    float focus_distance;
-    float sensor_height;
-    float nearz;
-    float farz;
-};
+#include "../common_desc.hlsli"
+
+ConstantBuffer<FreeCameraConsts> camera_consts : register(b1, space0);
 
 cbuffer BlurConsts : register(b0, space0) {
     uint depth_buffer_bindless_offset;
@@ -39,7 +22,7 @@ static const float MAX_BLUR_RADIUS = 10.0f;
 SamplerState linear_clamp_sampler : register(s0, space0);
 
 float LinearizeDepth(float z) {
-    return (nearz * farz) / max(farz - z * (farz - nearz), 1e-6f);
+    return (camera_consts.nearz * camera_consts.farz) / max(camera_consts.farz - z * (camera_consts.farz - camera_consts.nearz), 1e-6f);
 }
 
 float CalcCoC(float linear_depth, float focus_depth) {
@@ -53,13 +36,13 @@ float InterleavedGradientNoise(float2 pos) {
 
 [numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
 void CSMain(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= screen_width || dtid.y >= screen_height) return;
+    if (dtid.x >= camera_consts.screen_width || dtid.y >= camera_consts.screen_height) return;
 
     Texture2D<float> depth_tex = ResourceDescriptorHeap[depth_buffer_bindless_offset];
     Texture2D<float4> color_tex = ResourceDescriptorHeap[back_buffer_bindless_offset];
     RWTexture2D<float4> target_tex = ResourceDescriptorHeap[blur_buffer_bindless_offset];
 
-    const uint2 clamped_pick = uint2(min(pick_x, screen_width - 1), min(pick_y, screen_height - 1));
+    const uint2 clamped_pick = uint2(min(pick_x, camera_consts.screen_width - 1), min(pick_y, camera_consts.screen_height - 1));
     const float d_pick = LinearizeDepth(depth_tex.Load(int3(clamped_pick, 0)));
 
     const float4 center_color = color_tex.Load(int3(dtid.xy, 0));
@@ -72,7 +55,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    const float2 inv_screen = float2(1.0f / (float)screen_width, 1.0f / (float)screen_height);
+    const float2 inv_screen = float2(1.0f / (float)camera_consts.screen_width, 1.0f / (float)camera_consts.screen_height);
     const float2 center_uv = (float2(dtid.xy) + 0.5f) * inv_screen;
     const float angle_offset = InterleavedGradientNoise(float2(dtid.xy)) * TWO_PI;
 
